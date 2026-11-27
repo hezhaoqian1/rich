@@ -677,10 +677,37 @@ class Text(JupyterMixin):
     def __rich_console__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> Iterable[Segment]:
-        tab_size: int = console.tab_size if self.tab_size is None else self.tab_size
         justify = self.justify or options.justify or DEFAULT_JUSTIFY
         overflow = self.overflow or options.overflow or DEFAULT_OVERFLOW
+        if (
+            type(self) is Text
+            and not self._spans
+            and not self.style
+            and options.max_width > 0
+        ):
+            plain = self.plain
+            width = options.max_width
+            if len(plain) <= width and plain.isascii() and plain.isprintable():
+                if overflow == "ignore" or justify == "default" or justify == "full":
+                    out = plain
+                elif justify == "left":
+                    out = plain + " " * (width - len(plain))
+                elif justify == "right":
+                    stripped = plain.rstrip()
+                    out = " " * (width - len(stripped)) + stripped
+                elif justify == "center":
+                    stripped = plain.rstrip()
+                    excess = width - len(stripped)
+                    left = excess // 2
+                    out = " " * left + stripped + " " * (excess - left)
+                else:
+                    out = plain
+                yield Segment(out)
+                if self.end:
+                    yield Segment(self.end)
+                return
 
+        tab_size: int = console.tab_size if self.tab_size is None else self.tab_size
         lines = self.wrap(
             console,
             options.max_width,
