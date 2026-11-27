@@ -121,7 +121,7 @@ class Columns(JupyterMixin):
         table.title = self.title
 
         if self.width is not None:
-            column_count = (max_width) // (self.width + width_padding)
+            column_count = max(1, max_width // max(1, self.width + width_padding))
             for _ in range(column_count):
                 table.add_column(width=self.width)
         else:
@@ -134,7 +134,7 @@ class Columns(JupyterMixin):
                         len(widths) - 1
                     )
                     if total_width > max_width:
-                        column_count = len(widths) - 1
+                        column_count = max(1, len(widths) - 1)
                         break
                     else:
                         column_no = (column_no + 1) % column_count
