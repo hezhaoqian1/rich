@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from operator import itemgetter
+from itertools import repeat
 from typing import Callable, NamedTuple, Sequence
 
 from rich._unicode_data import load as load_cell_table
 
 CellSpan = tuple[int, int, int]
-
-_span_get_cell_len = itemgetter(2)
 
 # Ranges of unicode ordinals that produce a 1-cell wide character
 # This is non-exhaustive, but covers most common Western characters
@@ -159,6 +157,8 @@ def _cell_len(text: str, unicode_version: str) -> int:
         Length of string in terminal cells.
     """
 
+    if text.isascii() and text.isprintable():
+        return len(text)
     if _is_single_cell_widths(text):
         return len(text)
 
@@ -175,9 +175,9 @@ def _cell_len(text: str, unicode_version: str) -> int:
         and "\U0001f3ff" not in text
     ):
         # Simplest case with no unicode stuff that changes the size
-        return sum(
-            get_character_cell_size(character, unicode_version) for character in text
-        )
+        if unicode_version == "auto":
+            return sum(map(get_character_cell_size, text))
+        return sum(map(get_character_cell_size, text, repeat(unicode_version)))
 
     cell_table = load_cell_table(unicode_version)
     widen_skin_tone = cell_table.unicode_version not in _PRE_EMOJI_WIDE_VERSIONS
@@ -185,18 +185,16 @@ def _cell_len(text: str, unicode_version: str) -> int:
     last_measured_character: str | None = None
     last_character_width = 0
 
-    SPECIAL = {"\u200d", "\ufe0f"}
-
     index = 0
     character_count = len(text)
 
     while index < character_count:
         character = text[index]
-        if character in SPECIAL:
-            if character == "\u200d":
-                if total_width:
-                    index += 1
-            elif last_measured_character:
+        if character == "\u200d":
+            if total_width:
+                index += 1
+        elif character == "\ufe0f":
+            if last_measured_character:
                 total_width += last_measured_character in cell_table.narrow_to_wide
                 last_measured_character = None
         else:
@@ -246,9 +244,9 @@ def split_graphemes(
 
     total_width = 0
     spans: list[tuple[int, int, int]] = []
-    SPECIAL = {"\u200d", "\ufe0f"}
     while index < codepoint_count:
-        if (character := text[index]) in SPECIAL:
+        character = text[index]
+        if character == "\u200d" or character == "\ufe0f":
             if not spans:
                 # ZWJ or variation selector at the beginning of the string doesn't really make sense.
                 # But handle it, we must.
@@ -336,30 +334,95 @@ def _split_text(
     if cell_position <= 0:
         return "", text
 
-    spans, cell_length = split_graphemes(text, unicode_version)
-    if cell_position >= cell_length:
-        return text, ""
+    cell_table = load_cell_table(unicode_version)
+    narrow_to_wide = cell_table.narrow_to_wide
+    widen_skin_tone = cell_table.unicode_version not in _PRE_EMOJI_WIDE_VERSIONS
+    pair_regional_indicators = cell_table.unicode_version not in _PRE_RI_VERSIONS
+    get_char_size = get_character_cell_size
 
-    # Guess initial offset
-    offset = int((cell_position / cell_length) * len(spans))
-    left_size = sum(map(_span_get_cell_len, spans[:offset]))
+    codepoint_count = len(text)
+    index = 0
+    total_width = 0
+    last_measured_character: str | None = None
+    last_character_width = 0
+    has_span = False
+    span_start = 0
+    span_end = 0
 
-    while True:
-        if left_size == cell_position:
-            split_index = spans[offset][0]
-            return text[:split_index], text[split_index:]
-        if left_size < cell_position:
-            start, end, cell_size = spans[offset]
-            if left_size + cell_size > cell_position:
-                return text[:start] + " ", " " + text[end:]
-            offset += 1
-            left_size += cell_size
-        else:  # left_size > cell_position
-            start, end, cell_size = spans[offset - 1]
-            if left_size - cell_size < cell_position:
-                return text[:start] + " ", " " + text[end:]
-            offset -= 1
-            left_size -= cell_size
+    while index < codepoint_count:
+        character = text[index]
+        if character == "\u200d" or character == "\ufe0f":
+            if not has_span:
+                has_span = True
+                span_start = index
+                index += 1
+                span_end = index
+                continue
+            if character == "\u200d":
+                index += 2 if (total_width and index < (codepoint_count - 1)) else 1
+                span_end = index
+            else:
+                index += 1
+                if last_measured_character:
+                    if last_measured_character in narrow_to_wide:
+                        total_width += 1
+                    last_measured_character = None
+                span_end = index
+            continue
+
+        if (
+            "\U0001f1e6" <= character <= "\U0001f1ff"
+            and pair_regional_indicators
+            and index + 1 < codepoint_count
+            and "\U0001f1e6" <= text[index + 1] <= "\U0001f1ff"
+        ):
+            if has_span:
+                if total_width == cell_position:
+                    return text[:span_end], text[span_end:]
+                if total_width > cell_position:
+                    return text[:span_start] + " ", " " + text[span_end:]
+            has_span = True
+            span_start = index
+            index += 2
+            span_end = index
+            total_width += 2
+            last_measured_character = None
+            continue
+
+        if character_width := get_char_size(character, unicode_version):
+            if has_span:
+                if total_width == cell_position:
+                    return text[:span_end], text[span_end:]
+                if total_width > cell_position:
+                    return text[:span_start] + " ", " " + text[span_end:]
+            has_span = True
+            span_start = index
+            index += 1
+            span_end = index
+            total_width += character_width
+            last_measured_character = character
+            last_character_width = character_width
+        else:
+            if has_span:
+                if (
+                    widen_skin_tone
+                    and character in _SKIN_TONE_MODIFIERS
+                    and last_character_width == 1
+                    and last_measured_character in _NARROW_EMOJI_MODIFIER_BASES
+                ):
+                    total_width += 1
+                index += 1
+                span_end = index
+            else:
+                has_span = True
+                span_start = index
+                index += 1
+                span_end = index
+            last_measured_character = None
+
+    if total_width > cell_position:
+        return text[:span_start] + " ", " " + text[span_end:]
+    return text, ""
 
 
 def split_text(
