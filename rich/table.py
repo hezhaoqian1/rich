@@ -2,7 +2,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Iterable, NamedTuple, Sequence
 
 from . import box, errors
-from ._loop import loop_first_last, loop_last
+from ._loop import loop_first_last
 from ._pick import pick_bool
 from ._ratio import ratio_distribute, ratio_reduce
 from .align import VerticalAlignMethod
@@ -138,6 +138,27 @@ class _Cell(NamedTuple):
     """Cell renderable."""
     vertical: VerticalAlignMethod
     """Cell vertical alignment."""
+
+
+class _ColumnRenderSpec(NamedTuple):
+    """Precomputed per-column rendering parameters for Table._render."""
+
+    width: int
+    column: Column
+    cells: list["RenderableType"]
+    options: "ConsoleOptions"
+    header_style: Style
+    cell_style: Style
+    footer_style: Style
+    pad_left: int
+    pad_right: int
+    inner_width: int
+    left_spaces: str
+    right_spaces: str
+    width_spaces: str
+    left_seg: Segment | None
+    right_seg: Segment | None
+    blank_line: list[Segment]
 
 
 class Table(JupyterMixin):
@@ -836,18 +857,116 @@ class Table(JupyterMixin):
         measurement = measurement.clamp(clamp_min, clamp_max)
         return measurement.with_maximum(max_width)
 
+    def _build_column_render_specs(
+        self,
+        console: "Console",
+        options: "ConsoleOptions",
+        widths: list[int],
+        col_cells_lists: list[list["RenderableType"]],
+        any_padding: bool,
+    ) -> list[_ColumnRenderSpec]:
+        """Precompute per-column styles, options, and default padding segments."""
+        get_style = console.get_style
+        null_style = Style.null()
+        _Segment = Segment
+
+        columns = self.columns
+        last_col_index = len(columns) - 1
+        collapse_padding = self.collapse_padding
+        pad_edge = self.pad_edge
+        _, pad_right_base, _, pad_left_base = self.padding
+        show_header = self.show_header
+        show_footer = self.show_footer
+
+        table_header_style = (
+            get_style(self.header_style or "") if show_header else null_style
+        )
+        table_footer_style = (
+            get_style(self.footer_style or "") if show_footer else null_style
+        )
+
+        specs: list[_ColumnRenderSpec] = []
+        for col_index, (width, column, col_cells) in enumerate(
+            zip(widths, columns, col_cells_lists)
+        ):
+            if any_padding:
+                pad_left = pad_left_base
+                pad_right = pad_right_base
+                if collapse_padding and col_index != 0:
+                    pad_left = max(0, pad_left - pad_right)
+                if not pad_edge:
+                    if col_index == 0:
+                        pad_left = 0
+                    if col_index == last_col_index:
+                        pad_right = 0
+            else:
+                pad_left = 0
+                pad_right = 0
+
+            col_width = width if width > 0 else 0
+            inner_width = col_width - pad_left - pad_right
+            if inner_width < 0:
+                inner_width = 0
+
+            col_options = options.update(
+                width=inner_width,
+                justify=column.justify,
+                no_wrap=column.no_wrap,
+                overflow=column.overflow,
+                height=None,
+                highlight=column.highlight,
+            )
+            header_style = (
+                table_header_style + get_style(column.header_style)
+                if show_header
+                else null_style
+            )
+            cell_style = get_style(column.style or "")
+            footer_style = (
+                table_footer_style + get_style(column.footer_style)
+                if show_footer
+                else null_style
+            )
+            left_spaces = " " * pad_left
+            right_spaces = " " * pad_right
+            width_spaces = " " * width
+            specs.append(
+                _ColumnRenderSpec(
+                    width=width,
+                    column=column,
+                    cells=col_cells,
+                    options=col_options,
+                    header_style=header_style,
+                    cell_style=cell_style,
+                    footer_style=footer_style,
+                    pad_left=pad_left,
+                    pad_right=pad_right,
+                    inner_width=inner_width,
+                    left_spaces=left_spaces,
+                    right_spaces=right_spaces,
+                    width_spaces=width_spaces,
+                    left_seg=_Segment(left_spaces, cell_style) if pad_left else None,
+                    right_seg=_Segment(right_spaces, cell_style) if pad_right else None,
+                    blank_line=[_Segment(width_spaces, cell_style)] if width else [],
+                )
+            )
+        return specs
+
     def _render(
         self, console: "Console", options: "ConsoleOptions", widths: list[int]
     ) -> "RenderResult":
-        table_style = console.get_style(self.style or "")
+        columns = self.columns
+        num_columns = len(columns)
+        show_header = self.show_header
+        show_footer = self.show_footer
+        show_edge = self.show_edge
+        show_lines = self.show_lines
+        leading = self.leading
 
-        border_style = table_style + console.get_style(self.border_style or "")
-        _column_cells = (
-            self._get_cells(console, column_index, column)
-            for column_index, column in enumerate(self.columns)
-        )
+        get_style = console.get_style
+        table_style = get_style(self.style or "")
+        border_style = table_style + get_style(self.border_style or "")
 
-        row_cells: list[tuple[_Cell, ...]] = list(zip(*_column_cells))
         _box = (
             self.box.substitute(
                 options, safe=pick_bool(self.safe_box, console.safe_box)
@@ -855,34 +974,30 @@ class Table(JupyterMixin):
             if self.box
             else None
         )
-        _box = _box.get_plain_headed_box() if _box and not self.show_header else _box
-
-        new_line = Segment.line()
-
-        columns = self.columns
-        show_header = self.show_header
-        show_footer = self.show_footer
-        show_edge = self.show_edge
-        show_lines = self.show_lines
-        leading = self.leading
+        _box = _box.get_plain_headed_box() if _box and not show_header else _box
 
         _Segment = Segment
+        new_line = _Segment.line()
+
         if _box:
             box_segments = [
                 (
                     _Segment(_box.head_left, border_style),
                     _Segment(_box.head_right, border_style),
                     _Segment(_box.head_vertical, border_style),
+                    bool(_box.head_vertical.strip()),
                 ),
                 (
                     _Segment(_box.mid_left, border_style),
                     _Segment(_box.mid_right, border_style),
                     _Segment(_box.mid_vertical, border_style),
+                    bool(_box.mid_vertical.strip()),
                 ),
                 (
                     _Segment(_box.foot_left, border_style),
                     _Segment(_box.foot_right, border_style),
                     _Segment(_box.foot_vertical, border_style),
+                    bool(_box.foot_vertical.strip()),
                 ),
             ]
             if show_edge:
@@ -891,74 +1006,294 @@ class Table(JupyterMixin):
         else:
             box_segments = []
 
-        get_row_style = self.get_row_style
-        get_style = console.get_style
+        use_direct_render = (
+            type(self)._get_cells is Table._get_cells and min(self.padding) >= 0
+        )
+        col_cells_lists: list[list["RenderableType"]] = []
+        row_cells: list[tuple[_Cell, ...]] = []
+        if use_direct_render:
+            col_cells_lists = [
+                column._cells if type(column) is Column else list(column.cells)
+                for column in columns
+            ]
+            if num_columns:
+                num_data_rows = min(len(cells_list) for cells_list in col_cells_lists)
+                if any(
+                    len(cells_list) != num_data_rows for cells_list in col_cells_lists
+                ):
+                    use_direct_render = False
+            else:
+                num_data_rows = 0
 
-        for index, (first, last, row_cell) in enumerate(loop_first_last(row_cells)):
+        if use_direct_render:
+            total_rows = (
+                num_data_rows + int(show_header) + int(show_footer)
+                if num_columns
+                else 0
+            )
+        else:
+            _column_cells = (
+                self._get_cells(console, column_index, column)
+                for column_index, column in enumerate(columns)
+            )
+            row_cells = list(zip(*_column_cells))
+            total_rows = len(row_cells)
+            num_data_rows = max(0, total_rows - int(show_header) - int(show_footer))
+
+        if total_rows == 0:
+            if _box and show_edge:
+                yield _Segment(_box.get_bottom(widths), border_style)
+                yield new_line
+            return
+
+        collapse_padding = self.collapse_padding
+        pad_edge = self.pad_edge
+        pad_top_base, pad_right_base, pad_bottom_base, pad_left_base = self.padding
+        any_padding = bool(
+            pad_top_base or pad_right_base or pad_bottom_base or pad_left_base
+        )
+
+        col_specs = (
+            self._build_column_render_specs(
+                console, options, widths, col_cells_lists, any_padding
+            )
+            if use_direct_render
+            else []
+        )
+
+        null_style = Style.null()
+        custom_get_row_style = type(self).get_row_style is not Table.get_row_style
+        resolved_row_styles = (
+            []
+            if (custom_get_row_style or num_data_rows == 0)
+            else [get_style(s) for s in self.row_styles[:num_data_rows]]
+        )
+        num_row_styles = len(resolved_row_styles)
+
+        render_lines = console.render_lines
+        align_top = _Segment.align_top
+        align_middle = _Segment.align_middle
+        align_bottom = _Segment.align_bottom
+        set_shape = _Segment.set_shape
+
+        rows = self.rows
+        last_col_index = num_columns - 1
+        last_row_index = total_rows - 1
+        single_column = num_columns == 1
+        mid_row_segment: Segment | None = None
+        row_separator_segment: Segment | None = None
+
+        for index in range(total_rows):
+            first = index == 0
+            last = index == last_row_index
             header_row = first and show_header
             footer_row = last and show_footer
-            row = (
-                self.rows[index - show_header]
-                if (not header_row and not footer_row)
-                else None
-            )
+
+            if header_row or footer_row:
+                row = None
+                row_style = null_style
+                data_index = -1
+            else:
+                data_index = index - 1 if show_header else index
+                row = rows[data_index]
+                if custom_get_row_style:
+                    row_style = get_style(self.get_row_style(console, data_index))
+                elif num_row_styles:
+                    row_style = resolved_row_styles[data_index % num_row_styles]
+                    if row.style is not None:
+                        row_style = row_style + get_style(row.style)
+                    elif row_style.link:
+                        row_style = row_style.copy()
+                elif row.style is not None:
+                    row_style = get_style(row.style)
+                    if row_style.link:
+                        row_style = row_style.copy()
+                else:
+                    row_style = null_style
+
+            has_row_style = bool(row_style)
             max_height = 1
             cells: list[list[list[Segment]]] = []
-            if header_row or footer_row:
-                row_style = Style.null()
+
+            if use_direct_render:
+                if any_padding:
+                    pad_top = pad_top_base
+                    pad_bottom = pad_bottom_base
+                    if collapse_padding and not last:
+                        pad_bottom = max(0, pad_top - pad_bottom)
+                    if not pad_edge:
+                        if first:
+                            pad_top = 0
+                        if last:
+                            pad_bottom = 0
+                else:
+                    pad_top = 0
+                    pad_bottom = 0
+
+                is_data_row = not header_row and not footer_row
+                use_default_segs = is_data_row and not has_row_style
+
+                row_height = 0
+                cell_styles: list[Style] = []
+                cell_renderables: list["RenderableType"] = []
+
+                for spec in col_specs:
+                    if is_data_row:
+                        renderable = spec.cells[data_index]
+                        base_style = spec.cell_style
+                    elif header_row:
+                        renderable = spec.column.header
+                        base_style = spec.header_style
+                    else:
+                        renderable = spec.column.footer
+                        base_style = spec.footer_style
+
+                    combined_style = (
+                        base_style + row_style
+                        if (has_row_style or base_style.link)
+                        else base_style
+                    )
+
+                    width = spec.width
+                    pad_left = spec.pad_left
+                    pad_right = spec.pad_right
+                    if width < 1:
+                        lines: list[list[Segment]] = []
+                    elif combined_style.link and (
+                        pad_left or pad_right or pad_top or pad_bottom
+                    ):
+                        lines = render_lines(
+                            Padding(
+                                renderable,
+                                (pad_top, pad_right, pad_bottom, pad_left),
+                            ),
+                            spec.options.update_width(width),
+                            style=combined_style,
+                        )
+                    else:
+                        lines = (
+                            render_lines(
+                                renderable,
+                                spec.options,
+                                style=combined_style,
+                                pad=True,
+                            )
+                            if spec.inner_width > 0
+                            else []
+                        )
+
+                        if lines and (pad_left or pad_right):
+                            if use_default_segs:
+                                left_seg = spec.left_seg
+                                right_seg = spec.right_seg
+                            else:
+                                left_seg = (
+                                    _Segment(spec.left_spaces, combined_style)
+                                    if pad_left
+                                    else None
+                                )
+                                right_seg = (
+                                    _Segment(spec.right_spaces, combined_style)
+                                    if pad_right
+                                    else None
+                                )
+                            if left_seg is not None and right_seg is not None:
+                                lines = [[left_seg, *line, right_seg] for line in lines]
+                            elif left_seg is not None:
+                                lines = [[left_seg, *line] for line in lines]
+                            elif right_seg is not None:
+                                lines = [[*line, right_seg] for line in lines]
+
+                        if pad_top or pad_bottom:
+                            blank_line = (
+                                spec.blank_line
+                                if use_default_segs
+                                else [_Segment(spec.width_spaces, combined_style)]
+                            )
+                            if pad_top:
+                                lines = [blank_line] * pad_top + lines
+                            if pad_bottom:
+                                lines = lines + [blank_line] * pad_bottom
+
+                    line_count = len(lines)
+                    if line_count > row_height:
+                        row_height = line_count
+                    if line_count > max_height:
+                        max_height = line_count
+
+                    cells.append(lines)
+                    cell_styles.append(combined_style)
+                    cell_renderables.append(renderable)
+
+                if row_height == 0:
+                    cells = [[[_Segment(spec.width_spaces)]] for spec in col_specs]
+                else:
+                    for col_index in range(num_columns):
+                        cell = cells[col_index]
+                        if len(cell) != row_height:
+                            spec = col_specs[col_index]
+                            if header_row:
+                                vertical: VerticalAlignMethod = "bottom"
+                            elif footer_row:
+                                vertical = "top"
+                            else:
+                                vertical = (
+                                    getattr(
+                                        cell_renderables[col_index], "vertical", None
+                                    )
+                                    or spec.column.vertical
+                                )
+                            align_style = cell_styles[col_index]
+                            if align_style.link:
+                                align_style = align_style.copy()
+                            if vertical == "top":
+                                cells[col_index] = align_top(
+                                    cell, spec.width, row_height, align_style
+                                )
+                            elif vertical == "middle":
+                                cells[col_index] = align_middle(
+                                    cell, spec.width, row_height, align_style
+                                )
+                            else:
+                                cells[col_index] = align_bottom(
+                                    cell, spec.width, row_height, align_style
+                                )
             else:
-                row_style = get_style(
-                    get_row_style(console, index - 1 if show_header else index)
-                )
-            for width, cell, column in zip(widths, row_cell, columns):
-                render_options = options.update(
-                    width=width,
-                    justify=column.justify,
-                    no_wrap=column.no_wrap,
-                    overflow=column.overflow,
-                    height=None,
-                    highlight=column.highlight,
-                )
-                lines = console.render_lines(
-                    cell.renderable,
-                    render_options,
-                    style=get_style(cell.style) + row_style,
-                )
-                max_height = max(max_height, len(lines))
-                cells.append(lines)
+                row_cell = row_cells[index]
+                for width, _cell, column in zip(widths, row_cell, columns):
+                    render_options = options.update(
+                        width=width,
+                        justify=column.justify,
+                        no_wrap=column.no_wrap,
+                        overflow=column.overflow,
+                        height=None,
+                        highlight=column.highlight,
+                    )
+                    lines = render_lines(
+                        _cell.renderable,
+                        render_options,
+                        style=get_style(_cell.style) + row_style,
+                    )
+                    max_height = max(max_height, len(lines))
+                    cells.append(lines)
 
-            row_height = max(len(cell) for cell in cells)
-
-            def align_cell(
-                cell: list[list[Segment]],
-                vertical: "VerticalAlignMethod",
-                width: int,
-                style: Style,
-            ) -> list[list[Segment]]:
-                if header_row:
-                    vertical = "bottom"
-                elif footer_row:
-                    vertical = "top"
-
-                if vertical == "top":
-                    return _Segment.align_top(cell, width, row_height, style)
-                elif vertical == "middle":
-                    return _Segment.align_middle(cell, width, row_height, style)
-                return _Segment.align_bottom(cell, width, row_height, style)
-
-            cells[:] = [
-                _Segment.set_shape(
-                    align_cell(
-                        cell,
-                        _cell.vertical,
-                        width,
-                        get_style(_cell.style) + row_style,
-                    ),
-                    width,
-                    max_height,
-                )
-                for width, _cell, cell, column in zip(widths, row_cell, cells, columns)
-            ]
+                row_height = max(len(cell) for cell in cells)
+                for col_index, (width, _cell, cell) in enumerate(
+                    zip(widths, row_cell, cells)
+                ):
+                    vertical = (
+                        "bottom"
+                        if header_row
+                        else ("top" if footer_row else _cell.vertical)
+                    )
+                    align_style = get_style(_cell.style) + row_style
+                    if vertical == "top":
+                        aligned = align_top(cell, width, row_height, align_style)
+                    elif vertical == "middle":
+                        aligned = align_middle(cell, width, row_height, align_style)
+                    else:
+                        aligned = align_bottom(cell, width, row_height, align_style)
+                    cells[col_index] = set_shape(aligned, width, max_height)
 
             if _box:
                 if last and show_footer:
@@ -966,23 +1301,30 @@ class Table(JupyterMixin):
                         _box.get_row(widths, "foot", edge=show_edge), border_style
                     )
                     yield new_line
-                left, right, _divider = box_segments[0 if first else (2 if last else 1)]
+                left, right, _divider, divider_has_text = box_segments[
+                    0 if first else (2 if last else 1)
+                ]
 
                 # If the column divider is whitespace also style it with the row background
-                divider = (
-                    _divider
-                    if _divider.text.strip()
-                    else _Segment(
+                if divider_has_text or (
+                    not has_row_style and not (_divider.style and _divider.style.link)
+                ):
+                    divider = _divider
+                else:
+                    divider = _Segment(
                         _divider.text, row_style.background_style + _divider.style
                     )
-                )
+
                 for line_no in range(max_height):
                     if show_edge:
                         yield left
-                    for last_cell, rendered_cell in loop_last(cells):
-                        yield from rendered_cell[line_no]
-                        if not last_cell:
+                    if single_column:
+                        yield from cells[0][line_no]
+                    else:
+                        for col_index in range(last_col_index):
+                            yield from cells[col_index][line_no]
                             yield divider
+                        yield from cells[last_col_index][line_no]
                     if show_edge:
                         yield right
                     yield new_line
@@ -991,29 +1333,36 @@ class Table(JupyterMixin):
                     for rendered_cell in cells:
                         yield from rendered_cell[line_no]
                     yield new_line
+
             if _box and first and show_header:
                 yield _Segment(
                     _box.get_row(widths, "head", edge=show_edge), border_style
                 )
                 yield new_line
+
             end_section = row and row.end_section
             if _box and (show_lines or leading or end_section):
                 if (
                     not last
-                    and not (show_footer and index >= len(row_cells) - 2)
+                    and not (show_footer and index >= total_rows - 2)
                     and not (show_header and header_row)
                 ):
                     if leading:
-                        mid_row = _Segment(
-                            _box.get_row(widths, "mid", edge=show_edge), border_style
-                        )
+                        if mid_row_segment is None:
+                            mid_row_segment = _Segment(
+                                _box.get_row(widths, "mid", edge=show_edge),
+                                border_style,
+                            )
                         for _ in range(leading):
-                            yield mid_row
+                            yield mid_row_segment
                             yield new_line
                     else:
-                        yield _Segment(
-                            _box.get_row(widths, "row", edge=show_edge), border_style
-                        )
+                        if row_separator_segment is None:
+                            row_separator_segment = _Segment(
+                                _box.get_row(widths, "row", edge=show_edge),
+                                border_style,
+                            )
+                        yield row_separator_segment
                         yield new_line
 
         if _box and show_edge:
