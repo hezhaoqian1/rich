@@ -1416,7 +1416,7 @@ class Console:
                 and render_options.height is None
                 and type(self).render is Console.render
                 and "render" not in self.__dict__
-                and not (style and style.link)
+                and (style is None or (type(style) is Style and not style.link))
                 and (out := self._try_render_ascii_line(renderable, render_options))
                 is not None
             ):

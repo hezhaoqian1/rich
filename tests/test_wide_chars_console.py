@@ -425,3 +425,55 @@ def test_console_fast_path_rejects_overflowing_strings(
     lines = console.render_lines(sample, opts, pad=False)
     assert lines == console.render_lines(rendered_text, opts, pad=False)
     assert ["".join(seg.text for seg in line) for line in lines] == expected_lines
+
+
+def test_render_lines_style_subclass_override_invokes_add() -> None:
+    """Style subclass overriding __add__ must not be bypassed by OPT-6 render_lines fast path."""
+    add_calls: list[Style | None] = []
+    override_style = Style(color="green", bold=True)
+
+    class _CustomStyle(Style):
+        def __add__(self, style: Style | None) -> Style:
+            add_calls.append(style)
+            return override_style
+
+    console = _make_console(width=12, highlight=False)
+    opts = console.options.update(
+        width=10, height=None, justify="default", overflow="fold"
+    )
+    custom = _CustomStyle(color="red")
+
+    lines = console.render_lines("hello", opts, style=custom, pad=False)
+    assert add_calls, "_CustomStyle.__add__ was bypassed by render_lines fast path"
+    assert lines == [[Segment("hello", override_style)]]
+
+    # Also verify exact parity against non-str Text renderable with pad=True
+    add_calls.clear()
+    padded_str_lines = console.render_lines("hello", opts, style=custom, pad=True)
+    assert add_calls
+    expected_text_lines = console.render_lines(
+        Text("hello"), opts, style=custom, pad=True
+    )
+    assert padded_str_lines == expected_text_lines
+
+
+def test_render_lines_non_style_argument_raises_type_error() -> None:
+    """Passing a non-Style object as style raises TypeError (never AttributeError or silent bypass)."""
+
+    class _FakeStyleWithLink:
+        link: str | None = None
+
+        def __add__(self, other: object) -> Style:
+            raise TypeError("unsupported operand type for +")
+
+    console = _make_console(width=12, highlight=False)
+    opts = console.options.update(
+        width=10, height=None, justify="default", overflow="fold"
+    )
+    render_lines_dynamic = getattr(console, "render_lines")
+
+    with pytest.raises(TypeError):
+        render_lines_dynamic("hello", opts, style="red", pad=False)
+
+    with pytest.raises(TypeError):
+        render_lines_dynamic("hello", opts, style=_FakeStyleWithLink(), pad=False)
