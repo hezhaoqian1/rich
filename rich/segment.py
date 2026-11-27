@@ -6,9 +6,9 @@ from typing import TYPE_CHECKING, Iterable, NamedTuple, Sequence
 
 from .cells import (
     _is_single_cell_widths,
+    _split_text,
     cached_cell_len,
     cell_len,
-    get_character_cell_size,
     set_cell_size,
 )
 from .repr import Result, rich_repr
@@ -42,6 +42,11 @@ class ControlType(IntEnum):
 ControlCode = (
     tuple[ControlType] | tuple[ControlType, int | str] | tuple[ControlType, int, int]
 )
+
+
+@lru_cache(1024 * 16)
+def _split_text_cached(text: str, cut: int) -> tuple[str, str]:
+    return _split_text(text, cut)
 
 
 @rich_repr()
@@ -91,7 +96,6 @@ class Segment(NamedTuple):
         return self.control is not None
 
     @classmethod
-    @lru_cache(1024 * 16)
     def _split_cells(cls, segment: "Segment", cut: int) -> tuple["Segment", "Segment"]:
         """Split a segment in to two at a given cell position.
 
@@ -106,38 +110,16 @@ class Segment(NamedTuple):
             A tuple of two segments.
         """
         text, style, control = segment
-        _Segment = Segment
-        cell_length = segment.cell_length
-        if cut >= cell_length:
-            return segment, _Segment("", style, control)
-
-        cell_size = get_character_cell_size
-
-        pos = int((cut / cell_length) * len(text))
-
-        while True:
-            before = text[:pos]
-            cell_pos = cell_len(before)
-            out_by = cell_pos - cut
-            if not out_by:
-                return (
-                    _Segment(before, style, control),
-                    _Segment(text[pos:], style, control),
-                )
-            if out_by == -1 and cell_size(text[pos]) == 2:
-                return (
-                    _Segment(text[:pos] + " ", style, control),
-                    _Segment(" " + text[pos + 1 :], style, control),
-                )
-            if out_by == +1 and cell_size(text[pos - 1]) == 2:
-                return (
-                    _Segment(text[: pos - 1] + " ", style, control),
-                    _Segment(" " + text[pos:], style, control),
-                )
-            if cell_pos < cut:
-                pos += 1
-            else:
-                pos -= 1
+        if control:
+            return (cls("", style), segment) if cut <= 0 else (segment, cls("", style))
+        if cut <= 0:
+            return cls("", style, control), segment
+        left, right = (
+            _split_text_cached(text, cut) if len(text) < 512 else _split_text(text, cut)
+        )
+        if not right:
+            return segment, cls("", style, control)
+        return cls(left, style, control), cls(right, style, control)
 
     def split_cells(self, cut: int) -> tuple["Segment", "Segment"]:
         """Split segment in to two segments at the specified column.
@@ -152,7 +134,12 @@ class Segment(NamedTuple):
             tuple[Segment, Segment]: Two segments.
         """
         text, style, control = self
-        assert cut >= 0
+        if control:
+            return (
+                (Segment("", style), self) if cut <= 0 else (self, Segment("", style))
+            )
+        if cut <= 0:
+            return Segment("", style, control), self
 
         if _is_single_cell_widths(text):
             # Fast path with all 1 cell characters
