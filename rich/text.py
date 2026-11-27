@@ -1,5 +1,5 @@
 import re
-from functools import partial, reduce
+from functools import lru_cache, partial, reduce
 from math import gcd
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Callable, Iterable, NamedTuple, Pattern, Union
@@ -25,6 +25,17 @@ DEFAULT_OVERFLOW: "OverflowMethod" = "fold"
 
 
 _re_whitespace = re.compile(r"\s+$")
+
+
+@lru_cache(maxsize=256)
+def _compile_named_groups(
+    re_highlight: Pattern[str], style_prefix: str
+) -> tuple[tuple[int, str], ...]:
+    return tuple(
+        (group_index, f"{style_prefix}{name}")
+        for name, group_index in re_highlight.groupindex.items()
+    )
+
 
 TextType = Union[str, "Text"]
 """A plain string or a :class:`Text` instance."""
@@ -603,6 +614,7 @@ class Text(JupyterMixin):
         plain = self.plain
         if isinstance(re_highlight, str):
             re_highlight = re.compile(re_highlight)
+        named_groups = _compile_named_groups(re_highlight, style_prefix)
         for match in re_highlight.finditer(plain):
             get_span = match.span
             if style:
@@ -612,10 +624,10 @@ class Text(JupyterMixin):
                     append_span(_Span(start, end, match_style))
 
             count += 1
-            for name in match.groupdict().keys():
-                start, end = get_span(name)
-                if start != -1 and end > start:
-                    append_span(_Span(start, end, f"{style_prefix}{name}"))
+            for group_index, group_style in named_groups:
+                start, end = get_span(group_index)
+                if start < end:
+                    append_span(_Span(start, end, group_style))
         return count
 
     def highlight_words(
