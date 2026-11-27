@@ -1,3 +1,4 @@
+import os
 from enum import IntEnum
 from functools import lru_cache
 from itertools import filterfalse
@@ -44,9 +45,9 @@ ControlCode = (
 )
 
 
-@lru_cache(1024 * 16)
-def _split_text_cached(text: str, cut: int) -> tuple[str, str]:
-    return _split_text(text, cut)
+@lru_cache(4096)
+def _split_text_cached(text: str, cut: int, unicode_version: str) -> tuple[str, str]:
+    return _split_text(text, cut, unicode_version)
 
 
 @rich_repr()
@@ -110,16 +111,19 @@ class Segment(NamedTuple):
             A tuple of two segments.
         """
         text, style, control = segment
-        if control:
-            return (cls("", style), segment) if cut <= 0 else (segment, cls("", style))
         if cut <= 0:
-            return cls("", style, control), segment
+            return cls("", style), segment
+        if control is not None:
+            return segment, cls("", style)
+        unicode_version = os.environ.get("UNICODE_VERSION", "latest")
         left, right = (
-            _split_text_cached(text, cut) if len(text) < 512 else _split_text(text, cut)
+            _split_text_cached(text, cut, unicode_version)
+            if len(text) < 512
+            else _split_text(text, cut, unicode_version)
         )
         if not right:
-            return segment, cls("", style, control)
-        return cls(left, style, control), cls(right, style, control)
+            return segment, cls("", style)
+        return cls(left, style), cls(right, style)
 
     def split_cells(self, cut: int) -> tuple["Segment", "Segment"]:
         """Split segment in to two segments at the specified column.
@@ -133,21 +137,20 @@ class Segment(NamedTuple):
         Returns:
             tuple[Segment, Segment]: Two segments.
         """
+        cls = type(self)
         text, style, control = self
-        if control:
-            return (
-                (Segment("", style), self) if cut <= 0 else (self, Segment("", style))
-            )
         if cut <= 0:
-            return Segment("", style, control), self
+            return cls("", style), self
+        if control is not None:
+            return self, cls("", style)
 
         if _is_single_cell_widths(text):
             # Fast path with all 1 cell characters
             if cut >= len(text):
-                return self, Segment("", style, control)
+                return self, cls("", style)
             return (
-                Segment(text[:cut], style, control),
-                Segment(text[cut:], style, control),
+                cls(text[:cut], style),
+                cls(text[cut:], style),
             )
 
         return self._split_cells(self, cut)

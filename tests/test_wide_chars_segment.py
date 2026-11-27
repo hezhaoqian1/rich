@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from typing import Sequence
+
 import pytest
 
-from rich.cells import cell_len
+from rich._unicode_data import load as load_cell_table
+from rich.cells import cached_cell_len, cell_len, get_character_cell_size
 from rich.control import Control
-from rich.segment import ControlType, Segment
+from rich.segment import ControlCode, ControlType, Segment
 from rich.style import Style
 
 ENGLAND_FLAG = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
@@ -121,13 +124,13 @@ def test_split_cells_ascii_control_segment_not_split_or_duplicated() -> None:
 
 
 def test_split_cells_empty_list_control_unhashable_safe() -> None:
-    """A Segment with an empty list control payload splits cleanly without unhashable TypeError."""
+    """A Segment with an empty list control payload stays atomic without unhashable TypeError."""
     seg = Segment("💩", None, [])
+    assert seg.is_control is True
     left, right = seg.split_cells(1)
-    assert left == Segment(" ", None, [])
-    assert right == Segment(" ", None, [])
-    assert left.cell_length == 1
-    assert right.cell_length == 1
+    assert left is seg
+    assert right == Segment("")
+    assert right.control is None
 
 
 @pytest.mark.parametrize(
@@ -216,3 +219,87 @@ def test_split_cells_preserves_segment_subclass() -> None:
     left_neg, right_neg = SubSegment._split_cells(sub, -1)
     assert type(left_neg) is SubSegment
     assert right_neg is sub
+
+
+@pytest.mark.parametrize("control", [(), []])
+def test_split_cells_empty_sequence_control_segments_not_split_or_duplicated(
+    control: Sequence[ControlCode],
+) -> None:
+    """Empty-sequence control segments (is_control=True) are atomic and never fabricate control copies."""
+    seg = Segment("abc", None, control)
+    assert seg.is_control is True
+
+    left1, right1 = seg.split_cells(1)
+    assert left1 is seg
+    assert right1 == Segment("")
+    assert right1.control is None
+
+    left0, right0 = seg.split_cells(0)
+    assert left0 == Segment("")
+    assert left0.control is None
+    assert right0 is seg
+
+
+def test_split_cells_respects_unicode_version_env_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changing UNICODE_VERSION does not serve stale _split_text_cached results."""
+    try:
+        monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+        assert Segment("🚀").split_cells(1) == (Segment(" "), Segment(" "))
+
+        monkeypatch.setenv("UNICODE_VERSION", "4.1.0")
+        assert Segment("🚀").split_cells(1) == (Segment("🚀"), Segment(""))
+
+        monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+        assert Segment("🚀").split_cells(1) == (Segment(" "), Segment(" "))
+    finally:
+        load_cell_table.cache_clear()
+        get_character_cell_size.cache_clear()
+        cached_cell_len.cache_clear()
+
+
+def test_split_cells_preserves_subclass_across_all_branches() -> None:
+    """Segment.split_cells returns subclass instances consistently across every branch."""
+
+    class _SubSegment(Segment):
+        pass
+
+    # ASCII fast path
+    left_ascii, right_ascii = _SubSegment("hello").split_cells(2)
+    assert type(left_ascii) is _SubSegment
+    assert type(right_ascii) is _SubSegment
+    assert left_ascii == _SubSegment("he")
+    assert right_ascii == _SubSegment("llo")
+
+    # Grapheme path
+    left_cjk, right_cjk = _SubSegment("你好").split_cells(2)
+    assert type(left_cjk) is _SubSegment
+    assert type(right_cjk) is _SubSegment
+    assert left_cjk == _SubSegment("你")
+    assert right_cjk == _SubSegment("好")
+
+    # cut <= 0 path
+    seg_zero = _SubSegment("你好")
+    left_zero, right_zero = seg_zero.split_cells(0)
+    assert type(left_zero) is _SubSegment
+    assert type(right_zero) is _SubSegment
+    assert left_zero == _SubSegment("")
+    assert right_zero is seg_zero
+
+    # Control path (empty-sequence control)
+    seg_ctrl = _SubSegment("abc", None, ())
+    left_ctrl, right_ctrl = seg_ctrl.split_cells(1)
+    assert type(left_ctrl) is _SubSegment
+    assert type(right_ctrl) is _SubSegment
+    assert left_ctrl is seg_ctrl
+    assert right_ctrl == _SubSegment("")
+    assert right_ctrl.control is None
+
+    # cut >= len path
+    seg_over = _SubSegment("abc")
+    left_over, right_over = seg_over.split_cells(10)
+    assert type(left_over) is _SubSegment
+    assert type(right_over) is _SubSegment
+    assert left_over is seg_over
+    assert right_over == _SubSegment("")
