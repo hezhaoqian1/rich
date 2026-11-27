@@ -1,0 +1,341 @@
+"""Regression & randomized layout invariant tests for Rich Table (wide CJK/emoji + edge options)."""
+
+from __future__ import annotations
+
+import io
+import random
+
+import pytest
+
+from rich import box
+from rich.cells import cell_len, split_graphemes
+from rich.console import Console, JustifyMethod, OverflowMethod
+from rich.measure import Measurement
+from rich.padding import PaddingDimensions
+from rich.table import Column, Table
+from rich.text import Text
+
+DANGLING_PREFIXES = (
+    "\ufe0f",
+    "\u0301",
+    "\u0327",
+    "\u200d",
+    "\u20e3",
+    "\U0001f3fb",
+    "\U0001f3fc",
+    "\U0001f3fd",
+    "\U0001f3fe",
+    "\U0001f3ff",
+)
+
+FULL_BOX_DIVIDERS: dict[box.Box, tuple[str, str]] = {
+    box.SQUARE: ("│", "┌┬┐├┼┤└┴┘"),
+    box.ROUNDED: ("│", "╭┬╮├┼┤╰┴╯"),
+    box.HEAVY_HEAD: ("│┃", "┏┳┓┡╇┩├┼┤└┴┘"),
+    box.DOUBLE: ("║", "╔╦╗╠╬╣╚╩╝"),
+}
+
+_TOKENS = (
+    "你好 世界 中文 测试 表格对齐 繁體中文 東京 サーバー 折り返し 안녕하세요 한글 "
+    "Hello World status OK 200 v2.1 longwordXYZ "
+    "， 。 ！ ？ （ ） 【 】 《 》 ： ； \u201c \u201d ＡＢＣ １２３ \u3000 "
+    "🚀 🔥 😀 \u2764\ufe0f \u26a0\ufe0f 👩\u200d🔧 👨\u200d👩\u200d👧\u200d👦 "
+    "\u2764\ufe0f\u200d🔥 👍\U0001f3fd \u270c\U0001f3fd 🇨🇳 🇺🇸 🇯🇵 🇺🇸🇬🇧 "
+    "1\ufe0f\u20e3 cafe\u0301 เป็นเกม"
+).split(" ") + [" "]
+
+
+def _make_console(width: int) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=width,
+        height=60,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+
+
+def _render_lines(table: Table, width: int) -> list[str]:
+    console = _make_console(width)
+    console.print(table)
+    return console.export_text(styles=False).splitlines()
+
+
+def _divider_columns(line: str, chars: str) -> list[int]:
+    positions: list[int] = []
+    col = 0
+    spans, _ = split_graphemes(line)
+    for start, end, width in spans:
+        if end - start == 1 and line[start] in chars:
+            positions.append(col)
+        col += width
+    return positions
+
+
+def test_d1_zero_collapsed_widths_does_not_crash_ratio_distribute() -> None:
+    """D-1: Narrow table whose collapsed column widths reach 0 never raises AssertionError."""
+    table = Table(width=4, min_width=5, expand=True, box=box.MINIMAL, padding=(0, 0))
+    table.add_column("A", min_width=8)
+    table.add_column("B", min_width=6, ratio=4)
+    table.add_column("C")
+    table.add_row("1", "2", "3")
+
+    lines = _render_lines(table, width=5)
+    assert lines
+    assert all(cell_len(ln) <= 5 for ln in lines)
+
+
+def test_d2_column_min_width_exceeding_console_preserves_right_border() -> None:
+    """D-2: col.min_width >= console.width still clamps to available width and keeps right border."""
+    table = Table(box=box.SQUARE, padding=(0, 0), show_header=False)
+    table.add_column("A", min_width=8)
+    table.add_row("中文")
+
+    lines = _render_lines(table, width=8)
+    assert lines == ["┌──────┐", "│中文  │", "└──────┘"]
+    assert all(cell_len(ln) == 8 for ln in lines)
+
+
+def test_d3_stale_table_width_after_remeasure_expands_accurately() -> None:
+    """D-3: Re-measured widths after collapse update table_width before expansion distribution."""
+    table = Table(
+        box=box.SQUARE,
+        expand=True,
+        padding=(0, 0),
+        show_header=False,
+    )
+    table.add_column("A")
+    table.add_column("B")
+    table.add_row("", "简体中文表格测试数据")
+
+    lines = _render_lines(table, width=12)
+    assert lines
+    assert all(cell_len(ln) == 12 for ln in lines)
+    assert all(ln.startswith(("┌", "│", "├", "└")) for ln in lines)
+    assert all(ln.endswith(("┐", "│", "┤", "┘")) for ln in lines)
+
+
+@pytest.mark.parametrize("leading", [1, 2, 3])
+def test_d4_leading_rows_emit_separate_lines_with_intact_borders(leading: int) -> None:
+    """D-4: leading=1/2/3 yields one box row per line rather than concatenating borders inline."""
+    table = Table(box=box.SQUARE, padding=(0, 1), leading=leading)
+    table.add_column("A")
+    table.add_row("中")
+    table.add_row("文")
+
+    lines = _render_lines(table, width=10)
+    expected = (
+        ["┌────┐", "│ A  │", "├────┤", "│ 中 │"]
+        + ["│    │"] * leading
+        + ["│ 文 │", "└────┘"]
+    )
+    assert lines == expected
+    assert all(cell_len(ln) == 6 for ln in lines)
+
+
+@pytest.mark.parametrize(
+    "padding",
+    [(0, 1), (0, 2), (0, 3, 0, 1), (0, 1, 0, 3)],
+)
+@pytest.mark.parametrize("pad_edge", [True, False])
+def test_d5_collapse_padding_symmetric_and_asymmetric_alignment(
+    padding: PaddingDimensions, pad_edge: bool
+) -> None:
+    """D-5: collapse_padding preserves fixed column widths without truncating CJK content."""
+    table = Table(
+        Column("A", width=4),
+        Column("B", width=4),
+        box=box.SQUARE,
+        padding=padding,
+        collapse_padding=True,
+        pad_edge=pad_edge,
+    )
+    table.add_row("中文", "世界")
+
+    lines = _render_lines(table, width=40)
+    assert len({cell_len(ln) for ln in lines}) == 1
+    top_dividers = _divider_columns(lines[0], "┌┬┐")
+    for line in lines[1:]:
+        chars = "┌┬┐├┼┤└┴┘" if line[0] in "┌├└" else "│"
+        assert _divider_columns(line, chars) == top_dividers
+    rendered_text = "\n".join(lines)
+    assert "中文" in rendered_text
+    assert "世界" in rendered_text
+    assert "…" not in rendered_text
+
+
+def test_d_new_5_expand_true_with_smaller_min_width_expands_to_console_width() -> None:
+    """D-NEW-5: expand=True expands to console width even when min_width < console width."""
+    table = Table(
+        title=Text("【表格对齐東京。】"),
+        box=box.DOUBLE,
+        expand=True,
+        min_width=7,
+        show_header=False,
+        show_edge=False,
+        padding=(0, 0),
+    )
+    table.add_column("A", no_wrap=True)
+    table.add_row("🇺🇸🇬🇧")
+    table.add_row("サーバー👨\u200d👩\u200d👧\u200d👦")
+
+    lines = _render_lines(table, width=12)
+    assert lines
+    assert all(cell_len(ln) == 12 for ln in lines)
+
+
+def test_t_new_1_title_and_caption_text_end_and_overflow_ignore_without_mutation() -> (
+    None
+):
+    """T-NEW-1: Text(end='', overflow='ignore') title/caption render cleanly without mutating caller Text."""
+    title = Text("超长中文标题🚀🇺🇸🇬🇧测试", end="", overflow="ignore")
+    caption = Text("超长中文说明👩\u200d🔧测试", end="", overflow="ignore")
+    table = Table(title=title, caption=caption, box=box.SQUARE, expand=True)
+    table.add_column("列")
+    table.add_row("你好")
+
+    lines = _render_lines(table, width=12)
+    assert lines
+    assert all(cell_len(ln) == 12 for ln in lines)
+    # Border starts on its own line (title ended with newline internally)
+    assert any(ln.startswith("┌") and ln.endswith("┐") for ln in lines)
+    # Caller's Text objects must remain unmutated
+    assert title.end == ""
+    assert title.overflow == "ignore"
+    assert caption.end == ""
+    assert caption.overflow == "ignore"
+
+
+def test_t_new_3_empty_table_measure_and_render() -> None:
+    """T-NEW-3: Empty Table() measures to Measurement(0, 0) and renders cleanly."""
+    console = _make_console(width=20)
+    table = Table()
+    assert table.__rich_measure__(console, console.options) == Measurement(0, 0)
+    console.print(table)
+    assert console.export_text(styles=False).strip() == ""
+
+
+@pytest.mark.parametrize("bad_ratio", [-1, -2, -5])
+def test_t_new_4_negative_column_ratio_renders_safely(bad_ratio: int) -> None:
+    """T-NEW-4: Negative Column(ratio=...) with expand=True renders cleanly without crashing."""
+    table = Table(
+        Column("列一", ratio=bad_ratio),
+        Column("列二", ratio=2),
+        box=box.SQUARE,
+        expand=True,
+    )
+    table.add_row("你好世界", "🚀 English")
+
+    lines = _render_lines(table, width=24)
+    assert lines
+    assert all(cell_len(ln) == 24 for ln in lines)
+
+
+def test_randomized_cjk_english_punctuation_emoji_table_invariants() -> None:
+    """150 deterministic multi-option tables verify width, borders, dividers & grapheme integrity."""
+    rng = random.Random(20261128)
+    widths = (6, 8, 10, 12, 15, 20, 28, 40, 60)
+    box_choices: tuple[box.Box | None, ...] = (
+        box.SQUARE,
+        box.ROUNDED,
+        box.HEAVY_HEAD,
+        box.DOUBLE,
+        box.SIMPLE,
+        box.MINIMAL,
+        None,
+    )
+    paddings: tuple[tuple[int, int] | tuple[int, int, int, int], ...] = (
+        (0, 1),
+        (0, 0),
+        (0, 2),
+        (0, 3, 0, 1),
+        (0, 1, 0, 3),
+    )
+    justifies: tuple[JustifyMethod, ...] = ("left", "center", "right", "full")
+    overflows: tuple[OverflowMethod, ...] = ("ellipsis", "fold", "crop")
+
+    for _ in range(150):
+        width = rng.choice(widths)
+        ncols = rng.randint(1, 4)
+        bx = rng.choice(box_choices)
+        expand = rng.choice((True, False))
+        show_edge = rng.choice((True, True, False))
+        title = (
+            Text(
+                "".join(rng.choices(_TOKENS, k=rng.randint(1, 4))),
+                end="" if rng.random() < 0.3 else "\n",
+                overflow="ignore" if rng.random() < 0.3 else None,
+            )
+            if rng.random() < 0.35
+            else None
+        )
+        table = Table(
+            title=title,
+            min_width=rng.choice((None, None, rng.randint(4, min(width, 16)))),
+            box=bx,
+            padding=rng.choice(paddings),
+            collapse_padding=rng.choice((False, True)),
+            pad_edge=rng.choice((True, False)),
+            expand=expand,
+            show_header=rng.choice((True, True, False)),
+            show_footer=rng.choice((False, False, True)),
+            show_edge=show_edge,
+            show_lines=rng.choice((False, True)),
+            leading=rng.choice((0, 0, 1, 2, 3)),
+        )
+        for _ in range(ncols):
+            table.add_column(
+                Text("".join(rng.choices(_TOKENS, k=rng.randint(1, 3)))),
+                footer=Text("尾") if table.show_footer else "",
+                justify=rng.choice(justifies),
+                overflow=rng.choice(overflows),
+                width=rng.choice((None, None, rng.randint(2, 10))),
+                min_width=rng.choice((None, None, rng.randint(1, 8))),
+                max_width=rng.choice((None, None, rng.randint(2, 12))),
+                ratio=rng.choice((None, None, -1, 0, 1, 2, 3)),
+                no_wrap=rng.choice((False, True)),
+            )
+        for _ in range(rng.randint(1, 3)):
+            table.add_row(
+                *[
+                    Text("".join(rng.choices(_TOKENS, k=rng.randint(1, 5))))
+                    for _ in range(ncols)
+                ]
+            )
+
+        lines = _render_lines(table, width)
+        assert lines
+
+        # Width & no-dangling-mark invariants on every rendered line
+        for line in lines:
+            w_line = cell_len(line)
+            if expand:
+                assert (
+                    w_line == width
+                ), f"Expected width {width}, got {w_line}: {line!r}"
+            else:
+                assert w_line <= width, f"Overflowed width {width} ({w_line}): {line!r}"
+            assert not line.startswith(DANGLING_PREFIXES), f"Dangling mark: {line!r}"
+            for cell_slice in line.replace("┃", "│").replace("║", "│").split("│"):
+                inner = cell_slice.lstrip(" ")
+                assert not inner.startswith(
+                    DANGLING_PREFIXES
+                ), f"Dangling mark in cell: {cell_slice!r}"
+
+        # Rectangular box borders & vertical divider column alignment
+        if bx in FULL_BOX_DIVIDERS and show_edge:
+            vchars, jchars = FULL_BOX_DIVIDERS[bx]
+            all_edge = set(vchars + jchars)
+            body = [ln for ln in lines if ln and ln[0] in all_edge]
+            if len(body) >= 2:
+                assert len({cell_len(ln) for ln in body}) == 1
+                top_chars = jchars if body[0][0] in jchars else vchars
+                top_cols = _divider_columns(body[0], top_chars)
+                for row_line in body[1:]:
+                    chars = jchars if row_line[0] in jchars else vchars
+                    assert _divider_columns(row_line, chars) == top_cols
