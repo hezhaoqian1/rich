@@ -1,0 +1,236 @@
+"""Deterministic layout width & grapheme-boundary invariants for wide Unicode text."""
+
+from __future__ import annotations
+
+import io
+import random
+from typing import Any
+
+import pytest
+
+from rich import box
+from rich.align import AlignMethod
+from rich.cells import cell_len
+from rich.columns import Columns
+from rich.console import Console, JustifyMethod, OverflowMethod
+from rich.padding import Padding
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.table import Table
+from rich.text import Text
+
+WIDTHS = (6, 10, 15, 20, 31, 40, 80)
+BOX_LEFT_BORDERS = frozenset("╭╰│┌└┏┗┃┡├")
+DANGLING_PREFIXES = ("\ufe0f", "\u0301", "\u0327", "\u200d", "\u20e3")
+
+MIXED_SAMPLES: tuple[str, ...] = (
+    "简体中文测试 Hello World",
+    "日本語テキスト：折り返し処理，完了！",
+    "안녕하세요 한글+English 레이아웃",
+    "ＡＢＣ１２３ — fullwidth & ASCII",
+    "cafe\u0301 na\u00efve a\u0301\u0327",
+    "เป็นเกมที่ต้องมีความอดทน",
+    "Status \u26a0\ufe0f: \u2764\ufe0f OK 🚀🔥",
+    "Team: 👩\u200d🔧 👨\u200d👩\u200d👧\u200d👦 \u2764\ufe0f\u200d🔥 \U0001f3f3\ufe0f\u200d🌈",
+    "Keycap 1\ufe0f\u20e3 👍\U0001f3fd 東京サーバー",
+)
+SHORT_TITLES: tuple[str, ...] = (
+    "中文标题",
+    "🔥 Hotfix",
+    "cafe\u0301 \u2764\ufe0f",
+    "👩\u200d🔧 状態",
+    "ＡＢＣ 1\ufe0f\u20e3",
+)
+_RANDOM_TOKENS = (
+    "hello width 中文 日本語 한글 ，。 ＡＢ cafe\u0301 ที่ 🚀 "
+    "\u2764\ufe0f 👍\U0001f3fd 👩\u200d🔧 \u2764\ufe0f\u200d🔥 "
+    "👨\u200d👩\u200d👧\u200d👦 1\ufe0f\u20e3"
+).split(" ") + [" "]
+_OVERFLOWS: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis")
+
+
+def _make_console(width: int) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=width,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+
+
+def _render_lines(renderable: Any, width: int) -> list[str]:
+    console = _make_console(width)
+    console.print(renderable)
+    lines = console.export_text(styles=False).splitlines()
+    assert lines, f"Expected non-empty rendered output at width={width}"
+    return lines
+
+
+def _assert_no_dangling_marks(lines: list[str]) -> None:
+    for line in lines:
+        assert not line.startswith(DANGLING_PREFIXES), f"Dangling mark: {line!r}"
+        inner = line.lstrip(" │┃")
+        assert not inner.startswith(DANGLING_PREFIXES), f"Dangling mark: {line!r}"
+
+
+def _assert_rectangular_box(lines: list[str], max_width: int) -> None:
+    box_lines = [ln for ln in lines if ln and ln[0] in BOX_LEFT_BORDERS]
+    assert len(box_lines) >= 2
+    widths = {cell_len(ln) for ln in box_lines}
+    assert len(widths) == 1, f"Ragged box widths {sorted(widths)}: {box_lines!r}"
+    assert next(iter(widths)) <= max_width
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("expand", [True, False])
+@pytest.mark.parametrize("overflow", _OVERFLOWS)
+def test_table_layout_width_and_rectangularity(
+    width: int, expand: bool, overflow: OverflowMethod
+) -> None:
+    """Tables satisfy exact width when expanded and rectangular width <= target otherwise."""
+    pad = (0, 1) if width >= 10 else (0, 0)
+    table = Table(title=Text("混合表格 🚀"), box=box.SQUARE, expand=expand, padding=pad)
+    table.add_column(Text("键 Key"), justify="left", overflow=overflow)
+    table.add_column(Text("值 ❤️"), justify="right", overflow=overflow)
+    for idx in range(3):
+        table.add_row(Text(SHORT_TITLES[idx]), Text(MIXED_SAMPLES[idx * 2]))
+
+    lines = _render_lines(table, width)
+    _assert_no_dangling_marks(lines)
+    if expand:
+        assert all(cell_len(ln) == width for ln in lines)
+    else:
+        assert all(cell_len(ln) <= width for ln in lines)
+        _assert_rectangular_box(lines, width)
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("expand", [True, False])
+def test_panel_layout_width_and_rectangularity(width: int, expand: bool) -> None:
+    """Panels with CJK/emoji titles & subtitles maintain exact or rectangular widths."""
+    pad = (0, 1) if width >= 8 else (0, 0)
+    for idx, sample in enumerate(MIXED_SAMPLES[:4]):
+        title = Text(SHORT_TITLES[idx % len(SHORT_TITLES)])
+        panel = Panel(
+            Text(sample),
+            title=title,
+            subtitle=Text("状态 ✅"),
+            expand=expand,
+            padding=pad,
+        )
+        lines = _render_lines(panel, width)
+        _assert_no_dangling_marks(lines)
+        if expand:
+            assert all(cell_len(ln) == width for ln in lines)
+        else:
+            assert all(cell_len(ln) <= width for ln in lines)
+            _assert_rectangular_box(lines, width)
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+def test_rule_exact_width_with_cjk_emoji_titles(width: int, align: AlignMethod) -> None:
+    """Rule always renders lines whose display width exactly equals target width."""
+    for title in SHORT_TITLES:
+        lines = _render_lines(Rule(Text(title), align=align), width)
+        _assert_no_dangling_marks(lines)
+        assert all(cell_len(ln) == width for ln in lines)
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("expand", [True, False])
+def test_padding_width_invariants(width: int, expand: bool) -> None:
+    """Padding renders exact width when expand=True and <= width when expand=False."""
+    for sample in MIXED_SAMPLES[:4]:
+        lines = _render_lines(Padding(Text(sample), (0, 1), expand=expand), width)
+        _assert_no_dangling_marks(lines)
+        assert all(
+            (cell_len(ln) == width if expand else cell_len(ln) <= width) for ln in lines
+        )
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("expand", [True, False])
+def test_columns_never_exceeds_target_width(width: int, expand: bool) -> None:
+    """Columns with mixed CJK/emoji items never overflows target console width."""
+    items = [Text(s) for s in MIXED_SAMPLES[:5]]
+    lines = _render_lines(Columns(items, expand=expand, padding=(0, 1)), width)
+    _assert_no_dangling_marks(lines)
+    assert all(cell_len(ln) <= width for ln in lines)
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("overflow", _OVERFLOWS)
+@pytest.mark.parametrize("justify", ["left", "center", "right"])
+def test_text_wrap_bounded_width_and_no_dangling_marks(
+    width: int, overflow: OverflowMethod, justify: JustifyMethod
+) -> None:
+    """Text.wrap keeps every line <= target width without detaching VS16/combining marks."""
+    console = _make_console(width)
+    for sample in MIXED_SAMPLES:
+        wrapped = Text(sample).wrap(console, width, justify=justify, overflow=overflow)
+        lines = [line.plain for line in wrapped]
+        _assert_no_dangling_marks(lines)
+        assert all(cell_len(ln) <= width for ln in lines)
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("overflow", _OVERFLOWS)
+def test_text_truncate_pad_exact_width(width: int, overflow: OverflowMethod) -> None:
+    """Text.truncate(width, pad=True) always produces exact target cell width."""
+    for sample in MIXED_SAMPLES:
+        text = Text(sample)
+        text.truncate(width, overflow=overflow, pad=True)
+        assert cell_len(text.plain) == width
+        _assert_no_dangling_marks([text.plain])
+
+
+def test_seeded_randomized_mixed_layout_invariants() -> None:
+    """Deterministic seeded randomized inputs preserve layout width invariants across widgets."""
+    rng = random.Random(20261128)
+    samples = [
+        "".join(rng.choices(_RANDOM_TOKENS, k=rng.randint(3, 8))) for _ in range(16)
+    ]
+    for idx, sample in enumerate(samples):
+        w = WIDTHS[idx % len(WIDTHS)]
+        title = SHORT_TITLES[idx % len(SHORT_TITLES)]
+        pad = (0, 1) if w >= 8 else (0, 0)
+        ov = _OVERFLOWS[idx % 3]
+
+        tbl = Table(title=Text(title), expand=True, padding=pad)
+        tbl.add_column(Text("Col"), overflow=ov)
+        tbl.add_row(Text(sample))
+        fixed_objs = (
+            Panel(Text(sample), title=Text(title), expand=True, padding=pad),
+            tbl,
+            Rule(Text(sample)),
+            Padding(Text(sample), pad, expand=True),
+        )
+        for obj in fixed_objs:
+            lines = _render_lines(obj, w)
+            assert all(cell_len(ln) == w for ln in lines)
+            _assert_no_dangling_marks(lines)
+
+        trunc = Text(sample)
+        trunc.truncate(w, overflow=ov, pad=True)
+        assert cell_len(trunc.plain) == w
+        _assert_no_dangling_marks([trunc.plain])
+
+        wrapped = [
+            ln.plain for ln in Text(sample).wrap(_make_console(w), w, overflow="fold")
+        ]
+        assert all(cell_len(ln) <= w for ln in wrapped)
+        _assert_no_dangling_marks(wrapped)
+
+        tight = _render_lines(
+            Panel(Text(sample), title=Text(title), expand=False, padding=pad), w
+        )
+        assert all(cell_len(ln) <= w for ln in tight)
+        _assert_rectangular_box(tight, w)
+        _assert_no_dangling_marks(tight)
