@@ -529,7 +529,7 @@ class Table(JupyterMixin):
         get_padding_width = self._get_padding_width
         extra_width = self._extra_width
         if self.expand:
-            ratios = [col.ratio or 0 for col in columns if col.flexible]
+            ratios = [max(0, col.ratio or 0) for col in columns if col.flexible]
             if any(ratios):
                 fixed_widths = [
                     0 if column.flexible else _range.maximum
