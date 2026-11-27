@@ -6,11 +6,14 @@ import io
 
 import pytest
 
+from rich import box
 from rich.align import AlignMethod
 from rich.cells import cell_len
 from rich.console import Console
 from rich.measure import Measurement
+from rich.padding import PaddingDimensions
 from rich.panel import Panel
+from rich.table import Table
 
 LONG_CJK_TITLE = "很长的中文标题测试用于验证固定宽度面板不会被撑宽 🚀"
 LONG_CJK_SUBTITLE = "很长的中文副标题测试用于验证底部边框宽度一致 🔥"
@@ -100,3 +103,211 @@ def test_panel_fit_still_expands_for_long_cjk_title_when_width_is_none() -> None
     assert [cell_len(line) for line in lines] == [rendered_width] * 3
     assert lines[0].startswith("╭") and lines[0].endswith("╮")
     assert lines[2].startswith("╰") and lines[2].endswith("╯")
+
+
+@pytest.mark.parametrize("subtitle_align", ["left", "center", "right"])
+def test_panel_fit_expands_and_measures_for_cjk_emoji_subtitle(
+    subtitle_align: AlignMethod,
+) -> None:
+    """Panel.fit expands and measures wide enough for a CJK/emoji subtitle without truncation."""
+    console = _make_console(width=100)
+    subtitle = "中英文混排副标题（全角标点）🚀"
+    panel = Panel.fit("短", subtitle=subtitle, subtitle_align=subtitle_align)
+
+    expected_width = cell_len(subtitle) + 6
+    measurement = panel.__rich_measure__(console, console.options)
+    assert measurement.minimum >= expected_width
+    assert expected_width <= measurement.maximum < 100
+
+    console.print(panel)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 3
+    assert subtitle in lines[2]
+    assert "…" not in lines[2]
+    rendered_width = cell_len(lines[0])
+    assert rendered_width == expected_width
+    assert [cell_len(line) for line in lines] == [rendered_width] * 3
+    assert measurement.maximum >= rendered_width
+    assert lines[0].startswith("╭") and lines[0].endswith("╮")
+    assert lines[1].startswith("│") and lines[1].endswith("│")
+    assert "短" in lines[1]
+    assert lines[2].startswith("╰") and lines[2].endswith("╯")
+
+
+def test_panel_fit_widens_for_subtitle_longer_than_title() -> None:
+    """Panel.fit widens to fit a CJK/emoji subtitle wider than both content and title."""
+    console = _make_console(width=100)
+    title = "标题"
+    subtitle = "比标题更长的中文副标题 👍🏽"
+    panel = Panel.fit("短", title=title, subtitle=subtitle)
+
+    expected_width = cell_len(subtitle) + 6
+    measurement = panel.__rich_measure__(console, console.options)
+    assert measurement.maximum >= expected_width
+
+    console.print(panel)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 3
+    assert title in lines[0]
+    assert subtitle in lines[2]
+    assert "…" not in lines[0]
+    assert "…" not in lines[2]
+    assert [cell_len(line) for line in lines] == [expected_width] * 3
+    assert lines[0].startswith("╭") and lines[0].endswith("╮")
+    assert lines[1].startswith("│") and lines[1].endswith("│")
+    assert lines[2].startswith("╰") and lines[2].endswith("╯")
+
+
+@pytest.mark.parametrize("subtitle_align", ["left", "center", "right"])
+@pytest.mark.parametrize("expand", [True, False])
+def test_panel_fixed_width_caps_overflowing_cjk_subtitle_at_panel_width(
+    subtitle_align: AlignMethod, expand: bool
+) -> None:
+    """Fixed-width Panel(..., width=16, subtitle=...) caps long CJK/emoji subtitle at width=16."""
+    console = _make_console(width=80)
+    panel = Panel(
+        "内容",
+        width=16,
+        subtitle="这是一个超出面板宽度的中文副标题 🚀",
+        subtitle_align=subtitle_align,
+        expand=expand,
+    )
+    assert console.measure(panel) == Measurement(16, 16)
+
+    console.print(panel)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 3
+    assert [cell_len(line) for line in lines] == [16, 16, 16]
+    assert lines[0].startswith("╭") and lines[0].endswith("╮")
+    assert lines[1].startswith("│") and lines[1].endswith("│")
+    assert "内容" in lines[1]
+    assert lines[2].startswith("╰") and lines[2].endswith("╯")
+    assert "这是一个" in lines[2]
+    assert "🚀" not in lines[2]
+
+
+def test_panel_with_cjk_subtitle_nested_inside_table_cell_not_truncated() -> None:
+    """Panels with CJK subtitles (custom padding and Panel.fit) nested in Table cells stay intact."""
+    console = _make_console(width=80)
+    sub_padded = "中英文副标题"
+    sub_fit = "中文副标题"
+    padded_panel = Panel("内容", padding=(0, 3), subtitle=sub_padded)
+    fit_panel = Panel.fit("短", subtitle=sub_fit)
+
+    assert (
+        padded_panel.__rich_measure__(console, console.options).maximum
+        >= cell_len(sub_padded) + 6
+    )
+    assert (
+        fit_panel.__rich_measure__(console, console.options).maximum
+        >= cell_len(sub_fit) + 6
+    )
+
+    table = Table(box=box.SQUARE)
+    table.add_column("带边距面板")
+    table.add_column("自适应面板")
+    table.add_row(padded_panel, fit_panel)
+
+    console.print(table)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert lines
+    assert len({cell_len(line) for line in lines}) == 1
+    assert cell_len(lines[0]) <= 80
+    rendered = "\n".join(lines)
+    assert sub_padded in rendered
+    assert sub_fit in rendered
+    assert "…" not in rendered
+
+
+def test_panel_subtitle_edge_cases_clamping_empty_and_expand_false() -> None:
+    """Subtitle wider than console clamps cleanly, empty subtitle matches None, expand=False fits."""
+    # Subtitle wider than options.max_width must clamp strictly to max_width
+    huge_subtitle = "超长中文副标题用于验证绝不超过终端最大宽度限制 🚀🔥"
+    for panel in (
+        Panel.fit("短", subtitle=huge_subtitle),
+        Panel("短", subtitle=huge_subtitle),
+    ):
+        narrow_console = _make_console(width=24)
+        assert narrow_console.measure(panel).maximum <= 24
+        narrow_console.print(panel)
+        narrow_lines = narrow_console.export_text(styles=False).splitlines()
+        assert len(narrow_lines) == 3
+        assert [cell_len(line) for line in narrow_lines] == [24, 24, 24]
+        assert narrow_lines[0].startswith("╭") and narrow_lines[0].endswith("╮")
+        assert narrow_lines[2].startswith("╰") and narrow_lines[2].endswith("╯")
+
+    # Empty subtitle="" behaves identically to subtitle=None
+    con_empty = _make_console(width=60)
+    con_none = _make_console(width=60)
+    p_empty = Panel.fit("内容", subtitle="")
+    p_none = Panel.fit("内容", subtitle=None)
+    assert con_empty.measure(p_empty) == con_none.measure(p_none)
+    con_empty.print(p_empty)
+    con_none.print(p_none)
+    assert con_empty.export_text(styles=False) == con_none.export_text(styles=False)
+
+    # Panel(expand=False, title=..., subtitle=...) expands cleanly to fit subtitle
+    con_no_expand = _make_console(width=80)
+    title = "主标题"
+    subtitle = "较长的中英文副标题 test 🚀"
+    p_no_expand = Panel("短", expand=False, title=title, subtitle=subtitle)
+    expected_width = cell_len(subtitle) + 6
+    measurement = p_no_expand.__rich_measure__(con_no_expand, con_no_expand.options)
+    assert expected_width <= measurement.maximum < 80
+    con_no_expand.print(p_no_expand)
+    no_expand_lines = con_no_expand.export_text(styles=False).splitlines()
+    assert len(no_expand_lines) == 3
+    assert title in no_expand_lines[0]
+    assert subtitle in no_expand_lines[2]
+    assert "…" not in no_expand_lines[2]
+    assert [cell_len(line) for line in no_expand_lines] == [expected_width] * 3
+
+
+@pytest.mark.parametrize(
+    "title,subtitle,padding,expected_width",
+    [
+        ("中文标题长一点", None, 0, 20),
+        ("中文标题", None, (0, 3), 14),
+        (None, "中文副标题长一点", 0, 22),
+        (None, "中文副标题", (0, 3), 16),
+    ],
+)
+def test_panel_measure_matches_rendered_width_for_non_default_padding(
+    title: str | None,
+    subtitle: str | None,
+    padding: PaddingDimensions,
+    expected_width: int,
+) -> None:
+    """Title/subtitle measurement uses +4 border width independent of body padding (no truncation or phantom space)."""
+    console = _make_console(width=80)
+    panel = Panel.fit("OK", title=title, subtitle=subtitle, padding=padding)
+
+    measurement = panel.__rich_measure__(console, console.options)
+    assert measurement == Measurement(expected_width, expected_width)
+
+    console.print(panel)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 3
+    assert [cell_len(line) for line in lines] == [expected_width] * 3
+    if title is not None:
+        assert title in lines[0]
+    if subtitle is not None:
+        assert subtitle in lines[2]
+
+    # When nested in a Table cell with padding=0, neither title nor subtitle is truncated
+    if padding == 0:
+        table_console = _make_console(width=80)
+        table = Table(box=box.SQUARE)
+        table.add_column("Panel")
+        table.add_row(panel)
+        table_console.print(table)
+        rendered_table = table_console.export_text(styles=False)
+        if title is not None:
+            assert title in rendered_table
+        if subtitle is not None:
+            assert subtitle in rendered_table

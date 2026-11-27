@@ -206,6 +206,9 @@ class Panel(JupyterMixin):
         title_text = self._title
         if title_text is not None:
             title_text.stylize_before(border_style)
+        subtitle_text = self._subtitle
+        if subtitle_text is not None:
+            subtitle_text.stylize_before(border_style)
 
         child_width = (
             width - 2
@@ -219,6 +222,8 @@ class Panel(JupyterMixin):
             child_height -= 2
         if title_text is not None:
             child_width = min(width - 2, max(child_width, title_text.cell_len + 2))
+        if subtitle_text is not None:
+            child_width = min(width - 2, max(child_width, subtitle_text.cell_len + 2))
 
         width = child_width + 2
         child_options = options.update(
@@ -250,10 +255,6 @@ class Panel(JupyterMixin):
             yield line_end
             yield new_line
 
-        subtitle_text = self._subtitle
-        if subtitle_text is not None:
-            subtitle_text.stylize_before(border_style)
-
         if subtitle_text is None or width <= 4:
             yield Segment(box.get_bottom([width - 2]), border_style)
         else:
@@ -275,23 +276,27 @@ class Panel(JupyterMixin):
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> "Measurement":
+        if self.width is not None:
+            return Measurement(self.width, self.width)
+
         _title = self._title
+        _subtitle = self._subtitle
         _, right, _, left = Padding.unpack(self.padding)
         padding = left + right
-        renderables = [self.renderable, _title] if _title else [self.renderable]
 
-        if self.width is None:
-            width = (
-                measure_renderables(
-                    console,
-                    options.update_width(options.max_width - padding - 2),
-                    renderables,
-                ).maximum
-                + padding
-                + 2
-            )
-        else:
-            width = self.width
+        width = (
+            measure_renderables(
+                console,
+                options.update_width(options.max_width - padding - 2),
+                [self.renderable],
+            ).maximum
+            + padding
+            + 2
+        )
+        if _title is not None:
+            width = max(width, min(options.max_width, _title.cell_len + 4))
+        if _subtitle is not None:
+            width = max(width, min(options.max_width, _subtitle.cell_len + 4))
         return Measurement(width, width)
 
 
