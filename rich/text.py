@@ -697,7 +697,28 @@ class Text(JupyterMixin):
     ) -> Measurement:
         text = self.plain
         lines = text.splitlines()
-        max_text_width = max(cell_len(line) for line in lines) if lines else 0
+        if "\t" in text:
+            tab_size = (
+                console.tab_size if self.tab_size is None else self.tab_size
+            ) or 8
+
+            def _line_width(line: str) -> int:
+                if "\t" not in line:
+                    return cell_len(line)
+                parts = line.split("\t")
+                if tab_size <= 0:
+                    return sum(cell_len(part) for part in parts)
+                cell_position = 0
+                for part in parts[:-1]:
+                    cell_position += cell_len(part) + 1
+                    tab_remainder = cell_position % tab_size
+                    if tab_remainder:
+                        cell_position += tab_size - tab_remainder
+                return cell_position + cell_len(parts[-1])
+
+            max_text_width = max(_line_width(line) for line in lines) if lines else 0
+        else:
+            max_text_width = max(cell_len(line) for line in lines) if lines else 0
         words = text.split()
         min_text_width = (
             max(cell_len(word) for word in words) if words else max_text_width
