@@ -310,6 +310,8 @@ class Table(JupyterMixin):
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> Measurement:
+        if not self.columns:
+            return Measurement(0, 0)
         max_width = options.max_width
         if self.width is not None:
             max_width = self.width
