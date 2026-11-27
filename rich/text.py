@@ -686,7 +686,7 @@ class Text(JupyterMixin):
             options.max_width,
             justify=justify,
             overflow=overflow,
-            tab_size=tab_size or 8,
+            tab_size=tab_size,
             no_wrap=pick_bool(self.no_wrap, options.no_wrap, False),
         )
         all_lines = Text("\n").join(lines)
@@ -696,18 +696,18 @@ class Text(JupyterMixin):
         self, console: "Console", options: "ConsoleOptions"
     ) -> Measurement:
         text = self.plain
+        tab_size = console.tab_size if self.tab_size is None else self.tab_size
+        has_tabs = "\t" in text
+        if has_tabs and tab_size <= 0:
+            text = text.replace("\t", "")
+            has_tabs = False
         lines = text.splitlines()
-        if "\t" in text:
-            tab_size = (
-                console.tab_size if self.tab_size is None else self.tab_size
-            ) or 8
+        if has_tabs:
 
             def _line_width(line: str) -> int:
                 if "\t" not in line:
                     return cell_len(line)
                 parts = line.split("\t")
-                if tab_size <= 0:
-                    return sum(cell_len(part) for part in parts)
                 cell_position = 0
                 for part in parts[:-1]:
                     cell_position += cell_len(part) + 1

@@ -235,9 +235,7 @@ def test_measure_respects_custom_and_console_tab_size(
     measurement = console.measure(text)
     assert measurement.maximum == expected_max
 
-    effective_tab_size = (
-        console.tab_size if text_tab_size is None else text_tab_size
-    ) or 8
+    effective_tab_size = console.tab_size if text_tab_size is None else text_tab_size
     expanded = text.copy()
     expanded.expand_tabs(effective_tab_size)
     assert measurement.maximum == cell_len(expanded.plain)
@@ -263,3 +261,71 @@ def test_table_with_cjk_tab_cells_renders_single_line_aligned_rows() -> None:
     table_width = cell_len(lines[0])
     assert table_width <= 60
     assert all(cell_len(line) == table_width for line in lines)
+
+
+@pytest.mark.parametrize(
+    "sample,expected_plain,expected_width",
+    [
+        ("a\tb", "ab", 2),
+        ("中文\t测试", "中文测试", 8),
+        ("\u2764\t\ufe0f", "\u2764\ufe0f", 2),
+        ("\u261d\t\U0001f3fd", "\u261d\U0001f3fd", 2),
+        ("👩\u200d\t🔧", "👩\u200d🔧", 2),
+    ],
+)
+def test_text_tab_size_zero_measure_and_render_parity(
+    sample: str, expected_plain: str, expected_width: int
+) -> None:
+    """Text(..., tab_size=0) strips tabs in both __rich_measure__ and __rich_console__ (not or 8)."""
+    text = Text(sample, tab_size=0)
+
+    console = _make_console(width=40)
+    assert console.measure(text) == Measurement(expected_width, expected_width)
+    rendered = "".join(segment.text for segment in console.render(text)).splitlines()
+    assert rendered == [expected_plain]
+
+    table_console = _make_console(width=40)
+    table = Table(box=box.SQUARE, expand=False)
+    table.add_column("Col")
+    table.add_row(Text(sample, tab_size=0))
+    table_console.print(table)
+    lines = table_console.export_text(styles=False).splitlines()
+    assert len(lines) == 5
+    expected_inner = max(cell_len("Col"), expected_width)
+    assert cell_len(lines[0]) == expected_inner + 4
+    assert lines[3].strip("│ ") == expected_plain
+    assert all(cell_len(line) == cell_len(lines[0]) for line in lines)
+
+
+def test_console_tab_size_zero_with_text_tab_size_none() -> None:
+    """Console(tab_size=0) with Text(..., tab_size=None) measures and renders stripped tabs."""
+    console = _make_console(width=40, tab_size=0)
+    text = Text("中文\t测试", tab_size=None)
+
+    assert console.measure(text) == Measurement(8, 8)
+    console.print(text)
+    assert console.export_text(styles=False).splitlines() == ["中文测试"]
+
+
+@pytest.mark.parametrize(
+    "sample,text_tab_size,expected_plain,expected_max",
+    [
+        ("中文\t测试", 4, "中文    测试", 12),
+        ("中文\t测试", None, "中文    测试", 12),
+        ("中\t测试", 4, "中  测试", 8),
+        ("中\t测试", None, "中      测试", 12),
+    ],
+)
+def test_text_positive_and_default_tab_size_non_regression(
+    sample: str,
+    text_tab_size: int | None,
+    expected_plain: str,
+    expected_max: int,
+) -> None:
+    """Positive Text.tab_size and default Console(tab_size=8) continue expanding tabs consistently."""
+    console = _make_console(width=40, tab_size=8)
+    text = Text(sample, tab_size=text_tab_size)
+
+    assert console.measure(text).maximum == expected_max
+    rendered = "".join(segment.text for segment in console.render(text)).splitlines()
+    assert rendered == [expected_plain]
