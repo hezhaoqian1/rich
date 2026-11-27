@@ -251,6 +251,8 @@ def _split_text(
         return "", text
 
     spans, cell_length = split_graphemes(text, unicode_version)
+    if cell_position >= cell_length:
+        return text, ""
 
     # Guess initial offset
     offset = int((cell_position / cell_length) * len(spans))
@@ -258,8 +260,6 @@ def _split_text(
 
     while True:
         if left_size == cell_position:
-            if offset >= len(spans):
-                return text, ""
             split_index = spans[offset][0]
             return text[:split_index], text[split_index:]
         if left_size < cell_position:
@@ -291,6 +291,8 @@ def split_text(
     Returns:
         Tuple to two split strings.
     """
+    if cell_position <= 0:
+        return "", text
     if _is_single_cell_widths(text):
         return text[:cell_position], text[cell_position:]
     return _split_text(text, cell_position, unicode_version)
@@ -307,14 +309,14 @@ def set_cell_size(text: str, total: int, unicode_version: str = "auto") -> str:
     Returns:
         A string with cell size equal to total.
     """
+    if total <= 0:
+        return ""
     if _is_single_cell_widths(text):
         size = len(text)
         if size < total:
             return text + " " * (total - size)
         return text[:total]
-    if total <= 0:
-        return ""
-    cell_size = cell_len(text)
+    cell_size = cell_len(text, unicode_version)
     if cell_size == total:
         return text
     if cell_size < total:
