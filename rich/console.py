@@ -2199,17 +2199,53 @@ class Console:
         not_terminal = not self.is_terminal
         if self.no_color and color_system:
             buffer = Segment.remove_color(buffer)
-        for text, style, control in buffer:
-            if style:
-                append(
-                    style.render(
-                        text,
-                        color_system=color_system,
-                        legacy_windows=legacy_windows,
+        _Style = Style
+        if color_system is None:
+            for text, style, control in buffer:
+                if style is None:
+                    if not (not_terminal and control):
+                        append(text)
+                elif type(style) is _Style:
+                    if not style._null or not (not_terminal and control):
+                        append(text)
+                elif style:
+                    append(
+                        style.render(
+                            text,
+                            color_system=None,
+                            legacy_windows=legacy_windows,
+                        )
                     )
-                )
-            elif not (not_terminal and control):
-                append(text)
+                elif not (not_terminal and control):
+                    append(text)
+        else:
+            allow_links = not legacy_windows
+            for text, style, control in buffer:
+                if style is None:
+                    if not (not_terminal and control):
+                        append(text)
+                elif type(style) is _Style:
+                    if not style._null:
+                        if text:
+                            attrs = style._ansi
+                            if attrs is None:
+                                attrs = style._make_ansi_codes(color_system)
+                            rendered = f"\x1b[{attrs}m{text}\x1b[0m" if attrs else text
+                            if style._link and allow_links:
+                                rendered = f"\x1b]8;id={style._link_id};{style._link}\x1b\\{rendered}\x1b]8;;\x1b\\"
+                            append(rendered)
+                    elif not (not_terminal and control):
+                        append(text)
+                elif style:
+                    append(
+                        style.render(
+                            text,
+                            color_system=color_system,
+                            legacy_windows=legacy_windows,
+                        )
+                    )
+                elif not (not_terminal and control):
+                    append(text)
 
         rendered = "".join(output)
         return rendered
