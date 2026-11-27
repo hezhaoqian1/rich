@@ -1285,6 +1285,48 @@ class Console:
         measurement = Measurement.get(self, options or self.options, renderable)
         return measurement
 
+    def _try_render_ascii_line(
+        self, renderable: str, options: ConsoleOptions
+    ) -> str | None:
+        """Render a single-line fitting printable ASCII string without Text allocation."""
+        width = options.max_width
+        if (
+            width >= 1
+            and type(self).render_str is Console.render_str
+            and "render_str" not in self.__dict__
+            and (
+                not (
+                    options.highlight or (options.highlight is None and self._highlight)
+                )
+                or type(self.highlighter) is NullHighlighter
+                or self.highlighter is None
+            )
+            and (
+                not (options.markup or (options.markup is None and self._markup))
+                or "[" not in renderable
+            )
+            and (not self._emoji or ":" not in renderable or renderable.count(":") < 2)
+            and len(renderable) <= width
+            and renderable.isascii()
+            and renderable.isprintable()
+        ):
+            overflow = options.overflow or "fold"
+            justify = options.justify or "default"
+            if overflow == "ignore" or justify == "default" or justify == "full":
+                return renderable
+            if justify == "left":
+                return renderable + " " * (width - len(renderable))
+            if justify == "right":
+                stripped = renderable.rstrip()
+                return " " * (width - len(stripped)) + stripped
+            if justify == "center":
+                stripped = renderable.rstrip()
+                excess = width - len(stripped)
+                left = excess // 2
+                return " " * left + stripped + " " * (excess - left)
+            return renderable
+        return None
+
     def render(
         self, renderable: RenderableType, options: ConsoleOptions | None = None
     ) -> Iterable[Segment]:
@@ -1308,42 +1350,8 @@ class Console:
             return
         if (
             type(renderable) is str
-            and type(self).render_str is Console.render_str
-            and "render_str" not in self.__dict__
-            and (
-                not (
-                    _options.highlight
-                    or (_options.highlight is None and self._highlight)
-                )
-                or type(self.highlighter) is NullHighlighter
-                or self.highlighter is None
-            )
-            and (
-                not (_options.markup or (_options.markup is None and self._markup))
-                or "[" not in renderable
-            )
-            and (not self._emoji or ":" not in renderable or renderable.count(":") < 2)
-            and len(renderable) <= _options.max_width
-            and renderable.isascii()
-            and renderable.isprintable()
+            and (out := self._try_render_ascii_line(renderable, _options)) is not None
         ):
-            width = _options.max_width
-            overflow = _options.overflow or "fold"
-            justify = _options.justify or "default"
-            if overflow == "ignore" or justify == "default" or justify == "full":
-                out = renderable
-            elif justify == "left":
-                out = renderable + " " * (width - len(renderable))
-            elif justify == "right":
-                stripped = renderable.rstrip()
-                out = " " * (width - len(stripped)) + stripped
-            elif justify == "center":
-                stripped = renderable.rstrip()
-                excess = width - len(stripped)
-                left = excess // 2
-                out = " " * left + stripped + " " * (excess - left)
-            else:
-                out = renderable
             yield Segment(out)
             yield Segment("\n")
             return
@@ -1403,6 +1411,24 @@ class Console:
         """
         with self._lock:
             render_options = options or self.options
+            if (
+                type(renderable) is str
+                and render_options.height is None
+                and type(self).render is Console.render
+                and "render" not in self.__dict__
+                and not (style and style.link)
+                and (out := self._try_render_ascii_line(renderable, render_options))
+                is not None
+            ):
+                width = render_options.max_width
+                seg_style = style if style else None
+                line_segs = [Segment(out, seg_style)]
+                if len(out) < width and pad:
+                    line_segs.append(Segment(" " * (width - len(out)), style))
+                if new_lines:
+                    line_segs.append(Segment("\n"))
+                return [line_segs]
+
             _rendered = self.render(renderable, render_options)
             if style:
                 _rendered = Segment.apply_style(_rendered, style)
