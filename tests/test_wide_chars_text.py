@@ -10,8 +10,10 @@ from rich import box
 from rich._wrap import divide_line
 from rich.align import AlignMethod
 from rich.cells import cell_len
-from rich.console import Console, OverflowMethod
+from rich.console import Console, JustifyMethod, OverflowMethod
 from rich.measure import Measurement
+from rich.segment import Segment
+from rich.style import Style
 from rich.table import Table
 from rich.text import Span, Text
 
@@ -329,3 +331,120 @@ def test_text_positive_and_default_tab_size_non_regression(
     assert console.measure(text).maximum == expected_max
     rendered = "".join(segment.text for segment in console.render(text)).splitlines()
     assert rendered == [expected_plain]
+
+
+def _render_via_full_wrap_path(
+    text: Text,
+    console: Console,
+    width: int,
+    *,
+    justify: JustifyMethod = "left",
+    overflow: OverflowMethod = "fold",
+) -> list[Segment]:
+    """Reference output via Text.wrap() + Text.render() bypassing any __rich_console__ fast path."""
+    tab_size = console.tab_size if text.tab_size is None else text.tab_size
+    lines = text.wrap(
+        console,
+        width,
+        justify=justify,
+        overflow=overflow,
+        tab_size=tab_size,
+    )
+    return list(Text("\n").join(lines).render(console, end=text.end))
+
+
+def test_text_fast_path_rejects_ansi_escape_sequences() -> None:
+    """Text.__rich_console__ rejects ANSI escape codes from the printable-ASCII fast path."""
+    console = _make_console(width=20)
+    text = Text("\x1b[31mhi\x1b[0m", end="")
+    opts = console.options.update(width=20, justify="left", overflow="fold")
+
+    rendered = list(console.render(text, opts))
+    expected = _render_via_full_wrap_path(text, console, 20, justify="left")
+    assert rendered == expected
+    # '\x1b' has cell_len 0, so full path pads to exact cell_len 20 (11 spaces, not 9)
+    assert cell_len("".join(seg.text for seg in rendered)) == 20
+    assert rendered[0].text.endswith(" " * 11)
+
+
+def test_text_fast_path_rejects_tab_characters() -> None:
+    """Text.__rich_console__ rejects tabs from the printable-ASCII fast path and expands them."""
+    console = _make_console(width=12, tab_size=8)
+    text = Text("a\tb", end="")
+    opts = console.options.update(width=12, justify="left", overflow="fold")
+
+    rendered = list(console.render(text, opts))
+    expected = _render_via_full_wrap_path(text, console, 12, justify="left")
+    assert rendered == expected
+    joined = "".join(seg.text for seg in rendered)
+    assert "\t" not in joined
+    assert joined == "a       b   "
+    assert cell_len(joined) == 12
+
+
+@pytest.mark.parametrize(
+    "sample,expected_cell_len",
+    [
+        ("a\u200bb", 2),  # ZWSP
+        ("a\u200db", 1),  # ZWJ
+        ("e\u0301", 1),  # combining acute
+        ("a\x00b", 2),  # NUL
+    ],
+)
+def test_text_fast_path_rejects_zero_width_and_combining_chars(
+    sample: str, expected_cell_len: int
+) -> None:
+    """Text.__rich_console__ rejects zero-width/combining/NUL chars so padding uses cell_len."""
+    console = _make_console(width=10)
+    text = Text(sample, end="")
+    opts = console.options.update(width=10, justify="left", overflow="fold")
+
+    rendered = list(console.render(text, opts))
+    expected = _render_via_full_wrap_path(text, console, 10, justify="left")
+    assert rendered == expected
+    joined = "".join(seg.text for seg in rendered)
+    assert cell_len(joined) == 10
+    assert joined == sample + " " * (10 - expected_cell_len)
+
+
+def test_text_fast_path_rejects_styled_and_spanned_text() -> None:
+    """Text.__rich_console__ rejects styled or spanned ASCII Text from the unstyled fast path."""
+    console = _make_console(width=10)
+    opts = console.options.update(width=10, justify="left", overflow="fold")
+
+    styled = Text("hello", style="red", end="")
+    rendered_styled = list(console.render(styled, opts))
+    assert rendered_styled == _render_via_full_wrap_path(styled, console, 10)
+    assert rendered_styled == [Segment("hello     ", Style(color="red"))]
+
+    spanned = Text("hello", spans=[Span(0, 2, "bold")], end="")
+    rendered_spanned = list(console.render(spanned, opts))
+    assert rendered_spanned == _render_via_full_wrap_path(spanned, console, 10)
+    assert rendered_spanned == [
+        Segment("he", Style(bold=True)),
+        Segment("llo     ", Style.null()),
+    ]
+
+
+@pytest.mark.parametrize(
+    "overflow,expected_lines",
+    [
+        ("fold", ["abcde", "fghij"]),
+        ("crop", ["abcde"]),
+        ("ellipsis", ["abcd…"]),
+    ],
+)
+def test_text_fast_path_rejects_overflowing_text(
+    overflow: OverflowMethod, expected_lines: list[str]
+) -> None:
+    """Text.__rich_console__ rejects strings with len(plain) > max_width and applies overflow."""
+    console = _make_console(width=5)
+    text = Text("abcdefghij", end="")
+    opts = console.options.update(width=5, justify="left", overflow=overflow)
+
+    rendered = list(console.render(text, opts))
+    expected = _render_via_full_wrap_path(
+        text, console, 5, justify="left", overflow=overflow
+    )
+    assert rendered == expected
+    assert "".join(seg.text for seg in rendered).splitlines() == expected_lines
