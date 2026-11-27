@@ -80,8 +80,8 @@ class Rule(JupyterMixin):
             side_width = (width - cell_len(title_text.plain)) // 2
             left = Text(characters * (side_width // chars_len + 1))
             left.truncate(side_width - 1)
-            right_length = width - cell_len(left.plain) - cell_len(title_text.plain)
-            right = Text(characters * (side_width // chars_len + 1))
+            right_length = width - cell_len(left.plain) - cell_len(title_text.plain) - 2
+            right = Text(characters * (right_length // chars_len + 1))
             right.truncate(right_length)
             rule_text.append(left.plain + " ", self.style)
             rule_text.append(title_text)
@@ -90,10 +90,16 @@ class Rule(JupyterMixin):
             title_text.truncate(truncate_width, overflow="ellipsis")
             rule_text.append(title_text)
             rule_text.append(" ")
-            rule_text.append(characters * (width - rule_text.cell_len), self.style)
+            right_length = width - rule_text.cell_len
+            right = Text(characters * (right_length // chars_len + 1))
+            right.truncate(right_length)
+            rule_text.append(right.plain, self.style)
         elif self.align == "right":
             title_text.truncate(truncate_width, overflow="ellipsis")
-            rule_text.append(characters * (width - title_text.cell_len - 1), self.style)
+            left_length = width - title_text.cell_len - 1
+            left = Text(characters * (left_length // chars_len + 1))
+            left.truncate(left_length)
+            rule_text.append(left.plain, self.style)
             rule_text.append(" ")
             rule_text.append(title_text)
 
