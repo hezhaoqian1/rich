@@ -36,13 +36,16 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
     Returns:
         A list of indices to break the line at.
     """
+    if width <= 0:
+        return []
     break_positions: list[int] = []  # offsets to insert the breaks at
     append = break_positions.append
     cell_offset = 0
     _cell_len = cell_len
 
     for start, _end, word in words(text):
-        word_length = _cell_len(word.rstrip())
+        stripped_word = word.rstrip()
+        word_length = _cell_len(stripped_word)
         remaining_space = width - cell_offset
         word_fits_remaining_space = remaining_space >= word_length
 
@@ -56,12 +59,13 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
                 # place it on the next line...
                 if fold:
                     # Fold the word across multiple lines.
-                    folded_word = chop_cells(word, width=width)
+                    folded_word = chop_cells(stripped_word, width=width)
+                    trailing_whitespace = _cell_len(word) - word_length
                     for last, line in loop_last(folded_word):
                         if start:
                             append(start)
                         if last:
-                            cell_offset = _cell_len(line)
+                            cell_offset = _cell_len(line) + trailing_whitespace
                         else:
                             start += len(line)
                 else:
