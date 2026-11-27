@@ -6,6 +6,7 @@ import io
 
 import pytest
 
+from rich._wrap import divide_line
 from rich.align import AlignMethod
 from rich.console import Console, OverflowMethod
 from rich.text import Span, Text
@@ -140,3 +141,40 @@ def test_expand_tabs_non_positive_tab_size_strips_tabs_preserving_spans(
     assert ("中文", "bold") in styled_slices
     assert ("テスト", "cyan") in styled_slices
     assert ("OK", "green") in styled_slices
+
+
+@pytest.mark.parametrize("text", ["hello", "中文", "あいうえ 123"])
+@pytest.mark.parametrize("width", [0, -1, -5])
+@pytest.mark.parametrize("fold", [True, False])
+def test_divide_line_non_positive_width_returns_empty(
+    text: str, width: int, fold: bool
+) -> None:
+    """divide_line with width <= 0 returns [] cleanly for both fold=True and fold=False."""
+    assert divide_line(text, width, fold=fold) == []
+
+
+def test_wrap_zero_width_returns_single_empty_line() -> None:
+    """Text.wrap at width=0 returns a single empty Text line without crashing."""
+    console = _make_console(width=10)
+    lines = Text("hello").wrap(console, 0)
+    assert [line.plain for line in lines] == [""]
+
+
+@pytest.mark.parametrize(
+    "sample,width,expected",
+    [
+        ("あいうえ 123", 4, ["あい", "うえ", "123"]),
+        ("あいうえ   1234", 4, ["あい", "うえ", "1234"]),
+        ("あいうえ\u3000123", 4, ["あい", "うえ", "123"]),
+        ("12345678   1234", 4, ["1234", "5678", "1234"]),
+        ("123456 78", 4, ["1234", "56 ", "78"]),
+        ("あいう\u3000a", 4, ["あい", "う\u3000", "a"]),
+    ],
+)
+def test_wrap_folded_word_with_trailing_whitespace_no_leading_space_or_blank_line(
+    sample: str, width: int, expected: list[str]
+) -> None:
+    """Folding a long word followed by ASCII or fullwidth whitespace avoids leading spaces & blank lines."""
+    console = _make_console(width=width)
+    lines = Text(sample).wrap(console, width, overflow="fold")
+    assert [line.plain for line in lines] == expected
