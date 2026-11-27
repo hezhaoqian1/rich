@@ -489,11 +489,14 @@ class Table(JupyterMixin):
         def render_annotation(
             text: TextType, style: StyleType, justify: "JustifyMethod" = "center"
         ) -> "RenderResult":
-            render_text = (
-                console.render_str(text, style=style, highlight=False)
-                if isinstance(text, str)
-                else text
-            )
+            if isinstance(text, str):
+                render_text = console.render_str(text, style=style, highlight=False)
+            else:
+                render_text = text.copy()
+                if not render_text.end.endswith("\n"):
+                    render_text.end += "\n"
+                if render_text.overflow == "ignore":
+                    render_text.overflow = "fold"
             return console.render(
                 render_text, options=render_options.update(justify=justify)
             )
