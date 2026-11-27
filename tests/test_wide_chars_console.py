@@ -7,6 +7,7 @@ from typing import Any, Iterable
 
 import pytest
 
+from rich.cells import cell_len
 from rich.console import (
     Console,
     ConsoleOptions,
@@ -289,3 +290,138 @@ def test_render_and_render_lines_match_render_str_for_colons_markup_and_highligh
     assert console.render_lines(sample, opts, pad=True) == console.render_lines(
         rendered_text, opts, pad=True
     )
+
+
+def test_console_fast_path_rejects_ansi_escape_sequences() -> None:
+    """Console ASCII fast path strictly rejects ANSI escape sequences and preserves cell padding."""
+    console = _make_console(width=20, highlight=False, markup=False)
+    sample = "\x1b[31mhi\x1b[0m"
+    opts = console.options.update(
+        width=20, height=None, justify="left", overflow="fold"
+    )
+
+    assert console._try_render_ascii_line(sample, opts) is None
+    rendered_text = console.render_str(sample, markup=False, highlight=False)
+    assert list(console.render(sample, opts)) == list(
+        console.render(rendered_text, opts)
+    )
+    lines = console.render_lines(sample, opts, pad=True)
+    assert lines == console.render_lines(rendered_text, opts, pad=True)
+    assert cell_len("".join(seg.text for seg in lines[0])) == 20
+
+
+def test_console_fast_path_rejects_tab_characters() -> None:
+    """Console ASCII fast path strictly rejects tab characters so tabs expand to tab stops."""
+    console = _make_console(width=12, highlight=False)
+    sample = "a\tb"
+    opts = console.options.update(
+        width=12, height=None, justify="left", overflow="fold"
+    )
+
+    assert console._try_render_ascii_line(sample, opts) is None
+    rendered_text = console.render_str(sample, highlight=False)
+    assert list(console.render(sample, opts)) == list(
+        console.render(rendered_text, opts)
+    )
+    lines = console.render_lines(sample, opts, pad=True)
+    assert lines == console.render_lines(rendered_text, opts, pad=True)
+    joined = "".join(seg.text for seg in lines[0])
+    assert "\t" not in joined
+    assert joined == "a       b   "
+
+
+@pytest.mark.parametrize(
+    "sample,expected_cell_len",
+    [
+        ("a\u200bb", 2),  # ZWSP
+        ("a\u200db", 1),  # ZWJ
+        ("e\u0301", 1),  # combining acute
+        ("a\x00b", 2),  # NUL
+    ],
+)
+def test_console_fast_path_rejects_zero_width_and_combining_chars(
+    sample: str, expected_cell_len: int
+) -> None:
+    """Console ASCII fast path strictly rejects zero-width, combining, and NUL codepoints."""
+    console = _make_console(width=10, highlight=False)
+    opts = console.options.update(
+        width=10, height=None, justify="left", overflow="fold"
+    )
+
+    assert console._try_render_ascii_line(sample, opts) is None
+    rendered_text = console.render_str(sample, highlight=False)
+    assert list(console.render(sample, opts)) == list(
+        console.render(rendered_text, opts)
+    )
+    lines = console.render_lines(sample, opts, pad=True)
+    assert lines == console.render_lines(rendered_text, opts, pad=True)
+    joined = "".join(seg.text for seg in lines[0])
+    assert cell_len(joined) == 10
+    assert joined == sample + " " * (10 - expected_cell_len)
+
+
+def test_console_fast_path_rejects_markup_and_highlighted_strings() -> None:
+    """Console ASCII fast path rejects markup strings and highlight=True strings while accepting plain ASCII."""
+    # Positive control confirming the fast-path gate is active for plain fitting ASCII
+    plain_console = _make_console(width=10, highlight=False, markup=True)
+    plain_opts = plain_console.options.update(
+        width=10, height=None, justify="left", overflow="fold"
+    )
+    assert plain_console._try_render_ascii_line("hello", plain_opts) == "hello     "
+
+    # Markup string must be rejected by fast path and parsed into bold red style
+    markup_sample = "[bold red]hello[/]"
+    assert plain_console._try_render_ascii_line(markup_sample, plain_opts) is None
+    expected_markup = plain_console.render_str(markup_sample, highlight=False)
+    assert list(plain_console.render(markup_sample, plain_opts)) == list(
+        plain_console.render(expected_markup, plain_opts)
+    )
+    markup_lines = plain_console.render_lines(markup_sample, plain_opts, pad=True)
+    assert markup_lines == plain_console.render_lines(
+        expected_markup, plain_opts, pad=True
+    )
+    assert "[" not in "".join(seg.text for seg in markup_lines[0])
+    assert markup_lines[0][0].style == Style(color="red", bold=True)
+
+    # Highlighted string must be rejected by fast path and styled by ReprHighlighter
+    hl_console = _make_console(width=12, highlight=True, markup=False)
+    hl_opts = hl_console.options.update(
+        width=12, height=None, justify="left", overflow="fold", highlight=True
+    )
+    hl_sample = "value=42"
+    assert hl_console._try_render_ascii_line(hl_sample, hl_opts) is None
+    expected_hl = hl_console.render_str(hl_sample, markup=False, highlight=True)
+    assert list(hl_console.render(hl_sample, hl_opts)) == list(
+        hl_console.render(expected_hl, hl_opts)
+    )
+    hl_lines = hl_console.render_lines(hl_sample, hl_opts, pad=True)
+    assert hl_lines == hl_console.render_lines(expected_hl, hl_opts, pad=True)
+    assert any(seg.style for seg in hl_lines[0])
+
+
+@pytest.mark.parametrize(
+    "overflow,expected_lines",
+    [
+        ("fold", ["abcde", "fghij"]),
+        ("crop", ["abcde"]),
+        ("ellipsis", ["abcd…"]),
+    ],
+)
+def test_console_fast_path_rejects_overflowing_strings(
+    overflow: OverflowMethod, expected_lines: list[str]
+) -> None:
+    """Console ASCII fast path strictly rejects strings with len(s) > max_width."""
+    console = _make_console(width=5, highlight=False)
+    sample = "abcdefghij"
+    opts = console.options.update(
+        width=5, height=None, justify="left", overflow=overflow
+    )
+
+    assert console._try_render_ascii_line(sample, opts) is None
+    rendered_text = console.render_str(sample, highlight=False)
+    assert list(console.render(sample, opts)) == list(
+        console.render(rendered_text, opts)
+    )
+    lines = console.render_lines(sample, opts, pad=False)
+    assert lines == console.render_lines(rendered_text, opts, pad=False)
+    assert ["".join(seg.text for seg in line) for line in lines] == expected_lines
