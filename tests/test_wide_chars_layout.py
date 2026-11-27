@@ -21,7 +21,18 @@ from rich.text import Text
 
 WIDTHS = (6, 10, 15, 20, 31, 40, 80)
 BOX_LEFT_BORDERS = frozenset("╭╰│┌└┏┗┃┡├")
-DANGLING_PREFIXES = ("\ufe0f", "\u0301", "\u0327", "\u200d", "\u20e3")
+DANGLING_PREFIXES = (
+    "\ufe0f",
+    "\u0301",
+    "\u0327",
+    "\u200d",
+    "\u20e3",
+    "\U0001f3fb",
+    "\U0001f3fc",
+    "\U0001f3fd",
+    "\U0001f3fe",
+    "\U0001f3ff",
+)
 
 MIXED_SAMPLES: tuple[str, ...] = (
     "简体中文测试 Hello World",
@@ -32,19 +43,19 @@ MIXED_SAMPLES: tuple[str, ...] = (
     "เป็นเกมที่ต้องมีความอดทน",
     "Status \u26a0\ufe0f: \u2764\ufe0f OK 🚀🔥",
     "Team: 👩\u200d🔧 👨\u200d👩\u200d👧\u200d👦 \u2764\ufe0f\u200d🔥 \U0001f3f3\ufe0f\u200d🌈",
-    "Keycap 1\ufe0f\u20e3 👍\U0001f3fd 東京サーバー",
+    "Keycap 1\ufe0f\u20e3 👍\U0001f3fd \u270c\U0001f3fd 🇺🇸🇯🇵 東京サーバー",
 )
 SHORT_TITLES: tuple[str, ...] = (
     "中文标题",
     "🔥 Hotfix",
     "cafe\u0301 \u2764\ufe0f",
     "👩\u200d🔧 状態",
-    "ＡＢＣ 1\ufe0f\u20e3",
+    "🇺🇸🇯🇵 \u270c\U0001f3fd 1\ufe0f\u20e3",
 )
 _RANDOM_TOKENS = (
     "hello width 中文 日本語 한글 ，。 ＡＢ cafe\u0301 ที่ 🚀 "
-    "\u2764\ufe0f 👍\U0001f3fd 👩\u200d🔧 \u2764\ufe0f\u200d🔥 "
-    "👨\u200d👩\u200d👧\u200d👦 1\ufe0f\u20e3"
+    "\u2764\ufe0f 👍\U0001f3fd \u270c\U0001f3fd 🇺🇸🇯🇵 👩\u200d🔧 "
+    "\u2764\ufe0f\u200d🔥 👨\u200d👩\u200d👧\u200d👦 1\ufe0f\u20e3"
 ).split(" ") + [" "]
 _OVERFLOWS: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis")
 

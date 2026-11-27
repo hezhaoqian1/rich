@@ -7,15 +7,18 @@ import random
 
 import pytest
 
+from rich._unicode_data import load as load_unicode_data
 from rich.cells import (
     _split_text,
     cell_len,
     chop_cells,
+    get_character_cell_size,
     set_cell_size,
     split_graphemes,
     split_text,
 )
 from rich.console import Console
+from rich.panel import Panel
 from rich.text import Text
 
 
@@ -246,3 +249,117 @@ def test_console_width_one_fold_wide_chars_no_phantom_blank_line() -> None:
     )
     console.print(Text("x あいう", overflow="fold"))
     assert console.export_text() == "x\n \n \n \n"
+
+
+@pytest.mark.parametrize(
+    "text,expected_spans,expected_width",
+    [
+        ("🇺🇸", [(0, 2, 2)], 2),
+        ("🇨🇳", [(0, 2, 2)], 2),
+        ("🇺🇸🇬🇧", [(0, 2, 2), (2, 4, 2)], 4),
+        ("🇺🇸🇺", [(0, 2, 2), (2, 3, 1)], 3),
+        ("🇨🇳🇺🇸🇨", [(0, 2, 2), (2, 4, 2), (4, 5, 1)], 5),
+    ],
+)
+def test_regional_indicator_flag_pairs_and_odd_runs(
+    text: str, expected_spans: list[tuple[int, int, int]], expected_width: int
+) -> None:
+    """Regional Indicator pairs stay grouped into 2-cell graphemes, with odd trailing RI width 1."""
+    spans, total = split_graphemes(text)
+    assert spans == expected_spans
+    assert total == expected_width
+    assert cell_len(text) == expected_width
+
+
+@pytest.mark.parametrize(
+    "pos,expected_left,expected_right",
+    [
+        (1, " ", " 🇬🇧"),
+        (2, "🇺🇸", "🇬🇧"),
+        (3, "🇺🇸 ", " "),
+    ],
+)
+def test_regional_indicator_split_never_forges_new_flag(
+    pos: int, expected_left: str, expected_right: str
+) -> None:
+    """Splitting adjacent flags never leaves half-flags or forms a bogus Singapore '🇸🇬' flag."""
+    left, right = split_text("🇺🇸🇬🇧", pos)
+    assert (left, right) == (expected_left, expected_right)
+    assert "🇸🇬" not in left and "🇸🇬" not in right
+    assert cell_len(left) == pos
+    assert cell_len(left) + cell_len(right) == 4
+
+
+def test_panel_width_three_does_not_split_flag_across_lines() -> None:
+    """A 3-wide Panel (1-cell interior) replaces a 2-cell flag rather than splitting '🇨'/'🇳'."""
+    console = Console(
+        file=io.StringIO(),
+        width=3,
+        height=25,
+        record=True,
+        legacy_windows=False,
+        _environ={},
+    )
+    console.print(Panel(Text("🇨🇳"), padding=(0, 0), expand=False))
+    lines = console.export_text().splitlines()
+    assert lines == ["╭─╮", "│ │", "╰─╯"]
+    assert all(cell_len(ln) == 3 for ln in lines)
+
+
+NARROW_EMOJI_MODIFIER_BASES: list[str] = [
+    "\u261d\U0001f3fb",  # ☝🏻
+    "\u26f9\U0001f3fc",  # ⛹🏼
+    "\u270c\U0001f3fd",  # ✌🏽
+    "\u270d\U0001f3ff",  # ✍🏿
+    "\U0001f3cb\U0001f3fd",  # 🏋🏽
+    "\U0001f3cc\U0001f3fd",  # 🏌🏽
+    "\U0001f574\U0001f3fb",  # 🕴🏻
+    "\U0001f575\U0001f3fd",  # 🕵🏽
+    "\U0001f590\U0001f3fe",  # 🖐🏾
+]
+
+
+@pytest.mark.parametrize(
+    "text",
+    NARROW_EMOJI_MODIFIER_BASES
+    + [
+        "\u270c\U0001f3fd\ufe0f",  # ✌🏽️
+        "\u270c\ufe0f\U0001f3fd",  # ✌️🏽
+        "\U0001f3cb\U0001f3fd\u200d\u2642\ufe0f",  # 🏋🏽‍♂️
+    ],
+)
+def test_narrow_emoji_modifier_base_with_skin_tone_is_two_cells(text: str) -> None:
+    """All 9 narrow Emoji_Modifier_Base + Fitzpatrick skin-tone sequences measure width 2, single span."""
+    spans, total = split_graphemes(text)
+    assert spans == [(0, len(text), 2)]
+    assert total == 2
+    assert cell_len(text) == 2
+    assert split_text(text, 1) == (" ", " ")
+
+
+@pytest.mark.parametrize(
+    "text,expected_width",
+    [
+        ("\u270c\U0001f3fd", 2),
+        ("\u261d\U0001f3fb", 2),
+        ("\u270c\U0001f3fd\ufe0f", 2),
+        ("\u270c\ufe0f\U0001f3fd", 3),
+        ("\U0001f3cb\U0001f3fd\u200d\u2642\ufe0f", 2),
+    ],
+)
+def test_narrow_skin_tone_unicode_4_1_0_parity_no_double_widen(
+    text: str, expected_width: int
+) -> None:
+    """Under Unicode 4.1.0, cell_len and split_graphemes stay in parity without double-widening."""
+    spans, total = split_graphemes(text, unicode_version="4.1.0")
+    assert total == expected_width
+    assert cell_len(text, unicode_version="4.1.0") == total
+    assert sum(w for _, _, w in spans) == total
+    _assert_contiguous_spans(text, spans)
+
+
+def test_unicode_data_load_cache_bounded_and_nul_width_zero() -> None:
+    """_unicode_data.load cache is bounded to maxsize=64 and NUL character width is 0."""
+    assert load_unicode_data.cache_info().maxsize == 64
+    assert get_character_cell_size("\x00") == 0
+    assert cell_len("\x00") == 0
