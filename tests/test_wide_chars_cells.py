@@ -1,10 +1,22 @@
-"""Regression tests for rich.cells boundary handling and unicode_version propagation."""
+"""Regression tests for rich.cells boundary handling, ZWJ parity, and chop_cells."""
 
 from __future__ import annotations
 
+import io
+import random
+
 import pytest
 
-from rich.cells import _split_text, cell_len, set_cell_size, split_text
+from rich.cells import (
+    _split_text,
+    cell_len,
+    chop_cells,
+    set_cell_size,
+    split_graphemes,
+    split_text,
+)
+from rich.console import Console
+from rich.text import Text
 
 
 @pytest.mark.parametrize("text", ["x", "xy", "hello", "hello─world", ""])
@@ -114,3 +126,123 @@ def test_set_cell_size_honors_unicode_version(
     result = set_cell_size(text, target, unicode_version=version)
     assert result == expected
     assert cell_len(result, unicode_version=version) == target
+
+
+def _assert_contiguous_spans(text: str, spans: list[tuple[int, int, int]]) -> None:
+    if not text:
+        assert spans == []
+        return
+    assert spans[0][0] == 0
+    assert spans[-1][1] == len(text)
+    for idx, (start, end, width) in enumerate(spans):
+        assert start < end
+        assert width >= 0
+        if idx > 0:
+            assert spans[idx - 1][1] == start
+
+
+@pytest.mark.parametrize(
+    "text,expected_width",
+    [
+        ("\u200d\u200d💩", 2),
+        ("\u200d\u200d💩a", 3),
+        ("\u200d🔧", 2),
+        ("\u200d😀", 2),
+        ("\x1b\u200d😀", 2),
+        ("\ufe0f\u200d😀", 2),
+        ("\u200b\u200d😀", 2),
+    ],
+)
+def test_zwj_leading_and_post_zero_width_parity(text: str, expected_width: int) -> None:
+    """Leading, consecutive, and post-zero-width ZWJ stay in parity between cell_len and split_graphemes."""
+    spans, total_width = split_graphemes(text)
+    assert total_width == expected_width
+    assert cell_len(text) == total_width
+    assert sum(w for _, _, w in spans) == total_width
+    _assert_contiguous_spans(text, spans)
+
+    cropped = set_cell_size(text, 1)
+    assert cell_len(cropped) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u2764\ufe0f\u200d🔥",
+        "\U0001f3f3\ufe0f\u200d🌈",
+        "\U0001f441\ufe0f\u200d\U0001f5e8\ufe0f",
+        "\u26f9\ufe0f\u200d\u2640\ufe0f",
+        "👨\u200d👩\u200d👧\u200d👦",
+    ],
+)
+def test_vs16_and_zwj_sequences_are_single_two_cell_spans(text: str) -> None:
+    """Valid VS16 + ZWJ emoji sequences remain a single contiguous 2-cell grapheme span."""
+    spans, total_width = split_graphemes(text)
+    assert spans == [(0, len(text), 2)]
+    assert total_width == 2
+    assert cell_len(text) == 2
+
+
+def test_cell_len_and_split_graphemes_randomized_parity() -> None:
+    """Seeded randomized strings satisfy cell_len(s) == split_graphemes(s)[1] and span contiguity."""
+    rng = random.Random(20261127)
+    alphabet = [
+        "a",
+        "x",
+        " ",
+        "中",
+        "あ",
+        "💩",
+        "😀",
+        "🔧",
+        "\u2764",
+        "\u200d",
+        "\ufe0f",
+        "\x1b",
+        "\u200b",
+        "\u0301",
+    ]
+    for _ in range(300):
+        text = "".join(rng.choices(alphabet, k=rng.randint(0, 12)))
+        spans, total_width = split_graphemes(text)
+        assert cell_len(text) == total_width
+        assert sum(w for _, _, w in spans) == total_width
+        _assert_contiguous_spans(text, spans)
+
+
+@pytest.mark.parametrize("text", ["", "abc", "あいう", "a\u200b💩"])
+@pytest.mark.parametrize("width", [0, -1, -5])
+def test_chop_cells_non_positive_width_returns_empty(text: str, width: int) -> None:
+    """chop_cells with width <= 0 returns [] cleanly without ValueError."""
+    assert chop_cells(text, width) == []
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("あいう", ["あ", "い", "う"]),
+        ("\u200bあいう", ["\u200bあ", "い", "う"]),
+        ("💩", ["💩"]),
+    ],
+)
+def test_chop_cells_width_one_wide_chars_no_leading_empty_line(
+    text: str, expected: list[str]
+) -> None:
+    """chop_cells at width=1 emits wide graphemes one per line with no phantom leading ''."""
+    lines = chop_cells(text, 1)
+    assert lines == expected
+    assert "" not in lines
+
+
+def test_console_width_one_fold_wide_chars_no_phantom_blank_line() -> None:
+    """Folding wide CJK text in a 1-column console produces no phantom blank line."""
+    console = Console(
+        file=io.StringIO(),
+        width=1,
+        height=25,
+        record=True,
+        legacy_windows=False,
+        _environ={},
+    )
+    console.print(Text("x あいう", overflow="fold"))
+    assert console.export_text() == "x\n \n \n \n"
