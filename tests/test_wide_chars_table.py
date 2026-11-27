@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import random
+from collections.abc import Iterable
 
 import pytest
 
@@ -12,6 +13,7 @@ from rich.cells import cell_len, split_graphemes
 from rich.console import (
     Console,
     ConsoleOptions,
+    HighlighterType,
     JustifyMethod,
     OverflowMethod,
     RenderResult,
@@ -19,8 +21,8 @@ from rich.console import (
 from rich.measure import Measurement
 from rich.padding import PaddingDimensions
 from rich.segment import Segment
-from rich.style import Style
-from rich.table import Column, Table
+from rich.style import Style, StyleType
+from rich.table import Column, Table, _Cell
 from rich.text import Text
 
 DANGLING_PREFIXES = (
@@ -531,3 +533,169 @@ def test_asymmetric_collapse_padding_and_negative_padding_layout(nrows: int) -> 
     assert neg_lines
     assert all(cell_len(line) == cell_len(neg_lines[0]) <= 30 for line in neg_lines)
     assert any("中文0" in line and "ok" in line for line in neg_lines)
+
+
+def test_console_subclass_render_str_override_measures_and_renders_intact() -> None:
+    """Console subclass overriding render_str must not be bypassed by Table ASCII measurement."""
+
+    class _PrefixConsole(Console):
+        def render_str(
+            self,
+            text: str,
+            *,
+            style: str | Style = "",
+            justify: JustifyMethod | None = None,
+            overflow: OverflowMethod | None = None,
+            emoji: bool | None = None,
+            markup: bool | None = None,
+            highlight: bool | None = None,
+            highlighter: HighlighterType | None = None,
+        ) -> Text:
+            return Text(
+                f"PREFIX:{text}",
+                style=style,
+                justify=justify,
+                overflow=overflow,
+            )
+
+    console = _PrefixConsole(
+        file=io.StringIO(),
+        width=40,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    table = Table(box=box.SQUARE)
+    table.add_column("H")
+    table.add_column("V")
+    table.add_row("hi", "ok")
+
+    measurement = table.__rich_measure__(console, console.options)
+    console.print(table)
+    lines = console.export_text(styles=False).splitlines()
+    rendered = "\n".join(lines)
+
+    assert "PREFIX:H" in rendered
+    assert "PREFIX:hi" in rendered
+    assert "PREFIX:ok" in rendered
+    assert "…" not in rendered
+    assert lines
+    assert all(cell_len(line) == measurement.maximum for line in lines)
+
+
+def test_console_instance_render_str_monkeypatch_measures_and_renders_intact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Instance-monkeypatched console.render_str must apply to both Table measurement and rendering."""
+    console = _make_console(width=40)
+
+    def _inst_render_str(
+        text: str,
+        *,
+        style: str | Style = "",
+        justify: JustifyMethod | None = None,
+        overflow: OverflowMethod | None = None,
+        emoji: bool | None = None,
+        markup: bool | None = None,
+        highlight: bool | None = None,
+        highlighter: HighlighterType | None = None,
+    ) -> Text:
+        return Text(f"INST:{text}", style=style, justify=justify, overflow=overflow)
+
+    monkeypatch.setattr(console, "render_str", _inst_render_str)
+    assert "render_str" in console.__dict__
+
+    table = Table(box=box.SQUARE)
+    table.add_column("A")
+    table.add_row("hi")
+
+    measurement = table.__rich_measure__(console, console.options)
+    console.print(table)
+    lines = console.export_text(styles=False).splitlines()
+    rendered = "\n".join(lines)
+
+    assert "INST:A" in rendered
+    assert "INST:hi" in rendered
+    assert "…" not in rendered
+    assert lines
+    assert all(cell_len(line) == measurement.maximum for line in lines)
+
+
+def test_table_instance_get_cells_and_get_row_style_hooks_bypass_fast_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Instance-monkeypatched table._get_cells and table.get_row_style must bypass OPT-2/OPT-3 fast paths."""
+    console = _make_console(width=50)
+
+    # Part A: instance-monkeypatched table._get_cells affects both _measure_column and _render
+    table = Table(box=box.SQUARE, padding=(0, 1))
+    table.add_column("A")
+    table.add_row("hi")
+
+    get_cells_calls: list[int] = []
+    orig_get_cells = Table._get_cells
+
+    def _hooked_get_cells(
+        con: Console, column_index: int, column: Column
+    ) -> Iterable[_Cell]:
+        get_cells_calls.append(column_index)
+        for idx, cell in enumerate(orig_get_cells(table, con, column_index, column)):
+            yield _Cell(
+                cell.style,
+                Text(f"HOOKED_CELL_{idx}"),
+                cell.vertical,
+            )
+
+    monkeypatch.setattr(table, "_get_cells", _hooked_get_cells)
+    assert "_get_cells" in table.__dict__
+
+    measurement = table.__rich_measure__(console, console.options)
+    assert get_cells_calls and set(get_cells_calls) == {0}
+    assert measurement.maximum >= len("HOOKED_CELL_1") + 2
+
+    get_cells_calls.clear()
+    console.print(table)
+    assert get_cells_calls and set(get_cells_calls) == {0}
+    lines = console.export_text(styles=False).splitlines()
+    rendered = "\n".join(lines)
+    assert "HOOKED_CELL_0" in rendered
+    assert "HOOKED_CELL_1" in rendered
+    assert "…" not in rendered
+    assert all(cell_len(line) == measurement.maximum for line in lines)
+
+    # Part B: instance-monkeypatched table.get_row_style takes effect during _render
+    styled_table = Table(box=box.SQUARE, row_styles=["green"])
+    styled_table.add_column("K")
+    styled_table.add_column("V")
+    styled_table.add_row("r0", "v0")
+    styled_table.add_row("r1", "v1")
+
+    row_style_calls: list[int] = []
+
+    def _hooked_get_row_style(con: Console, index: int) -> StyleType:
+        row_style_calls.append(index)
+        return Style(bgcolor="magenta") if index == 0 else Style(bgcolor="yellow")
+
+    monkeypatch.setattr(styled_table, "get_row_style", _hooked_get_row_style)
+    assert "get_row_style" in styled_table.__dict__
+
+    segments = list(console.render(styled_table))
+    assert row_style_calls == [0, 1]
+
+    r0_bg = [
+        seg.style.bgcolor.name
+        for seg in segments
+        if "r0" in seg.text and seg.style is not None and seg.style.bgcolor is not None
+    ]
+    r1_bg = [
+        seg.style.bgcolor.name
+        for seg in segments
+        if "r1" in seg.text and seg.style is not None and seg.style.bgcolor is not None
+    ]
+    assert r0_bg == ["magenta"]
+    assert r1_bg == ["yellow"]

@@ -765,6 +765,7 @@ class Table(JupyterMixin):
         if (
             padding_width < 0
             or type(self)._get_cells is not Table._get_cells
+            or "_get_cells" in self.__dict__
             or type(column) is not Column
         ):
             min_widths: list[int] = []
@@ -794,6 +795,12 @@ class Table(JupyterMixin):
         if self.show_footer:
             cell_groups.append((column.footer,))
 
+        from .console import Console
+
+        use_str_fast_path = (
+            type(console).render_str is Console.render_str
+            and "render_str" not in console.__dict__
+        )
         markup_enabled = options.markup or (options.markup is None and console._markup)
         emoji_enabled = console._emoji
         min_width = 0
@@ -809,7 +816,8 @@ class Table(JupyterMixin):
                         max_width_found = max_width
                         break
                 if (
-                    type(renderable) is str
+                    use_str_fast_path
+                    and type(renderable) is str
                     and renderable.isascii()
                     and renderable.isprintable()
                     and (not markup_enabled or "[" not in renderable)
@@ -1007,7 +1015,9 @@ class Table(JupyterMixin):
             box_segments = []
 
         use_direct_render = (
-            type(self)._get_cells is Table._get_cells and min(self.padding) >= 0
+            type(self)._get_cells is Table._get_cells
+            and "_get_cells" not in self.__dict__
+            and min(self.padding) >= 0
         )
         col_cells_lists: list[list["RenderableType"]] = []
         row_cells: list[tuple[_Cell, ...]] = []
@@ -1062,7 +1072,10 @@ class Table(JupyterMixin):
         )
 
         null_style = Style.null()
-        custom_get_row_style = type(self).get_row_style is not Table.get_row_style
+        custom_get_row_style = (
+            type(self).get_row_style is not Table.get_row_style
+            or "get_row_style" in self.__dict__
+        )
         resolved_row_styles = (
             []
             if (custom_get_row_style or num_data_rows == 0)
