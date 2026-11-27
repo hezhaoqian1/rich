@@ -699,3 +699,124 @@ def test_table_instance_get_cells_and_get_row_style_hooks_bypass_fast_paths(
     ]
     assert r0_bg == ["magenta"]
     assert r1_bg == ["yellow"]
+
+
+@pytest.mark.parametrize(
+    "outer_no_wrap,outer_overflow",
+    [
+        (True, "ellipsis"),
+        (False, "ellipsis"),
+        (True, "fold"),
+    ],
+)
+def test_nested_table_cjk_title_and_caption_wrap_intact_in_outer_table_column(
+    outer_no_wrap: bool, outer_overflow: OverflowMethod
+) -> None:
+    """Nested Table CJK/emoji title and caption wrap intact instead of inheriting outer ellipsis/no_wrap."""
+    title = "中英文混排监控表（北京节点）🚀"
+    caption = "数据来源：生产集群日志 👍🏽"
+    inner = Table(title=title, caption=caption, box=box.SQUARE)
+    inner.add_column("项", width=6)
+    inner.add_row("值")
+
+    outer = Table(box=box.SQUARE)
+    outer.add_column("子表", no_wrap=outer_no_wrap, overflow=outer_overflow)
+    outer.add_row(inner)
+
+    console = _make_console(width=40)
+    console.print(outer)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert lines
+    assert len({cell_len(line) for line in lines}) == 1
+    assert cell_len(lines[0]) <= 40
+    full_rendered = "\n".join(lines)
+    assert "…" not in full_rendered
+
+    # Extract inner cell lines (outer body lines between outer header divider and outer bottom border)
+    outer_div_idx = next(i for i, ln in enumerate(lines) if ln.startswith("├"))
+    inner_cell_lines = [ln[1:-1] for ln in lines[outer_div_idx + 1 : -1]]
+    inner_top_idx = next(i for i, ln in enumerate(inner_cell_lines) if "┌" in ln)
+    inner_bot_idx = next(i for i, ln in enumerate(inner_cell_lines) if "└" in ln)
+
+    title_lines = inner_cell_lines[:inner_top_idx]
+    caption_lines = inner_cell_lines[inner_bot_idx + 1 :]
+    assert len(title_lines) >= 2
+    assert len(caption_lines) >= 2
+    assert "".join(ln.strip() for ln in title_lines) == title
+    assert "".join(ln.strip() for ln in caption_lines).replace(
+        " ", ""
+    ) == caption.replace(" ", "")
+
+
+@pytest.mark.parametrize("use_text", [False, True])
+def test_table_direct_options_ellipsis_and_no_wrap_wrap_default_cjk_annotations(
+    use_text: bool,
+) -> None:
+    """Direct ConsoleOptions(overflow='ellipsis', no_wrap=True) still wraps default str/Text annotations."""
+    title_raw = "中英文混排监控表（北京节点）🚀"
+    caption_raw = "数据来源：生产集群日志 👍🏽"
+    table = Table(
+        title=Text(title_raw) if use_text else title_raw,
+        caption=Text(caption_raw) if use_text else caption_raw,
+        box=box.SQUARE,
+    )
+    table.add_column("项", width=6)
+    table.add_row("值")
+
+    console = _make_console(width=30)
+    opts = console.options.update(width=30, overflow="ellipsis", no_wrap=True)
+    lines = [
+        "".join(seg.text for seg in seg_line)
+        for seg_line in Segment.split_lines(console.render(table, opts))
+    ]
+
+    assert lines
+    assert "…" not in "\n".join(lines)
+    top_idx = next(i for i, ln in enumerate(lines) if ln.startswith("┌"))
+    bot_idx = next(i for i, ln in enumerate(lines) if ln.startswith("└"))
+    table_width = cell_len(lines[top_idx])
+    assert all(cell_len(ln) == table_width for ln in lines)
+
+    title_lines = lines[:top_idx]
+    caption_lines = lines[bot_idx + 1 :]
+    assert len(title_lines) >= 2
+    assert len(caption_lines) >= 2
+    assert "".join(ln.strip() for ln in title_lines) == title_raw
+    assert "".join(ln.strip() for ln in caption_lines).replace(
+        " ", ""
+    ) == caption_raw.replace(" ", "")
+
+
+def test_table_explicit_text_annotation_ellipsis_and_no_wrap_preserved() -> None:
+    """Explicit Text(overflow='ellipsis', no_wrap=True) title/caption still honors caller opt-out."""
+    explicit_title = Text("超长中文标题显式省略🚀", overflow="ellipsis", no_wrap=True)
+    explicit_caption = Text(
+        "超长中文脚注显式省略👍🏽", overflow="ellipsis", no_wrap=True
+    )
+    table = Table(title=explicit_title, caption=explicit_caption, box=box.SQUARE)
+    table.add_column("项", width=8)
+    table.add_row("值")
+
+    console = _make_console(width=40)
+    console.print(table)
+    lines = console.export_text(styles=False).splitlines()
+
+    top_idx = next(i for i, ln in enumerate(lines) if ln.startswith("┌"))
+    bot_idx = next(i for i, ln in enumerate(lines) if ln.startswith("└"))
+    table_width = cell_len(lines[top_idx])
+    assert all(cell_len(ln) == table_width for ln in lines)
+
+    title_lines = lines[:top_idx]
+    caption_lines = lines[bot_idx + 1 :]
+    assert len(title_lines) == 1
+    assert len(caption_lines) == 1
+    assert "…" in title_lines[0]
+    assert "🚀" not in title_lines[0]
+    assert "…" in caption_lines[0]
+    assert "👍🏽" not in caption_lines[0]
+    # Caller Text objects remain unmutated
+    assert explicit_title.overflow == "ellipsis"
+    assert explicit_title.no_wrap is True
+    assert explicit_caption.overflow == "ellipsis"
+    assert explicit_caption.no_wrap is True

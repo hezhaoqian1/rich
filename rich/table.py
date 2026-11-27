@@ -519,7 +519,10 @@ class Table(JupyterMixin):
                 if render_text.overflow == "ignore":
                     render_text.overflow = "fold"
             return console.render(
-                render_text, options=render_options.update(justify=justify)
+                render_text,
+                options=render_options.update(
+                    justify=justify, overflow="fold", no_wrap=False
+                ),
             )
 
         if self.title:
