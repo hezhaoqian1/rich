@@ -9,6 +9,7 @@ import pytest
 
 from rich._unicode_data import load as load_unicode_data
 from rich.cells import (
+    _cell_len,
     _split_text,
     cell_len,
     chop_cells,
@@ -19,6 +20,7 @@ from rich.cells import (
 )
 from rich.console import Console
 from rich.panel import Panel
+from rich.segment import Segment
 from rich.text import Text
 
 
@@ -420,3 +422,111 @@ def test_regional_indicator_pairing_gated_by_unicode_version() -> None:
     for version in ("6.0.0", "17.0.0"):
         assert split_graphemes("\U0001f1fa\U0001f1f8", version) == ([(0, 2, 2)], 2)
         assert cell_len("\U0001f1fa\U0001f1f8", version) == 2
+
+
+def _expected_split_from_graphemes(
+    text: str, cell_position: int, unicode_version: str = "auto"
+) -> tuple[str, str]:
+    """Reference split derived directly from split_graphemes() for streaming parity checks."""
+    if cell_position <= 0:
+        return "", text
+    spans, total = split_graphemes(text, unicode_version)
+    if cell_position >= total:
+        return text, ""
+    col = 0
+    for start, end, width in spans:
+        if col == cell_position and width > 0:
+            return text[:start], text[start:]
+        if col + width > cell_position:
+            return text[:start] + " ", " " + text[end:]
+        col += width
+    return text, ""
+
+
+def test_streaming_split_text_long_mixed_cjk_emoji_parity() -> None:
+    """Streaming early-exit _split_text matches split_graphemes on >512-char mixed CJK/emoji strings."""
+    unit = "简体中文🚀👩\u200d🔧🇺🇸👍🏽✌🏽\u2764\ufe0f\u200d🔥a\u0301"
+    long_text = unit * 28
+    assert len(long_text) > 512
+
+    total = cell_len(long_text)
+    cuts = [
+        1,
+        2,
+        10,
+        40,
+        total // 2 - 1,
+        total // 2,
+        total // 2 + 1,
+        total - 2,
+        total - 1,
+        total,
+        total + 1,
+    ]
+    for cut in cuts:
+        left, right = _split_text(long_text, cut)
+        assert (left, right) == _expected_split_from_graphemes(long_text, cut)
+        assert cell_len(left) == min(cut, total)
+        assert cell_len(left) + cell_len(right) == total
+        # Ensure Regional Indicator flags are never severed at the boundary
+        assert not left.endswith("\U0001f1fa")
+        assert not right.startswith("\U0001f1f8")
+
+    # Long pure-CJK Segment (>512 chars) early split at cut=40
+    long_cjk = "简体中文表格测试" * 80
+    assert len(long_cjk) == 640
+    seg_left, seg_right = Segment(long_cjk).split_cells(40)
+    assert seg_left.cell_length == 40
+    assert seg_left.cell_length + seg_right.cell_length == 1280
+    assert seg_left.text == "简体中文表格测试" * 2 + "简体中文"
+    assert seg_left.text + seg_right.text == long_cjk
+
+
+@pytest.mark.parametrize(
+    "version",
+    ["4.1.0", "5.2.0", "6.0.0", "8.0.0", "9.0.0", "17.0.0"],
+)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u200d💩a",
+        "\x1b\u0301ab",
+        "\u2764\ufe0fb",
+        "\u2764\x00\ufe0f",
+        "\U0001f1fa\U0001f1f8\u0301b",
+        "\u261d\U0001f3fd",
+        "👨\u200d👩\u200d👧\u200d👦x",
+    ],
+)
+def test_streaming_split_text_multi_version_boundary_parity(
+    version: str, text: str
+) -> None:
+    """Streaming _split_text matches split_graphemes and conserves _cell_len across Unicode versions."""
+    _, total = split_graphemes(text, version)
+    assert _cell_len(text, version) == total
+
+    for cut in range(-1, total + 2):
+        left, right = _split_text(text, cut, version)
+        assert (left, right) == _expected_split_from_graphemes(text, cut, version)
+        expected_left = min(max(0, cut), total)
+        assert _cell_len(left, version) == expected_left
+        assert _cell_len(left, version) + _cell_len(right, version) == total
+
+
+def test_cell_len_long_ascii_printable_vs_control_chars() -> None:
+    """Long printable ASCII hits the fast path while ASCII control chars stay zero-width."""
+    printable = "Abc123 !~-_" * 60
+    assert len(printable) == 660
+    assert cell_len(printable) == 660
+    assert _cell_len(printable, "17.0.0") == 660
+    assert split_graphemes(printable)[1] == 660
+
+    for ctrl in ("\x00", "\x1b", "\t", "\x7f", "\n", "\r"):
+        long_with_ctrl = ("a" * 300) + ctrl + ("b" * 300)
+        assert len(long_with_ctrl) == 601
+        assert cell_len(long_with_ctrl) == 600
+        assert _cell_len(long_with_ctrl, "17.0.0") == 600
+        assert split_graphemes(long_with_ctrl)[1] == 600
+
+        short_with_ctrl = f"abc{ctrl}def"
+        assert cell_len(short_with_ctrl) == 6
