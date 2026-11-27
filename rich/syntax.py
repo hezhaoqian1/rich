@@ -674,6 +674,7 @@ class Syntax(JupyterMixin):
             )
             if self.indent_guides and not options.ascii_only:
                 text = text.with_indent_guides(self.tab_size, style=style)
+            if options.overflow != "ignore":
                 text.overflow = "crop"
             if style.transparent_background:
                 yield from console.render(
@@ -734,7 +735,12 @@ class Syntax(JupyterMixin):
             if self.word_wrap:
                 wrapped_lines = console.render_lines(
                     line,
-                    render_options.update(height=None, justify="left"),
+                    render_options.update(
+                        height=None,
+                        justify="left",
+                        overflow="fold",
+                        no_wrap=False,
+                    ),
                     style=background_style,
                     pad=not transparent_background,
                 )
