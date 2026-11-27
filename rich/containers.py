@@ -131,6 +131,7 @@ class Lines:
             for line_index, line in enumerate(self._lines):
                 if line_index == len(self._lines) - 1:
                     break
+                line.rstrip()
                 words = line.split(" ")
                 words_size = sum(cell_len(word.plain) for word in words)
                 num_spaces = len(words) - 1
@@ -151,4 +152,10 @@ class Lines:
                         next_style = next_word.get_style_at_offset(console, 0)
                         space_style = style if style == next_style else line.style
                         tokens.append(Text(" " * spaces[index], style=space_style))
-                self[line_index] = Text("").join(tokens)
+                self[line_index] = Text(
+                    justify=line.justify,
+                    overflow=line.overflow,
+                    no_wrap=line.no_wrap,
+                    end=line.end,
+                    tab_size=line.tab_size,
+                ).join(tokens)
