@@ -827,13 +827,17 @@ class Text(JupyterMixin):
                 parts = line.split("\t", include_separator=True)
                 for part in parts:
                     if part.plain.endswith("\t"):
-                        part._text[-1] = part._text[-1][:-1] + " "
-                        cell_position += part.cell_len
-                        tab_remainder = cell_position % tab_size
-                        if tab_remainder:
-                            spaces = tab_size - tab_remainder
-                            part.extend_style(spaces)
-                            cell_position += spaces
+                        if tab_size <= 0:
+                            part.right_crop(1)
+                            cell_position += part.cell_len
+                        else:
+                            part._text[-1] = part._text[-1][:-1] + " "
+                            cell_position += part.cell_len
+                            tab_remainder = cell_position % tab_size
+                            if tab_remainder:
+                                spaces = tab_size - tab_remainder
+                                part.extend_style(spaces)
+                                cell_position += spaces
                     else:
                         cell_position += part.cell_len
                     append(part)
@@ -860,6 +864,9 @@ class Text(JupyterMixin):
         """
         _overflow = overflow or self.overflow or DEFAULT_OVERFLOW
         if _overflow != "ignore":
+            if max_width <= 0:
+                self.plain = ""
+                return
             length = cell_len(self.plain)
             if length > max_width:
                 if _overflow == "ellipsis":
@@ -893,7 +900,7 @@ class Text(JupyterMixin):
             character (str): The character to pad with. Must be a string of length 1.
         """
         assert len(character) == 1, "Character must be a string of length 1"
-        if count:
+        if count > 0:
             pad_characters = character * count
             self.plain = f"{pad_characters}{self.plain}{pad_characters}"
             _Span = Span
@@ -910,7 +917,7 @@ class Text(JupyterMixin):
             character (str, optional): Character to pad with. Defaults to " ".
         """
         assert len(character) == 1, "Character must be a string of length 1"
-        if count:
+        if count > 0:
             self.plain = f"{character * count}{self.plain}"
             _Span = Span
             self._spans[:] = [
@@ -926,7 +933,7 @@ class Text(JupyterMixin):
             character (str, optional): Character to pad with. Defaults to " ".
         """
         assert len(character) == 1, "Character must be a string of length 1"
-        if count:
+        if count > 0:
             self.plain = f"{self.plain}{character * count}"
 
     def align(self, align: AlignMethod, width: int, character: str = " ") -> None:
@@ -939,7 +946,7 @@ class Text(JupyterMixin):
         """
         self.truncate(width)
         excess_space = width - cell_len(self.plain)
-        if excess_space:
+        if excess_space > 0:
             if align == "left":
                 self.pad_right(excess_space, character)
             elif align == "center":
@@ -1168,7 +1175,9 @@ class Text(JupyterMixin):
 
     def right_crop(self, amount: int = 1) -> None:
         """Remove a number of characters from the end of the text."""
-        max_offset = len(self.plain) - amount
+        if amount <= 0:
+            return
+        max_offset = max(0, len(self.plain) - amount)
         _Span = Span
         self._spans[:] = [
             (
@@ -1179,8 +1188,8 @@ class Text(JupyterMixin):
             for span in self._spans
             if span.start < max_offset
         ]
-        self._text = [self.plain[:-amount]]
-        self._length -= amount
+        self._text = [self.plain[:max_offset]]
+        self._length = max_offset
 
     def wrap(
         self,
@@ -1208,14 +1217,14 @@ class Text(JupyterMixin):
         wrap_justify = justify or self.justify or DEFAULT_JUSTIFY
         wrap_overflow = overflow or self.overflow or DEFAULT_OVERFLOW
 
-        no_wrap = pick_bool(no_wrap, self.no_wrap, False) or overflow == "ignore"
+        no_wrap = pick_bool(no_wrap, self.no_wrap, False) or wrap_overflow == "ignore"
 
         lines = Lines()
         for line in self.split(allow_blank=True):
             if "\t" in line:
                 line.expand_tabs(tab_size)
             if no_wrap:
-                if overflow == "ignore":
+                if wrap_overflow == "ignore":
                     lines.append(line)
                     continue
                 new_lines = Lines([line])
