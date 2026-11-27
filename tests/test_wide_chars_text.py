@@ -6,20 +6,26 @@ import io
 
 import pytest
 
+from rich import box
 from rich._wrap import divide_line
 from rich.align import AlignMethod
+from rich.cells import cell_len
 from rich.console import Console, OverflowMethod
+from rich.measure import Measurement
+from rich.table import Table
 from rich.text import Span, Text
 
 
-def _make_console(width: int = 20) -> Console:
+def _make_console(width: int = 20, *, tab_size: int = 8) -> Console:
     return Console(
         file=io.StringIO(),
         width=width,
         height=25,
+        record=True,
         force_terminal=True,
         legacy_windows=False,
         color_system="truecolor",
+        tab_size=tab_size,
         _environ={},
     )
 
@@ -178,3 +184,82 @@ def test_wrap_folded_word_with_trailing_whitespace_no_leading_space_or_blank_lin
     console = _make_console(width=width)
     lines = Text(sample).wrap(console, width, overflow="fold")
     assert [line.plain for line in lines] == expected
+
+
+@pytest.mark.parametrize(
+    "sample,expected_min,expected_max",
+    [
+        ("中文\t测试", 4, 12),
+        ("中\t文", 2, 10),
+        ("\t中文", 4, 12),
+        ("简体中文\t测试", 8, 20),
+        ("🚀\t测试", 4, 12),
+        ("短行\n北京节点\tauth-api\t正常", 8, 36),
+    ],
+)
+def test_measure_expands_tabs_with_cell_widths(
+    sample: str, expected_min: int, expected_max: int
+) -> None:
+    """Text.__rich_measure__ accounts for cell-aware tab stops rather than treating '\\t' as width 0."""
+    console = _make_console(width=60)
+    text = Text(sample)
+    measurement = console.measure(text)
+    assert measurement == Measurement(expected_min, expected_max)
+
+    expanded = text.copy()
+    expanded.expand_tabs(console.tab_size)
+    expanded_max = max(cell_len(line) for line in expanded.plain.splitlines())
+    assert measurement.maximum == expanded_max
+
+
+@pytest.mark.parametrize(
+    "sample,text_tab_size,console_tab_size,expected_max",
+    [
+        ("你好\t世界", 4, 8, 12),
+        ("中\t文", 4, 8, 6),
+        ("中\t文", None, 4, 6),
+        ("中\t文", None, 8, 10),
+        ("a\t测试", 4, 8, 8),
+        ("a\t测试", None, 8, 12),
+    ],
+)
+def test_measure_respects_custom_and_console_tab_size(
+    sample: str,
+    text_tab_size: int | None,
+    console_tab_size: int,
+    expected_max: int,
+) -> None:
+    """Text.__rich_measure__ honors Text.tab_size over Console.tab_size and matches expand_tabs."""
+    console = _make_console(width=60, tab_size=console_tab_size)
+    text = Text(sample, tab_size=text_tab_size)
+    measurement = console.measure(text)
+    assert measurement.maximum == expected_max
+
+    effective_tab_size = (
+        console.tab_size if text_tab_size is None else text_tab_size
+    ) or 8
+    expanded = text.copy()
+    expanded.expand_tabs(effective_tab_size)
+    assert measurement.maximum == cell_len(expanded.plain)
+
+
+def test_table_with_cjk_tab_cells_renders_single_line_aligned_rows() -> None:
+    """Normal-width Table allocates tab-expanded column widths so CJK+tab rows do not shatter."""
+    console = _make_console(width=60)
+    table = Table(box=box.SQUARE, expand=False)
+    table.add_column("项目")
+    table.add_column("说明")
+    table.add_row("A", "状态\t正常")
+    table.add_row("B", "北京节点\tauth-api\t正常")
+
+    console.print(table)
+    lines = console.export_text(styles=False).splitlines()
+
+    # top + header + divider + row A + row B + bottom (strictly single-line rows)
+    assert len(lines) == 6
+    assert "状态    正常" in lines[3]
+    assert "北京节点        auth-api        正常" in lines[4]
+
+    table_width = cell_len(lines[0])
+    assert table_width <= 60
+    assert all(cell_len(line) == table_width for line in lines)
