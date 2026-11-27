@@ -529,22 +529,27 @@ class Table(JupyterMixin):
         get_padding_width = self._get_padding_width
         extra_width = self._extra_width
         if self.expand:
-            ratios = [max(0, col.ratio or 0) for col in columns if col.flexible]
-            if any(ratios):
+            flexible_columns = [(col.ratio or 0) > 0 for col in columns]
+            if any(flexible_columns):
+                ratios = [
+                    col.ratio or 0
+                    for col, is_flexible in zip(columns, flexible_columns)
+                    if is_flexible
+                ]
                 fixed_widths = [
-                    0 if column.flexible else _range.maximum
-                    for _range, column in zip(width_ranges, columns)
+                    0 if is_flexible else _range.maximum
+                    for _range, is_flexible in zip(width_ranges, flexible_columns)
                 ]
                 flex_minimum = [
                     (column.width or 1) + get_padding_width(column._index)
-                    for column in columns
-                    if column.flexible
+                    for column, is_flexible in zip(columns, flexible_columns)
+                    if is_flexible
                 ]
                 flexible_width = max_width - sum(fixed_widths)
                 flex_widths = ratio_distribute(flexible_width, ratios, flex_minimum)
                 iter_flex_widths = iter(flex_widths)
-                for index, column in enumerate(columns):
-                    if column.flexible:
+                for index, is_flexible in enumerate(flexible_columns):
+                    if is_flexible:
                         widths[index] = fixed_widths[index] + next(iter_flex_widths)
         table_width = sum(widths)
 

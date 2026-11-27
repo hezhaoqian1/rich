@@ -236,6 +236,41 @@ def test_t_new_4_negative_column_ratio_renders_safely(bad_ratio: int) -> None:
     assert all(cell_len(ln) == 24 for ln in lines)
 
 
+@pytest.mark.parametrize(
+    ("ratios", "expected_ratios"),
+    [
+        ((2, -1), (2, None)),
+        ((2, 0), (2, None)),
+        ((-1, 2), (None, 2)),
+        ((0, 2), (None, 2)),
+        ((-1, 0), (None, None)),
+    ],
+)
+def test_non_positive_ratio_column_preserves_content_regardless_of_order(
+    ratios: tuple[int, int],
+    expected_ratios: tuple[int | None, int | None],
+) -> None:
+    """Regression for ae8f00d7: ratio <= 0 column must not be erased when ordered after ratio > 0."""
+
+    def _build(r0: int | None, r1: int | None) -> list[str]:
+        table = Table(
+            Column("ColA", ratio=r0),
+            Column("ColB", ratio=r1),
+            box=box.SQUARE,
+            expand=True,
+        )
+        table.add_row("Alpha", "Beta中文")
+        return _render_lines(table, width=40)
+
+    actual = _build(*ratios)
+    expected = _build(*expected_ratios)
+    assert actual == expected
+    assert all(cell_len(ln) == 40 for ln in actual)
+    joined = "\n".join(actual)
+    assert "ColA" in joined and "ColB" in joined
+    assert "Alpha" in joined and "Beta中文" in joined
+
+
 def test_randomized_cjk_english_punctuation_emoji_table_invariants() -> None:
     """150 deterministic multi-option tables verify width, borders, dividers & grapheme integrity."""
     rng = random.Random(20261128)
