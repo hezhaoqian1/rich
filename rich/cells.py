@@ -145,7 +145,8 @@ def _cell_len(text: str, unicode_version: str) -> int:
         character = text[index]
         if character in SPECIAL:
             if character == "\u200d":
-                index += 1
+                if total_width:
+                    index += 1
             elif last_measured_character:
                 total_width += last_measured_character in cell_table.narrow_to_wide
                 last_measured_character = None
@@ -193,8 +194,9 @@ def split_graphemes(
                 continue
             if character == "\u200d":
                 # zero width joiner
-                # The condition handles the case where a ZWJ is at the end of the string, and has nothing to join
-                index += 2 if index < (codepoint_count - 1) else 1
+                # Only join with the following character if preceded by a visible character.
+                # Also handles the case where a ZWJ is at the end of the string, and has nothing to join.
+                index += 2 if (total_width and index < (codepoint_count - 1)) else 1
                 start, _end, cell_length = spans[-1]
                 spans[-1] = (start, index, cell_length)
             else:
@@ -336,6 +338,8 @@ def chop_cells(text: str, width: int, unicode_version: str = "auto") -> list[str
         A list of strings such that each string in the list has cell width
         less than or equal to the available width.
     """
+    if width <= 0:
+        return []
     if _is_single_cell_widths(text):
         return [text[index : index + width] for index in range(0, len(text), width)]
     spans, _ = split_graphemes(text, unicode_version)
@@ -343,7 +347,7 @@ def chop_cells(text: str, width: int, unicode_version: str = "auto") -> list[str
     lines: list[str] = []
     line_offset = 0  # Offset (in codepoints) of start of line
     for start, end, cell_size in spans:
-        if line_size + cell_size > width:
+        if line_size and line_size + cell_size > width:
             lines.append(text[line_offset:start])
             line_offset = start
             line_size = 0
