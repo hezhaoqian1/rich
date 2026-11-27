@@ -699,9 +699,8 @@ class Table(JupyterMixin):
         """Get extra width from padding."""
         _, pad_right, _, pad_left = self.padding
 
-        if self.collapse_padding:
-            pad_left = 0
-            pad_right = abs(pad_left - pad_right)
+        if self.collapse_padding and column_index != 0:
+            pad_left = max(0, pad_left - pad_right)
 
         if not self.pad_edge:
             if column_index == 0:
