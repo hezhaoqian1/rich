@@ -1306,6 +1306,47 @@ class Console:
         if _options.max_width < 1:
             # No space to render anything. This prevents potential recursion errors.
             return
+        if (
+            type(renderable) is str
+            and type(self).render_str is Console.render_str
+            and "render_str" not in self.__dict__
+            and (
+                not (
+                    _options.highlight
+                    or (_options.highlight is None and self._highlight)
+                )
+                or type(self.highlighter) is NullHighlighter
+                or self.highlighter is None
+            )
+            and (
+                not (_options.markup or (_options.markup is None and self._markup))
+                or "[" not in renderable
+            )
+            and (not self._emoji or ":" not in renderable or renderable.count(":") < 2)
+            and len(renderable) <= _options.max_width
+            and renderable.isascii()
+            and renderable.isprintable()
+        ):
+            width = _options.max_width
+            overflow = _options.overflow or "fold"
+            justify = _options.justify or "default"
+            if overflow == "ignore" or justify == "default" or justify == "full":
+                out = renderable
+            elif justify == "left":
+                out = renderable + " " * (width - len(renderable))
+            elif justify == "right":
+                stripped = renderable.rstrip()
+                out = " " * (width - len(stripped)) + stripped
+            elif justify == "center":
+                stripped = renderable.rstrip()
+                excess = width - len(stripped)
+                left = excess // 2
+                out = " " * left + stripped + " " * (excess - left)
+            else:
+                out = renderable
+            yield Segment(out)
+            yield Segment("\n")
+            return
         render_iterable: RenderResult
 
         renderable = rich_cast(renderable)
