@@ -34,6 +34,27 @@ _SINGLE_CELLS = frozenset(
 # characters are single-cell, otherwise False
 _is_single_cell_widths: Callable[[str], bool] = _SINGLE_CELLS.issuperset
 
+# Fitzpatrick skin tone modifiers (U+1F3FB..U+1F3FF)
+_SKIN_TONE_MODIFIERS = frozenset(
+    {"\U0001f3fb", "\U0001f3fc", "\U0001f3fd", "\U0001f3fe", "\U0001f3ff"}
+)
+
+# Narrow (width-1) Emoji_Modifier_Base codepoints that widen to 2 cells
+# when followed by a Fitzpatrick skin tone modifier per UTS #51
+_NARROW_EMOJI_MODIFIER_BASES = frozenset(
+    {
+        "\u261d",  # ☝ WHITE UP POINTING INDEX
+        "\u26f9",  # ⛹ PERSON WITH BALL
+        "\u270c",  # ✌ VICTORY HAND
+        "\u270d",  # ✍ WRITING HAND
+        "\U0001f3cb",  # 🏋 WEIGHT LIFTER
+        "\U0001f3cc",  # 🏌 GOLFER
+        "\U0001f574",  # 🕴 MAN IN BUSINESS SUIT LEVITATING
+        "\U0001f575",  # 🕵 SLEUTH OR SPY
+        "\U0001f590",  # 🖐 RAISED HAND WITH FINGERS SPLAYED
+    }
+)
+
 
 class CellTable(NamedTuple):
     """Contains unicode data required to measure the cell widths of glyphs."""
@@ -55,7 +76,7 @@ def get_character_cell_size(character: str, unicode_version: str = "auto") -> in
         int: Number of cells (0, 1 or 2) occupied by that character.
     """
     codepoint = ord(character)
-    if codepoint and codepoint < 32 or 0x07F <= codepoint < 0x0A0:
+    if codepoint < 32 or 0x07F <= codepoint < 0x0A0:
         return 0
     table = load_cell_table(unicode_version).widths
 
@@ -126,7 +147,16 @@ def _cell_len(text: str, unicode_version: str) -> int:
 
     # "\u200d" is zero width joiner
     # "\ufe0f" is variation selector 16
-    if "\u200d" not in text and "\ufe0f" not in text:
+    # "\U0001f3fb".."\U0001f3ff" are Fitzpatrick skin tone modifiers
+    if (
+        "\u200d" not in text
+        and "\ufe0f" not in text
+        and "\U0001f3fb" not in text
+        and "\U0001f3fc" not in text
+        and "\U0001f3fd" not in text
+        and "\U0001f3fe" not in text
+        and "\U0001f3ff" not in text
+    ):
         # Simplest case with no unicode stuff that changes the size
         return sum(
             get_character_cell_size(character, unicode_version) for character in text
@@ -154,6 +184,12 @@ def _cell_len(text: str, unicode_version: str) -> int:
             if character_width := get_character_cell_size(character, unicode_version):
                 last_measured_character = character
                 total_width += character_width
+            elif (
+                character in _SKIN_TONE_MODIFIERS
+                and last_measured_character in _NARROW_EMOJI_MODIFIER_BASES
+            ):
+                total_width += 1
+                last_measured_character = None
         index += 1
 
     return total_width
@@ -217,6 +253,17 @@ def split_graphemes(
                     spans[-1] = (start, index, cell_length)
             continue
 
+        if (
+            "\U0001f1e6" <= character <= "\U0001f1ff"
+            and index + 1 < codepoint_count
+            and "\U0001f1e6" <= text[index + 1] <= "\U0001f1ff"
+        ):
+            # Regional Indicator pair (flag emoji) is an atomic 2-cell grapheme
+            last_measured_character = None
+            spans.append((index, index := index + 2, 2))
+            total_width += 2
+            continue
+
         if character_width := get_character_cell_size(character, unicode_version):
             last_measured_character = character
             spans.append((index, index := index + 1, character_width))
@@ -226,6 +273,13 @@ def split_graphemes(
             if spans:
                 # zero width characters are associated with the previous character
                 start, _end, cell_length = spans[-1]
+                if (
+                    character in _SKIN_TONE_MODIFIERS
+                    and last_measured_character in _NARROW_EMOJI_MODIFIER_BASES
+                ):
+                    last_measured_character = None
+                    cell_length += 1
+                    total_width += 1
                 spans[-1] = (start, index := index + 1, cell_length)
             else:
                 # A zero width character with no prior spans

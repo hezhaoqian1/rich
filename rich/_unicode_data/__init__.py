@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import bisect
 import os
-from functools import cache
+from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, cast
 
@@ -49,7 +49,7 @@ def _parse_version(version: str) -> tuple[int, int, int]:
     return triple
 
 
-@cache
+@lru_cache(maxsize=64)
 def load(unicode_version: str = "auto") -> CellTable:
     """Load a cell table for the given unicode version.
 
