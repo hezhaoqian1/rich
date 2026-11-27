@@ -211,6 +211,43 @@ def test_t_new_1_title_and_caption_text_end_and_overflow_ignore_without_mutation
     assert caption.overflow == "ignore"
 
 
+@pytest.mark.parametrize("end", [" ", " \n", "中文"])
+def test_title_and_caption_non_newline_end_does_not_overflow_table_width(
+    end: str,
+) -> None:
+    """Regression for 1c248935: non-newline Text.end must not push title/caption past table_width."""
+    title = Text("中文标题测试", end=end)
+    caption = Text("中文脚注测试", end=end)
+    table = Table(
+        Column("列", width=10),
+        title=title,
+        caption=caption,
+        box=box.SQUARE,
+        width=12,
+    )
+    table.add_row("ok")
+
+    lines = _render_lines(table, width=20)
+    assert lines
+    assert all(cell_len(ln) == 12 for ln in lines)
+    assert title.end == end
+    assert caption.end == end
+
+
+def test_title_double_newline_end_preserved() -> None:
+    """Pure-newline Text.end like '\\n\\n' preserves blank-line spacing without overflowing."""
+    table = Table(
+        Column("A", width=10),
+        title=Text("Title", end="\n\n"),
+        box=box.SQUARE,
+        width=12,
+    )
+    table.add_row("ok")
+    lines = _render_lines(table, width=20)
+    assert "" in lines
+    assert all(cell_len(ln) <= 12 for ln in lines)
+
+
 def test_t_new_3_empty_table_measure_and_render() -> None:
     """T-NEW-3: Empty Table() measures to Measurement(0, 0) and renders cleanly."""
     console = _make_console(width=20)

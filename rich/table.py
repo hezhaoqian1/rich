@@ -493,8 +493,8 @@ class Table(JupyterMixin):
                 render_text = console.render_str(text, style=style, highlight=False)
             else:
                 render_text = text.copy()
-                if not render_text.end.endswith("\n"):
-                    render_text.end += "\n"
+                if not render_text.end or render_text.end.strip("\n"):
+                    render_text.end = "\n"
                 if render_text.overflow == "ignore":
                     render_text.overflow = "fold"
             return console.render(
