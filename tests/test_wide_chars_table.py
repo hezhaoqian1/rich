@@ -9,9 +9,17 @@ import pytest
 
 from rich import box
 from rich.cells import cell_len, split_graphemes
-from rich.console import Console, JustifyMethod, OverflowMethod
+from rich.console import (
+    Console,
+    ConsoleOptions,
+    JustifyMethod,
+    OverflowMethod,
+    RenderResult,
+)
 from rich.measure import Measurement
 from rich.padding import PaddingDimensions
+from rich.segment import Segment
+from rich.style import Style
 from rich.table import Column, Table
 from rich.text import Text
 
@@ -411,3 +419,115 @@ def test_randomized_cjk_english_punctuation_emoji_table_invariants() -> None:
                 for row_line in body[1:]:
                     chars = jchars if row_line[0] in jchars else vchars
                     assert _divider_columns(row_line, chars) == top_cols
+
+
+@pytest.mark.parametrize("show_footer", [False, True])
+def test_unused_row_styles_not_eagerly_resolved(show_footer: bool) -> None:
+    """Unused row_styles entries (0-row or short tables) must not raise MissingStyle."""
+    empty_table = Table(
+        box=box.SQUARE,
+        row_styles=["NOT_A_STYLE"],
+        show_footer=show_footer,
+    )
+    empty_table.add_column("A", footer="F")
+    empty_lines = _render_lines(empty_table, 24)
+    assert empty_lines
+    assert len({cell_len(line) for line in empty_lines}) == 1
+
+    one_row_table = Table(
+        box=box.SQUARE,
+        row_styles=["red", "NOT_A_STYLE"],
+        show_footer=show_footer,
+    )
+    one_row_table.add_column("A", footer="F")
+    one_row_table.add_row("中文")
+    one_row_lines = _render_lines(one_row_table, 24)
+    assert any("中文" in line for line in one_row_lines)
+    assert len({cell_len(line) for line in one_row_lines}) == 1
+
+
+def test_linked_column_style_yields_distinct_osc8_link_ids_per_row() -> None:
+    """Linked column.style without row_styles produces distinct OSC-8 _link_id per data row."""
+    table = Table(box=box.SQUARE, row_styles=[])
+    table.add_column("URL", style=Style(color="cyan", link="https://example.com"))
+    table.add_row("row-1")
+    table.add_row("row-2")
+    table.add_row("row-3")
+
+    console = _make_console(40)
+    segments = list(console.render(table))
+    link_ids_by_row: dict[str, str] = {}
+    for seg in segments:
+        for label in ("row-1", "row-2", "row-3"):
+            if label in seg.text:
+                assert seg.style is not None
+                assert seg.style.link == "https://example.com"
+                assert seg.style._link_id
+                link_ids_by_row[label] = seg.style._link_id
+
+    assert set(link_ids_by_row) == {"row-1", "row-2", "row-3"}
+    assert len(set(link_ids_by_row.values())) == 3
+
+
+def test_zero_height_renderable_in_styled_row_has_no_background_bleed() -> None:
+    """A 0-line renderable padded to max_height=1 uses style=None with zero background bleed."""
+
+    class _ZeroLineRenderable:
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            if False:
+                yield Segment("")
+
+        def __rich_measure__(
+            self, console: Console, options: ConsoleOptions
+        ) -> Measurement:
+            return Measurement(0, 0)
+
+    table = Table(box=box.SQUARE, padding=0, row_styles=["on green"])
+    table.add_column("Empty", style="on red", width=4)
+    table.add_column("Also", style="on blue", width=4)
+    table.add_row(_ZeroLineRenderable(), _ZeroLineRenderable())
+
+    console = _make_console(20)
+    rendered_lines = list(Segment.split_lines(console.render(table)))
+    # Line 3 is the single data row with row_height == 0 padded to max_height == 1
+    data_row = rendered_lines[3]
+    blank_segments = [seg for seg in data_row if seg.text == "    "]
+    assert len(blank_segments) == 2
+    assert all(seg.style is None for seg in blank_segments)
+
+    plain_lines = _render_lines(table, 20)
+    assert len({cell_len(line) for line in plain_lines}) == 1
+
+
+@pytest.mark.parametrize("nrows", [1, 2])
+def test_asymmetric_collapse_padding_and_negative_padding_layout(nrows: int) -> None:
+    """Asymmetric collapse_padding+pad_edge=False and negative padding render aligned without crashing."""
+    asym_table = Table(
+        box=box.SQUARE,
+        padding=(2, 2, 1, 3),
+        collapse_padding=True,
+        pad_edge=False,
+    )
+    asym_table.add_column("头1")
+    asym_table.add_column("头2")
+    for idx in range(nrows):
+        asym_table.add_row(f"中文{idx}", "🚀")
+
+    asym_lines = _render_lines(asym_table, 40)
+    assert cell_len(asym_lines[0]) == 14
+    assert len(asym_lines) == (8 if nrows == 1 else 12)
+    assert all(cell_len(line) == 14 for line in asym_lines)
+    assert any("中文0" in line and "🚀" in line for line in asym_lines)
+
+    neg_table = Table(box=box.SQUARE, padding=(-1, 0))
+    neg_table.add_column("键")
+    neg_table.add_column("值")
+    for idx in range(nrows):
+        neg_table.add_row(f"中文{idx}", "ok")
+
+    neg_lines = _render_lines(neg_table, 30)
+    assert neg_lines
+    assert all(cell_len(line) == cell_len(neg_lines[0]) <= 30 for line in neg_lines)
+    assert any("中文0" in line and "ok" in line for line in neg_lines)
