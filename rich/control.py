@@ -189,6 +189,13 @@ def strip_control_codes(
     Returns:
         str: String with control codes removed.
     """
+    if (
+        _translate_table is _CONTROL_STRIP_TRANSLATE
+        and type(text) is str
+        and text.isascii()
+        and text.isprintable()
+    ):
+        return text
     return text.translate(_translate_table)
 
 
