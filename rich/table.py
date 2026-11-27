@@ -734,24 +734,106 @@ class Table(JupyterMixin):
                 column.width + padding_width, column.width + padding_width
             ).with_maximum(max_width)
         # Flexible column, we need to measure contents
-        min_widths: list[int] = []
-        max_widths: list[int] = []
-        append_min = min_widths.append
-        append_max = max_widths.append
         get_render_width = Measurement.get
-        for cell in self._get_cells(console, column._index, column):
-            _min, _max = get_render_width(console, options, cell.renderable)
-            append_min(_min)
-            append_max(_max)
+        clamp_min = (
+            None if column.min_width is None else column.min_width + padding_width
+        )
+        clamp_max = (
+            None if column.max_width is None else column.max_width + padding_width
+        )
+        if (
+            padding_width < 0
+            or type(self)._get_cells is not Table._get_cells
+            or type(column) is not Column
+        ):
+            min_widths: list[int] = []
+            max_widths: list[int] = []
+            append_min = min_widths.append
+            append_max = max_widths.append
+            for cell in self._get_cells(console, column._index, column):
+                _min, _max = get_render_width(console, options, cell.renderable)
+                append_min(_min)
+                append_max(_max)
+
+            measurement = Measurement(
+                max(min_widths) if min_widths else 1,
+                max(max_widths) if max_widths else max_width,
+            )
+            measurement = measurement.clamp(clamp_min, clamp_max)
+            return measurement.with_maximum(max_width)
+
+        effective_max = max_width if clamp_max is None else min(max_width, clamp_max)
+        raw_effective_max = effective_max - padding_width
+        padding_overflows = any(self.padding) and max_width - padding_width < 1
+
+        cell_groups: list[Iterable["RenderableType"]] = []
+        if self.show_header:
+            cell_groups.append((column.header,))
+        cell_groups.append(column._cells)
+        if self.show_footer:
+            cell_groups.append((column.footer,))
+
+        markup_enabled = options.markup or (options.markup is None and console._markup)
+        emoji_enabled = console._emoji
+        min_width = 0
+        max_width_found = 0
+        has_cells = False
+
+        for group in cell_groups:
+            for renderable in group:
+                if not has_cells:
+                    has_cells = True
+                    if padding_overflows:
+                        min_width = max_width
+                        max_width_found = max_width
+                        break
+                if (
+                    type(renderable) is str
+                    and renderable.isascii()
+                    and renderable.isprintable()
+                    and (not markup_enabled or "[" not in renderable)
+                    and (
+                        not emoji_enabled
+                        or ":" not in renderable
+                        or renderable.count(":") < 2
+                    )
+                ):
+                    _max = len(renderable)
+                    if " " not in renderable:
+                        _min = _max
+                    else:
+                        words = renderable.split()
+                        _min = max(map(len, words)) if words else _max
+                else:
+                    _min, _max = get_render_width(console, options, renderable)
+
+                if _min > min_width:
+                    min_width = _min
+                if _max > max_width_found:
+                    max_width_found = _max
+                if (
+                    min_width >= raw_effective_max
+                    and max_width_found >= raw_effective_max
+                ):
+                    break
+            if has_cells and (
+                padding_overflows
+                or (
+                    min_width >= raw_effective_max
+                    and max_width_found >= raw_effective_max
+                )
+            ):
+                break
+
+        if has_cells and not padding_overflows and padding_width:
+            min_width += padding_width
+            max_width_found += padding_width
 
         measurement = Measurement(
-            max(min_widths) if min_widths else 1,
-            max(max_widths) if max_widths else max_width,
+            min_width if has_cells else 1,
+            max_width_found if has_cells else max_width,
         )
-        measurement = measurement.clamp(
-            None if column.min_width is None else column.min_width + padding_width,
-            None if column.max_width is None else column.max_width + padding_width,
-        )
+        measurement = measurement.clamp(clamp_min, clamp_max)
         return measurement.with_maximum(max_width)
 
     def _render(
