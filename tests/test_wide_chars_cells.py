@@ -363,3 +363,60 @@ def test_unicode_data_load_cache_bounded_and_nul_width_zero() -> None:
     assert load_unicode_data.cache_info().maxsize == 64
     assert get_character_cell_size("\x00") == 0
     assert cell_len("\x00") == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u270c\ufe0e\U0001f3fd",  # ✌ + VS15 + skin tone
+        "\u270c\u200b\U0001f3fd",  # ✌ + ZWSP + skin tone
+        "\u270c\u0301\U0001f3fd",  # ✌ + combining acute + skin tone
+        "\u261d\x00\U0001f3fb",  # ☝ + NUL + skin tone
+    ],
+)
+def test_intervening_zero_width_blocks_skin_tone_widening(text: str) -> None:
+    """Zero-width codepoints between a narrow base and skin tone block widening per UTS #51."""
+    assert cell_len(text) == 1
+    assert split_graphemes(text) == ([(0, len(text), 1)], 1)
+    assert split_text(text, 1) == (text, "")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u270c\ufe0f\U0001f3fd",  # ✌️🏽
+        "\u270c\U0001f3fd\ufe0f",  # ✌🏽️
+        "\U0001f3cb\U0001f3fd\u200d\u2642\ufe0f",  # 🏋🏽‍♂️
+        "1\ufe0f\u20e3",  # 1️⃣
+    ],
+)
+def test_valid_emoji_modifier_and_keycap_sequences_remain_two_cells(text: str) -> None:
+    """Valid VS16, skin-tone, ZWJ, and keycap sequences remain 2-cell atomic graphemes."""
+    assert cell_len(text) == 2
+    assert split_graphemes(text) == ([(0, len(text), 2)], 2)
+    assert split_text(text, 1) == (" ", " ")
+
+
+def test_skin_tone_widening_gated_by_unicode_version() -> None:
+    """Skin-tone widening on narrow Emoji_Modifier_Base requires Unicode >= 9.0.0."""
+    assert cell_len("👍\U0001f3fd", "8.0.0") == 1
+    for text in ("\u270c\U0001f3fd", "\u261d\U0001f3fb"):
+        assert cell_len(text, "8.0.0") == 1
+        assert split_graphemes(text, "8.0.0") == ([(0, 2, 1)], 1)
+
+    for version in ("9.0.0", "17.0.0"):
+        assert cell_len("\u270c\U0001f3fd", version) == 2
+        assert split_graphemes("\u270c\U0001f3fd", version) == ([(0, 2, 2)], 2)
+
+
+def test_regional_indicator_pairing_gated_by_unicode_version() -> None:
+    """Regional Indicator pairing into 2-cell flag spans requires Unicode >= 6.0.0."""
+    assert split_graphemes("\U0001f1fa\U0001f1f8", "5.2.0") == (
+        [(0, 1, 1), (1, 2, 1)],
+        2,
+    )
+    assert cell_len("\U0001f1fa\U0001f1f8", "5.2.0") == 2
+
+    for version in ("6.0.0", "17.0.0"):
+        assert split_graphemes("\U0001f1fa\U0001f1f8", version) == ([(0, 2, 2)], 2)
+        assert cell_len("\U0001f1fa\U0001f1f8", version) == 2

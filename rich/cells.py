@@ -55,6 +55,23 @@ _NARROW_EMOJI_MODIFIER_BASES = frozenset(
     }
 )
 
+# Unicode versions prior to 9.0.0 (wide emoji presentation) and 6.0.0 (Regional Indicators)
+_PRE_EMOJI_WIDE_VERSIONS = frozenset(
+    {
+        "4.1.0",
+        "5.0.0",
+        "5.1.0",
+        "5.2.0",
+        "6.0.0",
+        "6.1.0",
+        "6.2.0",
+        "6.3.0",
+        "7.0.0",
+        "8.0.0",
+    }
+)
+_PRE_RI_VERSIONS = frozenset({"4.1.0", "5.0.0", "5.1.0", "5.2.0"})
+
 
 class CellTable(NamedTuple):
     """Contains unicode data required to measure the cell widths of glyphs."""
@@ -163,8 +180,10 @@ def _cell_len(text: str, unicode_version: str) -> int:
         )
 
     cell_table = load_cell_table(unicode_version)
+    widen_skin_tone = cell_table.unicode_version not in _PRE_EMOJI_WIDE_VERSIONS
     total_width = 0
     last_measured_character: str | None = None
+    last_character_width = 0
 
     SPECIAL = {"\u200d", "\ufe0f"}
 
@@ -183,12 +202,16 @@ def _cell_len(text: str, unicode_version: str) -> int:
         else:
             if character_width := get_character_cell_size(character, unicode_version):
                 last_measured_character = character
+                last_character_width = character_width
                 total_width += character_width
-            elif (
-                character in _SKIN_TONE_MODIFIERS
-                and last_measured_character in _NARROW_EMOJI_MODIFIER_BASES
-            ):
-                total_width += 1
+            else:
+                if (
+                    widen_skin_tone
+                    and character in _SKIN_TONE_MODIFIERS
+                    and last_character_width == 1
+                    and last_measured_character in _NARROW_EMOJI_MODIFIER_BASES
+                ):
+                    total_width += 1
                 last_measured_character = None
         index += 1
 
@@ -214,9 +237,12 @@ def split_graphemes(
     """
 
     cell_table = load_cell_table(unicode_version)
+    widen_skin_tone = cell_table.unicode_version not in _PRE_EMOJI_WIDE_VERSIONS
+    pair_regional_indicators = cell_table.unicode_version not in _PRE_RI_VERSIONS
     codepoint_count = len(text)
     index = 0
     last_measured_character: str | None = None
+    last_character_width = 0
 
     total_width = 0
     spans: list[tuple[int, int, int]] = []
@@ -241,9 +267,9 @@ def split_graphemes(
                 if last_measured_character:
                     start, _end, cell_length = spans[-1]
                     if last_measured_character in cell_table.narrow_to_wide:
-                        last_measured_character = None
                         cell_length += 1
                         total_width += 1
+                    last_measured_character = None
                     spans[-1] = (start, index, cell_length)
                 else:
                     # No previous character to change the size of.
@@ -255,6 +281,7 @@ def split_graphemes(
 
         if (
             "\U0001f1e6" <= character <= "\U0001f1ff"
+            and pair_regional_indicators
             and index + 1 < codepoint_count
             and "\U0001f1e6" <= text[index + 1] <= "\U0001f1ff"
         ):
@@ -266,6 +293,7 @@ def split_graphemes(
 
         if character_width := get_character_cell_size(character, unicode_version):
             last_measured_character = character
+            last_character_width = character_width
             spans.append((index, index := index + 1, character_width))
             total_width += character_width
         else:
@@ -274,16 +302,18 @@ def split_graphemes(
                 # zero width characters are associated with the previous character
                 start, _end, cell_length = spans[-1]
                 if (
-                    character in _SKIN_TONE_MODIFIERS
+                    widen_skin_tone
+                    and character in _SKIN_TONE_MODIFIERS
+                    and last_character_width == 1
                     and last_measured_character in _NARROW_EMOJI_MODIFIER_BASES
                 ):
-                    last_measured_character = None
                     cell_length += 1
                     total_width += 1
                 spans[-1] = (start, index := index + 1, cell_length)
             else:
                 # A zero width character with no prior spans
                 spans.append((index, index := index + 1, 0))
+            last_measured_character = None
 
     return (spans, total_width)
 
