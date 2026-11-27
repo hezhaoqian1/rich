@@ -742,12 +742,12 @@ class Table(JupyterMixin):
         measurement = Measurement(
             max(min_widths) if min_widths else 1,
             max(max_widths) if max_widths else max_width,
-        ).with_maximum(max_width)
+        )
         measurement = measurement.clamp(
             None if column.min_width is None else column.min_width + padding_width,
             None if column.max_width is None else column.max_width + padding_width,
         )
-        return measurement
+        return measurement.with_maximum(max_width)
 
     def _render(
         self, console: "Console", options: "ConsoleOptions", widths: list[int]
