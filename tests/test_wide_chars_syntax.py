@@ -83,11 +83,29 @@ def test_syntax_word_wrap_in_table_preserves_all_cjk_without_ellipsis(
     assert _extract_wide_chars(body_text) == _extract_wide_chars(code)
 
 
+def test_syntax_no_word_wrap_honors_explicit_overflow_ellipsis() -> None:
+    """Regression for 9a40a825: Syntax(word_wrap=False, indent_guides=False) must honor explicit overflow='ellipsis'."""
+    console = _make_console(width=16)
+    console.print(
+        Syntax(
+            "x = 'hello world 12345'",
+            "python",
+            word_wrap=False,
+            line_numbers=False,
+            indent_guides=False,
+            theme="ansi_light",
+        ),
+        overflow="ellipsis",
+    )
+    lines = console.export_text(styles=False).splitlines()
+    assert lines == ["x = 'hello worl…"]
+
+
 @pytest.mark.parametrize("width", [24, 30, 40])
-def test_syntax_no_word_wrap_in_table_crops_cleanly_without_ellipsis_or_wrapping(
+def test_syntax_no_word_wrap_with_indent_guides_in_table_crops_cleanly(
     width: int,
 ) -> None:
-    """Syntax(word_wrap=False, line_numbers=False, indent_guides=False) crops cleanly inside Table."""
+    """Syntax(word_wrap=False, line_numbers=False, indent_guides=True) crops cleanly inside Table."""
     code = (
         'title = "你好 世界 简体中文 表格裁剪测试 代码片段"\n'
         "# 注释：东京节点 状态正常 延迟稳定 🚀"
@@ -95,24 +113,9 @@ def test_syntax_no_word_wrap_in_table_crops_cleanly_without_ellipsis_or_wrapping
     console = _make_console(width=width)
     inner_width = width - 4
 
-    table_no_guides = Table(box=box.SQUARE)
-    table_no_guides.add_column("Code", width=inner_width)
-    table_no_guides.add_row(
-        Syntax(
-            code,
-            "python",
-            word_wrap=False,
-            line_numbers=False,
-            indent_guides=False,
-        )
-    )
-    console.print(table_no_guides)
-    lines_no_guides = console.export_text(styles=False).splitlines()
-
-    console_guides = _make_console(width=width)
-    table_guides = Table(box=box.SQUARE)
-    table_guides.add_column("Code", width=inner_width)
-    table_guides.add_row(
+    table = Table(box=box.SQUARE)
+    table.add_column("Code", width=inner_width)
+    table.add_row(
         Syntax(
             code,
             "python",
@@ -121,30 +124,12 @@ def test_syntax_no_word_wrap_in_table_crops_cleanly_without_ellipsis_or_wrapping
             indent_guides=True,
         )
     )
-    console_guides.print(table_guides)
-    lines_guides = console_guides.export_text(styles=False).splitlines()
+    console.print(table)
+    lines = console.export_text(styles=False).splitlines()
 
-    # Exact 2 body lines (no space-wrapping) and zero stray ellipsis
-    assert len(lines_no_guides) == 6
-    assert "…" not in "\n".join(lines_no_guides[3:-1])
-    assert all(cell_len(line) == width for line in lines_no_guides)
-    # Matches indent_guides=True crop behavior identically (no leading spaces here)
-    assert lines_no_guides == lines_guides
-
-    # Matches standalone Syntax(word_wrap=False) line content at the same inner width
-    standalone_console = _make_console(width=inner_width)
-    standalone_console.print(
-        Syntax(
-            code,
-            "python",
-            word_wrap=False,
-            line_numbers=False,
-            indent_guides=False,
-        )
-    )
-    standalone_lines = standalone_console.export_text(styles=False).splitlines()
-    cell_lines = [line[2:-2] for line in lines_no_guides[3:-1]]
-    assert cell_lines == standalone_lines
+    assert len(lines) == 6
+    assert "…" not in "\n".join(lines[3:-1])
+    assert all(cell_len(line) == width for line in lines)
 
 
 @pytest.mark.parametrize("indent_guides", [False, True])

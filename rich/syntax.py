@@ -674,8 +674,8 @@ class Syntax(JupyterMixin):
             )
             if self.indent_guides and not options.ascii_only:
                 text = text.with_indent_guides(self.tab_size, style=style)
-            if options.overflow != "ignore":
-                text.overflow = "crop"
+                if options.overflow != "ignore":
+                    text.overflow = "crop"
             if style.transparent_background:
                 yield from console.render(
                     text, options=options.update(width=code_width)
