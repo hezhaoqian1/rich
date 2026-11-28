@@ -132,26 +132,40 @@ class Lines:
                 if line_index == len(self._lines) - 1:
                     break
                 line.rstrip()
-                words = line.split(" ")
-                words_size = sum(cell_len(word.plain) for word in words)
-                num_spaces = len(words) - 1
-                spaces = [1 for _ in range(num_spaces)]
-                index = 0
-                if spaces:
-                    while words_size + num_spaces < width:
-                        spaces[len(spaces) - index - 1] += 1
-                        num_spaces += 1
-                        index = (index + 1) % len(spaces)
+                plain = line.plain
+                leading_len = len(plain) - len(plain.lstrip(" "))
+                if leading_len == len(plain):
+                    continue
                 tokens: list[Text] = []
-                for index, (word, next_word) in enumerate(
-                    zip_longest(words, words[1:])
-                ):
-                    tokens.append(word)
-                    if index < len(spaces):
-                        style = word.get_style_at_offset(console, -1)
-                        next_style = next_word.get_style_at_offset(console, 0)
-                        space_style = style if style == next_style else line.style
-                        tokens.append(Text(" " * spaces[index], style=space_style))
+                if " " not in plain[leading_len:]:
+                    tokens.append(line)
+                else:
+                    if leading_len:
+                        leading, body = line.divide([leading_len])
+                        tokens.append(leading)
+                    else:
+                        body = line
+                    words = body.split(" ")
+                    words_size = leading_len + sum(
+                        cell_len(word.plain) for word in words
+                    )
+                    num_spaces = len(words) - 1
+                    spaces = [1 for _ in range(num_spaces)]
+                    index = 0
+                    if spaces:
+                        while words_size + num_spaces < width:
+                            spaces[len(spaces) - index - 1] += 1
+                            num_spaces += 1
+                            index = (index + 1) % len(spaces)
+                    for index, (word, next_word) in enumerate(
+                        zip_longest(words, words[1:])
+                    ):
+                        tokens.append(word)
+                        if index < len(spaces):
+                            style = word.get_style_at_offset(console, -1)
+                            next_style = next_word.get_style_at_offset(console, 0)
+                            space_style = style if style == next_style else line.style
+                            tokens.append(Text(" " * spaces[index], style=space_style))
                 self[line_index] = Text(
                     justify=line.justify,
                     overflow=line.overflow,
