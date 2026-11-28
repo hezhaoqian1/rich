@@ -12,10 +12,17 @@ from rich import box
 from rich.align import Align, AlignMethod, VerticalAlignMethod
 from rich.cells import cell_len
 from rich.columns import Columns
-from rich.console import Console, JustifyMethod, OverflowMethod
+from rich.console import (
+    Console,
+    ConsoleOptions,
+    JustifyMethod,
+    OverflowMethod,
+    RenderableType,
+)
 from rich.measure import Measurement
-from rich.padding import Padding
+from rich.padding import Padding, PaddingDimensions
 from rich.panel import Panel
+from rich.pretty import Pretty
 from rich.rule import Rule
 from rich.segment import Segment
 from rich.style import Style
@@ -494,3 +501,402 @@ def test_tree_visible_root_and_nested_hide_root_subtrees_match_rendered_widths()
     assert nested_lines == ["根节点", "└── 子叶"]
     assert nested_tree.__rich_measure__(console, console.options) == Measurement(8, 8)
     assert max(cell_len(line) for line in nested_lines) == 8
+
+
+def _make_local_square_box() -> box.Box:
+    """Construct an isolated Box instance without referencing global box constants."""
+    return box.Box(
+        "┌─┬┐\n" "│ ││\n" "├─┼┤\n" "│ ││\n" "├─┼┤\n" "├─┼┤\n" "│ ││\n" "└─┴┘\n"
+    )
+
+
+def test_padding_inner_measurement_subtracts_horizontal_pad_across_containers() -> None:
+    """Padding subtracts horizontal pad before measuring Pretty/Panel.fit/Tree/Table."""
+    local_box = _make_local_square_box()
+    data = {"键甲": "值甲", "键乙": "值乙"}  # single-line=32, wrapped=19
+    data_panel = {"键甲": "值甲", "键乙": "值乙a"}  # single-line=33, wrapped=19
+    data_emoji = {
+        "状态 🚀": "正常 👍🏽",
+        "地区 🇺🇸": "東京",
+    }  # single-line=41, wrapped=25
+
+    # 1. Padding.indent(Pretty(data), 4) at width=34 (34 >= 32, inner 30 < 32)
+    con_pretty = _make_console(34)
+    indented_pretty = Padding.indent(Pretty(data), 4)
+    assert indented_pretty.__rich_measure__(
+        con_pretty, con_pretty.options
+    ) == Measurement(23, 23)
+    pretty_lines = _render_lines(indented_pretty, 34)
+    assert len(pretty_lines) == 4
+    assert [cell_len(line) for line in pretty_lines] == [23, 23, 23, 23]
+    _assert_no_dangling_marks(pretty_lines)
+
+    # 2. Symmetric Padding(..., (0, 2), expand=False) and nested Padding.indent
+    sym_pretty = Padding(Pretty(data), (0, 2), expand=False)
+    assert sym_pretty.__rich_measure__(con_pretty, con_pretty.options) == Measurement(
+        23, 23
+    )
+    sym_lines = _render_lines(sym_pretty, 34)
+    assert [cell_len(line) for line in sym_lines] == [23, 23, 23, 23]
+
+    con_nested = _make_console(38)
+    nested_pretty = Padding.indent(Padding.indent(Pretty(data), 4), 4)
+    assert nested_pretty.__rich_measure__(
+        con_nested, con_nested.options
+    ) == Measurement(27, 27)
+    nested_lines = _render_lines(nested_pretty, 38)
+    assert [cell_len(line) for line in nested_lines] == [27, 27, 27, 27]
+
+    # 3. Emoji + skin-tone + regional flag Pretty inside Padding.indent
+    con_emoji = _make_console(42)
+    emoji_indented = Padding.indent(Pretty(data_emoji), 4)
+    assert emoji_indented.__rich_measure__(con_emoji, con_emoji.options) == Measurement(
+        29, 29
+    )
+    emoji_lines = _render_lines(emoji_indented, 42)
+    assert len(emoji_lines) == 4
+    assert [cell_len(line) for line in emoji_lines] == [29, 29, 29, 29]
+    _assert_no_dangling_marks(emoji_lines)
+
+    # 4. Panel.fit(Pretty) directly (Panel wraps its body in Padding internally)
+    con_panel = _make_console(36)
+    panel_fit = Panel.fit(Pretty(data_panel), box=local_box)
+    assert panel_fit.__rich_measure__(con_panel, con_panel.options) == Measurement(
+        23, 23
+    )
+    panel_lines = _render_lines(panel_fit, 36)
+    assert [cell_len(line) for line in panel_lines] == [23] * len(panel_lines)
+    _assert_rectangular_box(panel_lines, 23)
+
+    # 5. Panel.fit(Padding.indent(Pretty)) and Padding.indent(Panel.fit(Pretty))
+    outer_panel = Panel.fit(Padding.indent(Pretty(data), 4), box=local_box)
+    assert outer_panel.__rich_measure__(con_nested, con_nested.options) == Measurement(
+        27, 27
+    )
+    outer_panel_lines = _render_lines(outer_panel, 38)
+    assert [cell_len(line) for line in outer_panel_lines] == [27] * len(
+        outer_panel_lines
+    )
+
+    indented_panel = Padding.indent(Panel.fit(Pretty(data), box=local_box), 4)
+    assert indented_panel.__rich_measure__(
+        con_nested, con_nested.options
+    ) == Measurement(27, 27)
+    indented_panel_lines = _render_lines(indented_panel, 38)
+    assert [cell_len(line) for line in indented_panel_lines] == [27] * len(
+        indented_panel_lines
+    )
+
+    # 6. Tree containing Pretty inside Padding.indent (visible root + hide_root=True)
+    tree = Tree("根节点 🚀")
+    tree.add(Pretty(data))
+    indented_tree = Padding.indent(tree, 4)
+    assert indented_tree.__rich_measure__(
+        con_pretty, con_pretty.options
+    ) == Measurement(27, 27)
+    tree_lines = _render_lines(indented_tree, 34)
+    assert [cell_len(line) for line in tree_lines] == [27] * len(tree_lines)
+    _assert_no_dangling_marks(tree_lines)
+
+    hidden_root_tree = Tree("隐藏根", hide_root=True)
+    hidden_root_tree.add(Pretty(data))
+    indented_hidden_tree = Padding.indent(hidden_root_tree, 4)
+    assert indented_hidden_tree.__rich_measure__(
+        con_pretty, con_pretty.options
+    ) == Measurement(23, 23)
+    hidden_tree_lines = _render_lines(indented_hidden_tree, 34)
+    assert [cell_len(line) for line in hidden_tree_lines] == [23] * len(
+        hidden_tree_lines
+    )
+    _assert_no_dangling_marks(hidden_tree_lines)
+
+    # 7. Table containing Pretty inside Padding.indent, and Padding.indent inside Table
+    tbl_inner = Table(box=local_box)
+    tbl_inner.add_column("结构 🚀")
+    tbl_inner.add_row(Pretty(data))
+    con_tbl_indented = _make_console(35)
+    indented_tbl = Padding.indent(tbl_inner, 4)
+    assert indented_tbl.__rich_measure__(
+        con_tbl_indented, con_tbl_indented.options
+    ) == Measurement(27, 27)
+    indented_tbl_lines = _render_lines(indented_tbl, 35)
+    assert [cell_len(line) for line in indented_tbl_lines] == [27] * len(
+        indented_tbl_lines
+    )
+
+    tbl_outer = Table(box=local_box)
+    tbl_outer.add_column("结构 🚀")
+    tbl_outer.add_row(Padding.indent(Pretty(data), 4))
+    assert tbl_outer.__rich_measure__(con_panel, con_panel.options) == Measurement(
+        27, 27
+    )
+    tbl_outer_lines = _render_lines(tbl_outer, 36)
+    assert [cell_len(line) for line in tbl_outer_lines] == [27] * len(tbl_outer_lines)
+    _assert_rectangular_box(tbl_outer_lines, 27)
+
+
+@pytest.mark.parametrize("width", [8, 9, 12, 16, 30])
+def test_padding_cjk_emoji_text_indent_measurement_matches_render(width: int) -> None:
+    """CJK/emoji/ZWJ/combining Text inside Padding.indent matches __rich_measure__."""
+    sample = "中文测试 🚀👍🏽 🇺🇸 👨\u200d👩\u200d👧\u200d👦 cafe\u0301 \u2764\ufe0f"
+    padded = Padding.indent(Text(sample), 4)
+    console = _make_console(width)
+    measured = padded.__rich_measure__(console, console.options)
+    assert 0 <= measured.minimum <= measured.maximum <= width
+
+    lines = _render_lines(padded, width)
+    _assert_no_dangling_marks(lines)
+    assert all(cell_len(line) == measured.maximum for line in lines)
+    assert all(line.startswith("    ") for line in lines)
+    if width >= cell_len(sample) + 4:
+        assert lines == [f"    {sample}"]
+
+
+@pytest.mark.parametrize(
+    "pad,expected_unpacked",
+    [
+        (-2, (0, 0, 0, 0)),
+        ((-3,), (0, 0, 0, 0)),
+        ((0, -2), (0, 0, 0, 0)),
+        ((-1, -2), (0, 0, 0, 0)),
+        ((-2, 3, -1, -4), (0, 3, 0, 0)),
+        ((0, 3, 0, -2), (0, 3, 0, 0)),
+        ((0, -2, 0, 1), (0, 0, 0, 1)),
+        ((-1, -2, -3, -4), (0, 0, 0, 0)),
+    ],
+)
+def test_padding_negative_dimensions_clamp_without_negative_measure_or_cjk_loss(
+    pad: PaddingDimensions, expected_unpacked: tuple[int, int, int, int]
+) -> None:
+    """Negative padding clamps to 0 without negative Measurement or silently dropping CJK/emoji."""
+    assert Padding.unpack(pad) == expected_unpacked
+
+    sample = "中文测试 🚀👍🏽"
+    expected_right = expected_unpacked[1]
+    expected_left = expected_unpacked[3]
+    expected_extra = expected_left + expected_right
+
+    console = _make_console(20)
+    padded_fit = Padding(sample, pad, expand=False)
+    measured = padded_fit.__rich_measure__(console, console.options)
+    assert measured == Measurement(8 + expected_extra, 13 + expected_extra)
+    assert measured.minimum >= 0
+
+    lines_fit = _render_lines(padded_fit, 20)
+    assert lines_fit == [f"{' ' * expected_left}{sample}{' ' * expected_right}"]
+    assert all(cell_len(line) == measured.maximum for line in lines_fit)
+    _assert_no_dangling_marks(lines_fit)
+
+
+def test_padding_negative_indent_expand_panel_fit_and_post_init_mutation() -> None:
+    """Negative indent, narrow expand=True, containers, and mutated attributes never lose CJK."""
+    local_box = _make_local_square_box()
+
+    # 1. Negative indent clamps cleanly to 0
+    neg_indent = Padding.indent("中文测试 🚀", -4)
+    assert neg_indent.left == 0
+    con20 = _make_console(20)
+    assert neg_indent.__rich_measure__(con20, con20.options) == Measurement(8, 11)
+    assert _render_lines(neg_indent, 20) == ["中文测试 🚀"]
+
+    # 2. expand=True with negative horizontal pad at width=4 must wrap cleanly, never drop "测"
+    con4 = _make_console(4)
+    narrow_neg = Padding("中文测试", (0, -1), expand=True)
+    narrow_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(con4.render(narrow_neg, con4.options))
+    ]
+    assert narrow_lines == ["中文", "测试"]
+    assert [cell_len(line) for line in narrow_lines] == [4, 4]
+
+    # 3. Panel.fit(Padding("中文", (0, -2))), Panel.fit(..., padding=(0, -2)), and Table(padding=...)
+    panel_neg = Panel.fit(Padding("中文", (0, -2)), box=local_box)
+    assert panel_neg.__rich_measure__(con20, con20.options) == Measurement(8, 8)
+    panel_lines = _render_lines(panel_neg, 20)
+    assert panel_lines == [
+        "┌──────┐",
+        "│ 中文 │",
+        "└──────┘",
+    ]
+
+    direct_panel_neg = Panel.fit("中文测试 🚀", box=local_box, padding=(0, -2))
+    assert direct_panel_neg.__rich_measure__(con20, con20.options) == Measurement(
+        13, 13
+    )
+    direct_panel_lines = _render_lines(direct_panel_neg, 20)
+    assert direct_panel_lines == [
+        "┌───────────┐",
+        "│中文测试 🚀│",
+        "└───────────┘",
+    ]
+
+    tbl_neg = Table(box=local_box, padding=(-1, -2))
+    tbl_neg.add_column("键")
+    tbl_neg.add_row("中文测试 🚀")
+    assert tbl_neg.__rich_measure__(con20, con20.options) == Measurement(10, 13)
+    tbl_neg_lines = _render_lines(tbl_neg, 20)
+    assert [cell_len(line) for line in tbl_neg_lines] == [13] * len(tbl_neg_lines)
+    assert "中文测试 🚀" in "\n".join(tbl_neg_lines)
+
+    # 4. Direct post-init mutation on left and right independently (expand=False and expand=True)
+    mutated_left_fit = Padding("中文测试 🚀", (1, 2), expand=False)
+    mutated_left_fit.top = 1
+    mutated_left_fit.right = 2
+    mutated_left_fit.bottom = 1
+    mutated_left_fit.left = -3
+    assert mutated_left_fit.__rich_measure__(con20, con20.options) == Measurement(
+        10, 13
+    )
+    mutated_left_fit_lines = _render_lines(mutated_left_fit, 20)
+    assert mutated_left_fit_lines == [" " * 13, "中文测试 🚀  ", " " * 13]
+    assert [cell_len(line) for line in mutated_left_fit_lines] == [13, 13, 13]
+
+    mutated_right_fit = Padding("中文", (0, 1), expand=False)
+    mutated_right_fit.left = 0
+    mutated_right_fit.right = -6
+    assert mutated_right_fit.__rich_measure__(con20, con20.options) == Measurement(4, 4)
+    assert _render_lines(mutated_right_fit, 20) == ["中文"]
+
+    for attr in ("left", "right"):
+        mutated_expand = Padding("中文测试", (0, 0), expand=True)
+        setattr(mutated_expand, attr, -2)
+        assert mutated_expand.__rich_measure__(con4, con4.options) == Measurement(4, 4)
+        exp_lines = [
+            "".join(seg.text for seg in line)
+            for line in Segment.split_lines(con4.render(mutated_expand, con4.options))
+        ]
+        assert exp_lines == ["中文", "测试"]
+        assert [cell_len(line) for line in exp_lines] == [4, 4]
+
+
+@pytest.mark.parametrize("expand", [True, False])
+@pytest.mark.parametrize("width", [3, 6, 8])
+def test_padding_narrow_width_at_or_below_horizontal_pad(
+    expand: bool, width: int
+) -> None:
+    """When options.max_width <= left + right, Padding never overflows width with or without height."""
+    padded = Padding("中文🚀", (1, 4), style="on blue", expand=expand)
+    console = _make_console(width)
+    assert padded.__rich_measure__(console, console.options) == Measurement(
+        width, width
+    )
+
+    # Without height: top and bottom blank lines match exact width
+    no_height_lines = list(Segment.split_lines(console.render(padded, console.options)))
+    assert len(no_height_lines) == 2
+    for line in no_height_lines:
+        assert "".join(seg.text for seg in line) == " " * width
+        assert all(seg.style == Style(bgcolor="blue") for seg in line)
+
+    # With height=3 (middle content row has inner_width=0): must NOT overflow width (was 8 > 6)
+    with_height_lines = list(
+        Segment.split_lines(console.render(padded, console.options.update_height(3)))
+    )
+    assert len(with_height_lines) == 3
+    for line in with_height_lines:
+        assert "".join(seg.text for seg in line) == " " * width
+        assert sum(seg.cell_length for seg in line) == width
+        assert all(seg.style == Style(bgcolor="blue") for seg in line)
+
+    # Zero-width and negative-width direct __rich_console__ and __rich_measure__
+    for bad_width in (0, -3):
+        bad_options = console.options.update(min_width=bad_width, max_width=bad_width)
+        assert padded.__rich_measure__(console, bad_options) == Measurement(0, 0)
+        assert list(padded.__rich_console__(console, bad_options)) == []
+
+    # When max_width <= left + right, expand=False short-circuits without measuring inner renderable
+    if not expand:
+        measure_calls = 0
+
+        class _CountingRenderable:
+            def __rich_console__(
+                self, console: Console, options: ConsoleOptions
+            ) -> list[Segment]:
+                return []
+
+            def __rich_measure__(
+                self, console: Console, options: ConsoleOptions
+            ) -> Measurement:
+                nonlocal measure_calls
+                measure_calls += 1
+                return Measurement(1, 1)
+
+        counting_padded = Padding(_CountingRenderable(), (1, 4), expand=False)
+        assert counting_padded.__rich_measure__(
+            console, console.options
+        ) == Measurement(width, width)
+        list(counting_padded.__rich_console__(console, console.options))
+        assert measure_calls == 0
+
+
+def test_padding_vertical_height_underflow_and_negative_vertical_pad() -> None:
+    """Padding never passes negative height to render_lines and never exceeds options.height."""
+
+    class _HeightRecordingConsole(Console):
+        def __init__(self, width: int, height: int) -> None:
+            super().__init__(
+                file=io.StringIO(),
+                width=width,
+                height=height,
+                force_terminal=True,
+                legacy_windows=False,
+                color_system="truecolor",
+                markup=False,
+                highlight=False,
+                _environ={},
+            )
+            self.recorded_heights: list[tuple[int | None, int]] = []
+
+        def render_lines(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+            *,
+            style: Style | None = None,
+            pad: bool = True,
+            new_lines: bool = False,
+        ) -> list[list[Segment]]:
+            opts = options or self.options
+            self.recorded_heights.append((opts.height, opts.max_height))
+            return super().render_lines(
+                renderable, options, style=style, pad=pad, new_lines=new_lines
+            )
+
+    # 1. top + bottom >= options.height (symmetric, asymmetric, height=0, negative height)
+    vertical_cases: list[tuple[PaddingDimensions, int, int]] = [
+        ((2, 0), 3, 3),
+        ((1, 0), 1, 1),
+        ((2, 0), 0, 0),
+        ((2, 0), -2, 0),
+        ((0, 0, 5, 0), 3, 3),
+        ((5, 0, 0, 0), 3, 3),
+    ]
+    for pad_spec, target_h, expected_lines in vertical_cases:
+        rec = _HeightRecordingConsole(width=10, height=5)
+        padded = Padding("中文测试", pad_spec, style="on blue")
+        seg_lines = list(
+            Segment.split_lines(rec.render(padded, rec.options.update_height(target_h)))
+        )
+        assert rec.recorded_heights == [(0, 0)]
+        assert len(seg_lines) == expected_lines
+        for line in seg_lines:
+            assert "".join(seg.text for seg in line) == " " * 10
+            assert all(seg.style == Style(bgcolor="blue") for seg in line)
+
+    # 2. Negative vertical pad (both constructor and post-init mutation) must not inflate height
+    for use_mutation in (False, True):
+        rec = _HeightRecordingConsole(width=10, height=5)
+        if use_mutation:
+            padded = Padding("中文测试", (1, 0))
+            padded.top = -2
+            padded.bottom = -2
+        else:
+            padded = Padding("中文测试", (-2, 0))
+        seg_lines = list(
+            Segment.split_lines(rec.render(padded, rec.options.update_height(3)))
+        )
+        assert rec.recorded_heights == [(3, 3)]
+        assert len(seg_lines) == 3
+        text_lines = ["".join(seg.text for seg in line) for line in seg_lines]
+        assert text_lines == ["中文测试  ", "          ", "          "]
+        assert [cell_len(line) for line in text_lines] == [10, 10, 10]

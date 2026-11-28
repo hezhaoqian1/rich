@@ -61,16 +61,19 @@ class Padding(JupyterMixin):
     def unpack(pad: "PaddingDimensions") -> tuple[int, int, int, int]:
         """Unpack padding specified in CSS style."""
         if isinstance(pad, int):
-            return (pad, pad, pad, pad)
+            _pad = max(0, pad)
+            return (_pad, _pad, _pad, _pad)
         if len(pad) == 1:
-            _pad = pad[0]
+            _pad = max(0, pad[0])
             return (_pad, _pad, _pad, _pad)
         if len(pad) == 2:
             pad_top, pad_right = pad
+            pad_top = max(0, pad_top)
+            pad_right = max(0, pad_right)
             return (pad_top, pad_right, pad_top, pad_right)
         if len(pad) == 4:
             top, right, bottom, left = pad
-            return (top, right, bottom, left)
+            return (max(0, top), max(0, right), max(0, bottom), max(0, left))
         raise ValueError(f"1, 2 or 4 integers required for padding; {len(pad)} given")
 
     def __repr__(self) -> str:
@@ -79,57 +82,80 @@ class Padding(JupyterMixin):
     def __rich_console__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> "RenderResult":
+        max_width = options.max_width
+        if max_width < 1:
+            return
         style = console.get_style(self.style)
-        if self.expand:
-            width = options.max_width
+        top = max(0, self.top)
+        right = max(0, self.right)
+        bottom = max(0, self.bottom)
+        left = max(0, self.left)
+        extra_width = left + right
+        if self.expand or max_width <= extra_width:
+            width = max_width
         else:
             width = min(
-                Measurement.get(console, options, self.renderable).maximum
-                + self.left
-                + self.right,
-                options.max_width,
+                Measurement.get(
+                    console,
+                    options.update_width(max_width - extra_width),
+                    self.renderable,
+                ).maximum
+                + extra_width,
+                max_width,
             )
-        render_options = options.update_width(width - self.left - self.right)
+        render_options = options.update_width(max(0, width - extra_width))
         if render_options.height is not None:
+            target_height = max(0, render_options.height)
             render_options = render_options.update_height(
-                height=render_options.height - self.top - self.bottom
+                height=max(0, target_height - top - bottom)
             )
+            top_pad = min(top, target_height)
+            bottom_pad = min(bottom, target_height - top_pad)
+        else:
+            top_pad = top
+            bottom_pad = bottom
         lines = console.render_lines(
             self.renderable, render_options, style=style, pad=True
         )
         _Segment = Segment
 
-        left = _Segment(" " * self.left, style) if self.left else None
-        right = (
-            [_Segment(f'{" " * self.right}', style), _Segment.line()]
-            if self.right
+        left_pad = min(left, width)
+        right_pad = min(right, width - left_pad)
+        left_segment = _Segment(" " * left_pad, style) if left_pad else None
+        right_segments = (
+            [_Segment(f'{" " * right_pad}', style), _Segment.line()]
+            if right_pad
             else [_Segment.line()]
         )
         blank_line: list[Segment] | None = None
-        if self.top:
+        if top_pad:
             blank_line = [_Segment(f'{" " * width}\n', style)]
-            yield from blank_line * self.top
-        if left:
+            yield from blank_line * top_pad
+        if left_segment:
             for line in lines:
-                yield left
+                yield left_segment
                 yield from line
-                yield from right
+                yield from right_segments
         else:
             for line in lines:
                 yield from line
-                yield from right
-        if self.bottom:
+                yield from right_segments
+        if bottom_pad:
             blank_line = blank_line or [_Segment(f'{" " * width}\n', style)]
-            yield from blank_line * self.bottom
+            yield from blank_line * bottom_pad
 
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> "Measurement":
-        max_width = options.max_width
-        extra_width = self.left + self.right
+        max_width = max(0, options.max_width)
+        extra_width = max(0, self.left) + max(0, self.right)
         if max_width - extra_width < 1:
             return Measurement(max_width, max_width)
-        measure_min, measure_max = Measurement.get(console, options, self.renderable)
+        measure_min, measure_max = Measurement.get(
+            console,
+            options.update_width(max_width - extra_width),
+            self.renderable,
+        )
         measurement = Measurement(measure_min + extra_width, measure_max + extra_width)
         measurement = measurement.with_maximum(max_width)
         return measurement
