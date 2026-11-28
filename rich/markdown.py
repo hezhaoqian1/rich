@@ -593,6 +593,7 @@ class Markdown(JupyterMixin):
         inline_style_tags = self.inlines
         new_line = False
         _new_line_segment = Segment.line()
+        kbd_depth = 0
 
         for token in self._flatten_tokens(tokens):
             node_type = token.type
@@ -620,8 +621,11 @@ class Markdown(JupyterMixin):
                 if token.content == "<kbd>":
                     kbd_style = console.get_style("markdown.kbd", default="bold")
                     context.enter_style(kbd_style)
+                    kbd_depth += 1
                 elif token.content == "</kbd>":
-                    context.leave_style()
+                    if kbd_depth > 0:
+                        context.leave_style()
+                        kbd_depth -= 1
                 else:
                     continue
             elif node_type == "link_close":
@@ -698,6 +702,11 @@ class Markdown(JupyterMixin):
                         if new_line and node_type != "inline":
                             yield _new_line_segment
                         yield from console.render(element, context.options)
+
+                if exiting:
+                    while kbd_depth > 0:
+                        context.leave_style()
+                        kbd_depth -= 1
 
                 if exiting or self_closing:
                     element.on_leave(context)

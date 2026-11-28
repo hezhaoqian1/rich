@@ -1,0 +1,789 @@
+"""Regression tests for Markdown <kbd> tag stack balance and style isolation."""
+
+from __future__ import annotations
+
+import io
+
+import pytest
+
+from rich.color import Color
+from rich.console import Console, ConsoleOptions
+from rich.markdown import Markdown, MarkdownContext
+from rich.segment import Segment
+from rich.style import Style
+from rich.theme import Theme
+
+
+def _make_console(width: int = 80, theme: Theme | None = None) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=width,
+        color_system="truecolor",
+        legacy_windows=False,
+        theme=theme,
+        _environ={},
+    )
+
+
+def _render_segments(
+    markdown: Markdown,
+    *,
+    width: int = 80,
+    theme: Theme | None = None,
+) -> list[Segment]:
+    console = _make_console(width=width, theme=theme)
+    return list(console.render(markdown, console.options))
+
+
+def _find_segments(segments: list[Segment], needle: str) -> list[Segment]:
+    return [segment for segment in segments if needle in segment.text]
+
+
+def test_orphan_closing_kbd_renders_without_index_error() -> None:
+    """Orphan </kbd> tokens must not underflow StyleStack with IndexError."""
+    segments = _render_segments(Markdown("foo </kbd> bar"))
+    rendered_text = "".join(segment.text for segment in segments)
+    assert "foo" in rendered_text
+    assert "bar" in rendered_text
+
+    foo_segments = _find_segments(segments, "foo")
+    bar_segments = _find_segments(segments, "bar")
+    assert foo_segments
+    assert bar_segments
+    assert all(
+        segment.style is None or segment.style == Style()
+        for segment in foo_segments + bar_segments
+    )
+
+    styled_segments = _render_segments(Markdown("foo </kbd> bar", style="italic green"))
+    styled_bar = _find_segments(styled_segments, "bar")
+    assert styled_bar
+    assert all(
+        segment.style == Style(italic=True, color="green") for segment in styled_bar
+    )
+
+
+def test_repeated_orphan_closing_kbd_renders_without_index_error() -> None:
+    """Multiple consecutive orphan </kbd> tags must render cleanly without leaking text or styles."""
+    segments = _render_segments(Markdown("</kbd></kbd>"))
+    rendered_text = "".join(segment.text for segment in segments)
+    assert "</kbd>" not in rendered_text
+
+    followed_segments = _render_segments(Markdown("</kbd></kbd>\n\n后续正文"))
+    assert "</kbd>" not in "".join(segment.text for segment in followed_segments)
+    followed_para = _find_segments(followed_segments, "后续正文")
+    assert followed_para
+    assert all(
+        segment.style is None or segment.style == Style() for segment in followed_para
+    )
+
+    styled_segments = _render_segments(
+        Markdown("前 </kbd></kbd> 后", style="italic green")
+    )
+    assert "</kbd>" not in "".join(segment.text for segment in styled_segments)
+    before = _find_segments(styled_segments, "前")
+    after = _find_segments(styled_segments, "后")
+    assert before and after
+    assert all(
+        segment.style == Style(italic=True, color="green") for segment in before + after
+    )
+
+
+def test_orphan_closing_kbd_inside_bold_preserves_bold_style() -> None:
+    """Orphan </kbd> inside **...**, *...*, or ~~...~~ must not pop or strip enclosing inline styles."""
+    theme = Theme({"markdown.paragraph": "italic cyan"})
+    segments = _render_segments(Markdown("**foo </kbd> bar**\n\n下一段"), theme=theme)
+    assert "</kbd>" not in "".join(segment.text for segment in segments)
+
+    foo_segments = _find_segments(segments, "foo")
+    bar_segments = _find_segments(segments, "bar")
+    next_segments = _find_segments(segments, "下一段")
+    assert foo_segments and bar_segments and next_segments
+    assert all(
+        segment.style is not None and segment.style.bold is True
+        for segment in foo_segments + bar_segments
+    )
+    assert all(
+        segment.style == Style(italic=True, color="cyan") for segment in next_segments
+    )
+
+    italic_segments = _render_segments(Markdown("*foo </kbd> bar*"))
+    italic_bar = _find_segments(italic_segments, "bar")
+    assert italic_bar
+    assert all(
+        segment.style is not None and segment.style.italic is True
+        for segment in italic_bar
+    )
+
+    strike_segments = _render_segments(Markdown("~~foo </kbd> bar~~"))
+    strike_bar = _find_segments(strike_segments, "bar")
+    assert strike_bar
+    assert all(
+        segment.style is not None and segment.style.strike is True
+        for segment in strike_bar
+    )
+
+
+def test_extra_closing_kbd_after_matched_pair_preserves_enclosing_style() -> None:
+    """An extra </kbd> right after a matched <kbd>...</kbd> must be ignored."""
+    theme = Theme({"markdown.kbd": "yellow on blue"})
+    segments = _render_segments(
+        Markdown("**<kbd>Ctrl</kbd></kbd> 后文**"),
+        theme=theme,
+    )
+
+    ctrl_segments = _find_segments(segments, "Ctrl")
+    after_segments = _find_segments(segments, "后文")
+    assert ctrl_segments
+    assert after_segments
+    assert all(
+        segment.style is not None
+        and segment.style.bold is True
+        and segment.style.color == Color.parse("yellow")
+        and segment.style.bgcolor == Color.parse("blue")
+        for segment in ctrl_segments
+    )
+    assert all(
+        segment.style is not None
+        and segment.style.bold is True
+        and segment.style.color is None
+        and segment.style.bgcolor is None
+        for segment in after_segments
+    )
+
+
+def test_kbd_with_attribute_followed_by_closing_kbd_does_not_crash() -> None:
+    """Unmatched </kbd> after an ignored <kbd ...> attribute tag must not crash or strip styles."""
+    segments = _render_segments(Markdown('<kbd class="key">Ctrl</kbd> bar'))
+    rendered_text = "".join(segment.text for segment in segments)
+    assert "</kbd>" not in rendered_text
+    ctrl_segments = _find_segments(segments, "Ctrl")
+    bar_segments = _find_segments(segments, "bar")
+    assert ctrl_segments and bar_segments
+    assert all(
+        segment.style is None or segment.style == Style()
+        for segment in ctrl_segments + bar_segments
+    )
+
+    bold_segments = _render_segments(Markdown('**<kbd class="key">Ctrl</kbd> bar**'))
+    bold_bar = _find_segments(bold_segments, "bar")
+    assert bold_bar
+    assert all(
+        segment.style is not None and segment.style.bold is True for segment in bold_bar
+    )
+
+
+@pytest.mark.parametrize("hyperlinks", [True, False])
+def test_orphan_closing_kbd_inside_link_preserves_link_rendering(
+    hyperlinks: bool,
+) -> None:
+    """Orphan </kbd> inside a Markdown link must not crash or break link styles."""
+    segments = _render_segments(
+        Markdown("[foo </kbd> bar](https://example.com)", hyperlinks=hyperlinks)
+    )
+    rendered_text = "".join(segment.text for segment in segments)
+    assert "</kbd>" not in rendered_text
+    assert "foo" in rendered_text
+    assert "bar" in rendered_text
+    if hyperlinks:
+        bar_segments = _find_segments(segments, "bar")
+        assert bar_segments
+        assert all(
+            segment.style is not None and segment.style.link == "https://example.com"
+            for segment in bar_segments
+        )
+    else:
+        bar_segments = _find_segments(segments, "bar")
+        url_segments = _find_segments(segments, "https://example.com")
+        assert bar_segments and url_segments
+        assert all(
+            segment.style is not None
+            and segment.style.color == Color.parse("bright_blue")
+            for segment in bar_segments
+        )
+        assert all(
+            segment.style is not None
+            and segment.style.color == Color.parse("blue")
+            and segment.style.underline is True
+            for segment in url_segments
+        )
+
+
+def test_unclosed_kbd_in_heading_does_not_leak_to_next_paragraph() -> None:
+    """Unclosed <kbd> in a CJK heading must not leak h1 or kbd style to the next paragraph."""
+    segments = _render_segments(Markdown("# <kbd>中文标题\n\n下一段正文"))
+
+    heading_segments = _find_segments(segments, "中文标题")
+    paragraph_segments = _find_segments(segments, "下一段正文")
+    assert heading_segments
+    assert paragraph_segments
+
+    assert all(
+        segment.style is not None
+        and segment.style.bold is True
+        and segment.style.underline is True
+        and segment.style.color == Color.parse("bright_yellow")
+        for segment in heading_segments
+    )
+    assert all(
+        segment.style is None or segment.style == Style()
+        for segment in paragraph_segments
+    )
+
+
+def test_nested_unclosed_kbd_does_not_leak_to_next_paragraph() -> None:
+    """Multiple nested unclosed <kbd><kbd> tags must all unwind at paragraph end."""
+    segments = _render_segments(Markdown("<kbd><kbd>Ctrl\n\n下一段"))
+
+    ctrl_segments = _find_segments(segments, "Ctrl")
+    next_segments = _find_segments(segments, "下一段")
+    assert ctrl_segments
+    assert next_segments
+
+    assert all(
+        segment.style is not None
+        and segment.style.bold is True
+        and segment.style.color == Color.parse("bright_yellow")
+        for segment in ctrl_segments
+    )
+    assert all(
+        segment.style is None or segment.style == Style() for segment in next_segments
+    )
+
+
+def test_unclosed_kbd_with_themed_paragraph_does_not_leak_to_next_heading() -> None:
+    """Unclosed <kbd> in a styled paragraph must not leak paragraph style into the next heading."""
+    theme = Theme(
+        {
+            "markdown.paragraph": "italic cyan",
+            "markdown.kbd": "bold red",
+        }
+    )
+    segments = _render_segments(Markdown("<kbd>Ctrl\n\n# 下一标题"), theme=theme)
+
+    ctrl_segments = _find_segments(segments, "Ctrl")
+    heading_segments = _find_segments(segments, "下一标题")
+    assert ctrl_segments
+    assert heading_segments
+
+    assert all(
+        segment.style is not None
+        and segment.style.bold is True
+        and segment.style.italic is True
+        and segment.style.color == Color.parse("red")
+        for segment in ctrl_segments
+    )
+    assert all(
+        segment.style is not None
+        and segment.style.bold is True
+        and segment.style.underline is True
+        and not segment.style.italic
+        and segment.style.color is None
+        for segment in heading_segments
+    )
+
+
+def test_unclosed_kbd_in_table_cells_does_not_leak_across_cells_or_blocks() -> None:
+    """Unclosed <kbd> inside table header/body cells must not leak to sibling cells, rows, or text."""
+    theme = Theme({"markdown.kbd": "bold red on black"})
+    markup = (
+        "| <kbd>表头甲 | 表头乙 |\n"
+        "|---|---|\n"
+        "| <kbd>Ctrl | 普通内容 |\n\n"
+        "表格后正文\n"
+    )
+    segments = _render_segments(Markdown(markup), theme=theme)
+
+    header_kbd = _find_segments(segments, "表头甲")
+    header_plain = _find_segments(segments, "表头乙")
+    cell_kbd = _find_segments(segments, "Ctrl")
+    cell_plain = _find_segments(segments, "普通内容")
+    after_table = _find_segments(segments, "表格后正文")
+
+    assert header_kbd and header_plain
+    assert cell_kbd and cell_plain
+    assert after_table
+
+    assert all(
+        segment.style is not None and segment.style.bgcolor == Color.parse("black")
+        for segment in header_kbd
+    )
+    assert all(
+        segment.style == Style(color="cyan", bold=False) for segment in header_plain
+    )
+    assert all(
+        segment.style is not None
+        and segment.style.color == Color.parse("red")
+        and segment.style.bgcolor == Color.parse("black")
+        for segment in cell_kbd
+    )
+    assert all(
+        segment.style is None or segment.style == Style() for segment in cell_plain
+    )
+    assert all(
+        segment.style is None or segment.style == Style() for segment in after_table
+    )
+
+    trailing_cell_markup = (
+        "| 表头一 | <kbd>表头二 |\n"
+        "|---|---|\n"
+        "| 第一格 | <kbd>第二格 |\n"
+        "| 第三格 | 第四格 |\n"
+    )
+    trailing_segments = _render_segments(Markdown(trailing_cell_markup), theme=theme)
+    first_body = _find_segments(trailing_segments, "第一格")
+    third_body = _find_segments(trailing_segments, "第三格")
+    fourth_body = _find_segments(trailing_segments, "第四格")
+    assert first_body and third_body and fourth_body
+    assert all(
+        segment.style is None or segment.style == Style()
+        for segment in first_body + third_body + fourth_body
+    )
+
+
+def test_unclosed_kbd_in_blockquote_and_list_does_not_leak() -> None:
+    """Unclosed <kbd> inside blockquotes, lists, and pre-fence paragraphs unwinds cleanly."""
+    theme = Theme({"markdown.kbd": "bold red"})
+    markup = (
+        "> <kbd>引用一\n>\n> 引用二\n\n"
+        "- <kbd>条目一\n  - 子条目\n- 条目二\n\n"
+        "1. <kbd>有序一\n2. 有序二\n\n"
+        "<kbd>代码块前\n```python\nx = 1\n```\n最终正文"
+    )
+    segments = _render_segments(Markdown(markup), theme=theme)
+
+    quote_one = _find_segments(segments, "引用一")
+    quote_two = _find_segments(segments, "引用二")
+    item_one = _find_segments(segments, "条目一")
+    sub_item = _find_segments(segments, "子条目")
+    item_two = _find_segments(segments, "条目二")
+    ordered_two = _find_segments(segments, "有序二")
+    final_para = _find_segments(segments, "最终正文")
+    assert (
+        quote_one
+        and quote_two
+        and item_one
+        and sub_item
+        and item_two
+        and ordered_two
+        and final_para
+    )
+
+    assert all(
+        segment.style is not None
+        and segment.style.color == Color.parse("red")
+        and segment.style.bold is True
+        for segment in quote_one + item_one
+    )
+    assert all(
+        segment.style is not None
+        and segment.style.color == Color.parse("magenta")
+        and not segment.style.bold
+        for segment in quote_two
+    )
+    assert all(
+        segment.style is None or segment.style == Style()
+        for segment in sub_item + item_two + ordered_two + final_para
+    )
+
+
+def test_misnested_inline_and_unclosed_kbd_does_not_crash_or_leak() -> None:
+    """Misnested inline + unclosed <kbd> must not leak enclosing block styles to subsequent blocks."""
+    theme = Theme(
+        {
+            "markdown.paragraph": "italic cyan",
+            "markdown.kbd": "red",
+        }
+    )
+
+    para_to_heading = _render_segments(
+        Markdown("**<kbd>加粗** 后续\n\n# 下一标题"), theme=theme
+    )
+    next_heading = _find_segments(para_to_heading, "下一标题")
+    assert next_heading
+    assert all(
+        segment.style is not None
+        and segment.style.bold is True
+        and segment.style.underline is True
+        and not segment.style.italic
+        and segment.style.color is None
+        for segment in next_heading
+    )
+
+    heading_to_para = _render_segments(
+        Markdown("# **<kbd>加粗** 后续\n\n下一段"), theme=theme
+    )
+    next_para = _find_segments(heading_to_para, "下一段")
+    assert next_para
+    assert all(
+        segment.style == Style(italic=True, color="cyan") for segment in next_para
+    )
+
+    for hyperlinks in (True, False):
+        link_to_heading = _render_segments(
+            Markdown(
+                "[<kbd>链接](https://example.com) 后续\n\n# 下一标题",
+                hyperlinks=hyperlinks,
+            ),
+            theme=theme,
+        )
+        link_next_heading = _find_segments(link_to_heading, "下一标题")
+        assert link_next_heading
+        assert all(
+            segment.style is not None
+            and segment.style.bold is True
+            and segment.style.underline is True
+            and not segment.style.italic
+            and segment.style.color is None
+            and segment.style.link is None
+            for segment in link_next_heading
+        )
+
+    cross_para_close = _render_segments(
+        Markdown("<kbd>首段\n\n</kbd>\n\n# 下一标题"), theme=theme
+    )
+    cross_heading = _find_segments(cross_para_close, "下一标题")
+    assert cross_heading
+    assert all(
+        segment.style is not None
+        and segment.style.bold is True
+        and segment.style.underline is True
+        and not segment.style.italic
+        and segment.style.color is None
+        for segment in cross_heading
+    )
+
+
+def test_valid_kbd_span_applies_style_only_inside_kbd() -> None:
+    """Valid <kbd>Ctrl</kbd> applies markdown.kbd only to the enclosed key text."""
+    theme = Theme({"markdown.kbd": "yellow on blue"})
+    segments = _render_segments(Markdown("Press <kbd>Ctrl</kbd> now"), theme=theme)
+
+    before_segments = _find_segments(segments, "Press")
+    ctrl_segments = _find_segments(segments, "Ctrl")
+    after_segments = _find_segments(segments, "now")
+    assert before_segments and ctrl_segments and after_segments
+
+    assert all(
+        segment.style is None or segment.style == Style() for segment in before_segments
+    )
+    assert all(
+        segment.style == Style(color="yellow", bgcolor="blue")
+        for segment in ctrl_segments
+    )
+    assert all(
+        segment.style is None or segment.style == Style() for segment in after_segments
+    )
+
+
+def test_valid_kbd_with_nested_strong_preserves_kbd_across_full_span() -> None:
+    """<kbd>**Ctrl** + C</kbd> keeps markdown.kbd active after strong_close."""
+    theme = Theme({"markdown.kbd": "yellow on blue"})
+    segments = _render_segments(Markdown("<kbd>**Ctrl** + C</kbd> 后文"), theme=theme)
+
+    ctrl_segments = _find_segments(segments, "Ctrl")
+    plus_c_segments = _find_segments(segments, "+ C")
+    after_segments = _find_segments(segments, "后文")
+    assert ctrl_segments and plus_c_segments and after_segments
+
+    assert all(
+        segment.style == Style(color="yellow", bgcolor="blue", bold=True)
+        for segment in ctrl_segments
+    )
+    assert all(
+        segment.style == Style(color="yellow", bgcolor="blue")
+        for segment in plus_c_segments
+    )
+    assert all(
+        segment.style is None or segment.style == Style() for segment in after_segments
+    )
+
+
+@pytest.mark.parametrize("hyperlinks", [True, False])
+def test_valid_kbd_with_nested_link_preserves_kbd_across_full_span(
+    hyperlinks: bool,
+) -> None:
+    """<kbd>[link](url) + C</kbd> keeps markdown.kbd active after link_close."""
+    theme = Theme({"markdown.kbd": "yellow on blue"})
+    segments = _render_segments(
+        Markdown(
+            "<kbd>[链接](https://example.com) + C</kbd> 后文", hyperlinks=hyperlinks
+        ),
+        theme=theme,
+    )
+
+    plus_c_segments = _find_segments(segments, "+ C")
+    after_segments = _find_segments(segments, "后文")
+    assert plus_c_segments and after_segments
+
+    assert all(
+        segment.style == Style(color="yellow", bgcolor="blue")
+        for segment in plus_c_segments
+    )
+    assert all(
+        segment.style is None or segment.style == Style() for segment in after_segments
+    )
+
+
+def test_valid_nested_kbd_and_partially_closed_nested_kbd() -> None:
+    """Nested <kbd> tracks integer depth (not a bool) and unwinds remaining depth at block exit."""
+    theme = Theme(
+        {
+            "markdown.kbd": "yellow on blue",
+            "markdown.paragraph": "italic cyan",
+        }
+    )
+    segments = _render_segments(
+        Markdown("<kbd>Ctrl + <kbd>Shift</kbd> + P</kbd> 后文"), theme=theme
+    )
+    ctrl_segments = _find_segments(segments, "Ctrl +")
+    shift_segments = _find_segments(segments, "Shift")
+    plus_p_segments = _find_segments(segments, "+ P")
+    after_segments = _find_segments(segments, "后文")
+    assert ctrl_segments and shift_segments and plus_p_segments and after_segments
+
+    expected_kbd = Style(color="yellow", bgcolor="blue", italic=True)
+    assert all(
+        segment.style == expected_kbd
+        for segment in ctrl_segments + shift_segments + plus_p_segments
+    )
+    assert all(
+        segment.style == Style(color="cyan", italic=True) for segment in after_segments
+    )
+
+    partial = _render_segments(
+        Markdown("<kbd><kbd><kbd>Ctrl</kbd>\n\n# 下一标题"), theme=theme
+    )
+    heading_segments = _find_segments(partial, "下一标题")
+    assert heading_segments
+    assert all(
+        segment.style is not None
+        and segment.style.bold is True
+        and segment.style.underline is True
+        and not segment.style.italic
+        and segment.style.color is None
+        and segment.style.bgcolor is None
+        for segment in heading_segments
+    )
+
+
+def test_valid_kbd_with_nested_em_and_strike_preserves_kbd_across_full_span() -> None:
+    """<kbd>*Ctrl* + ~~Alt~~ + Del</kbd> keeps markdown.kbd active after em_close and s_close."""
+    theme = Theme({"markdown.kbd": "yellow on blue"})
+    segments = _render_segments(
+        Markdown("<kbd>*Ctrl* + ~~Alt~~ + Del</kbd> 后文"), theme=theme
+    )
+
+    ctrl_segments = _find_segments(segments, "Ctrl")
+    alt_segments = _find_segments(segments, "Alt")
+    del_segments = _find_segments(segments, "+ Del")
+    after_segments = _find_segments(segments, "后文")
+    assert ctrl_segments and alt_segments and del_segments and after_segments
+
+    assert all(
+        segment.style == Style(color="yellow", bgcolor="blue", italic=True)
+        for segment in ctrl_segments
+    )
+    assert all(
+        segment.style == Style(color="yellow", bgcolor="blue", strike=True)
+        for segment in alt_segments
+    )
+    assert all(
+        segment.style == Style(color="yellow", bgcolor="blue")
+        for segment in del_segments
+    )
+    assert all(
+        segment.style is None or segment.style == Style() for segment in after_segments
+    )
+
+
+def test_valid_kbd_with_inline_image_preserves_kbd_across_self_closing_image() -> None:
+    """<kbd>press ![icon](x.png) now</kbd> preserves kbd across image and still unwinds if unclosed."""
+    theme = Theme(
+        {
+            "markdown.kbd": "yellow on blue",
+            "markdown.paragraph": "italic cyan",
+        }
+    )
+    segments = _render_segments(
+        Markdown("<kbd>press ![icon](x.png) now</kbd> after"), theme=theme
+    )
+
+    icon_segments = _find_segments(segments, "icon")
+    press_segments = _find_segments(segments, "press")
+    now_segments = _find_segments(segments, "now")
+    after_segments = _find_segments(segments, "after")
+    assert icon_segments and press_segments and now_segments and after_segments
+
+    assert all(
+        segment.style
+        == Style(color="yellow", bgcolor="blue", italic=True, link="x.png")
+        for segment in icon_segments
+    )
+    assert all(
+        segment.style == Style(color="yellow", bgcolor="blue", italic=True)
+        for segment in press_segments + now_segments
+    )
+    assert all(
+        segment.style == Style(color="cyan", italic=True) for segment in after_segments
+    )
+
+    unclosed_with_img = _render_segments(
+        Markdown("<kbd>press ![icon](x.png) now\n\n# 下一标题"), theme=theme
+    )
+    unclosed_now = _find_segments(unclosed_with_img, "now")
+    next_heading = _find_segments(unclosed_with_img, "下一标题")
+    assert unclosed_now and next_heading
+    assert all(
+        segment.style == Style(color="yellow", bgcolor="blue", italic=True)
+        for segment in unclosed_now
+    )
+    assert all(
+        segment.style is not None
+        and segment.style.bold is True
+        and segment.style.underline is True
+        and not segment.style.italic
+        and segment.style.color is None
+        and segment.style.bgcolor is None
+        for segment in next_heading
+    )
+
+
+def test_valid_kbd_with_inline_code_and_rerender_consistency() -> None:
+    """<kbd> with inline code (plain or lexer-highlighted) keeps kbd intact and rerenders identically."""
+    theme = Theme({"markdown.kbd": "yellow on blue"})
+    markdown = Markdown("<kbd>按 `Esc` 退出</kbd> 后文")
+
+    first = _render_segments(markdown, theme=theme)
+    second = _render_segments(markdown, theme=theme)
+    assert first == second
+
+    prefix_segments = _find_segments(first, "按")
+    suffix_segments = _find_segments(first, "退出")
+    after_segments = _find_segments(first, "后文")
+    assert prefix_segments and suffix_segments and after_segments
+
+    assert all(
+        segment.style == Style(color="yellow", bgcolor="blue")
+        for segment in prefix_segments + suffix_segments
+    )
+    assert all(
+        segment.style is None or segment.style == Style() for segment in after_segments
+    )
+
+    lexed = _render_segments(
+        Markdown("<kbd>按 `x = 1` 退出</kbd> 后文", inline_code_lexer="python"),
+        theme=theme,
+    )
+    lexed_suffix = _find_segments(lexed, "退出")
+    lexed_after = _find_segments(lexed, "后文")
+    assert lexed_suffix and lexed_after
+    assert all(
+        segment.style == Style(color="yellow", bgcolor="blue")
+        for segment in lexed_suffix
+    )
+    assert all(
+        segment.style is None or segment.style == Style() for segment in lexed_after
+    )
+
+
+def test_unclosed_kbd_narrow_cjk_wrapping_does_not_leak() -> None:
+    """Narrow-width wrapping of wide CJK text in an unclosed <kbd> heading must not leak styles."""
+    theme = Theme({"markdown.kbd": "yellow on blue"})
+    segments = _render_segments(
+        Markdown("# <kbd>快捷键标题甲乙丙丁\n\n后续普通段落一二三四"),
+        width=16,
+        theme=theme,
+    )
+    heading_chars = [
+        segment
+        for segment in segments
+        if any(ch in segment.text for ch in "快捷键标题甲乙丙丁")
+    ]
+    body_chars = [
+        segment
+        for segment in segments
+        if any(ch in segment.text for ch in "后续普通段落一二三四")
+    ]
+    assert len(heading_chars) >= 2
+    assert body_chars
+    assert "\n" in "".join(segment.text for segment in body_chars)
+    assert all(
+        segment.style is not None
+        and segment.style.bold is True
+        and segment.style.underline is True
+        and segment.style.color == Color.parse("yellow")
+        and segment.style.bgcolor == Color.parse("blue")
+        for segment in heading_chars
+    )
+    assert all(
+        segment.style is None or segment.style == Style() for segment in body_chars
+    )
+
+
+@pytest.mark.parametrize(
+    "markup,hyperlinks",
+    [
+        ("foo </kbd> bar", True),
+        ("</kbd></kbd>", True),
+        ("**foo </kbd> bar**", True),
+        ("# <kbd>中文标题\n\n下一段正文", True),
+        ("<kbd><kbd>Ctrl\n\n下一段", True),
+        ("<kbd>Ctrl\n\n# 下一标题", True),
+        ("| <kbd>A | <kbd>B |\n|---|---|\n| <kbd>C | D |", True),
+        ("> <kbd>一\n>\n> 二\n\n- <kbd>三\n  - 四", True),
+        ("**<kbd>加粗** 后续\n\n# 下一标题", True),
+        ("<kbd>**加粗</kbd> 后续**\n\n# 下一标题", True),
+        ("[<kbd>链接](https://example.com) 后续\n\n# 下一标题", True),
+        ("[<kbd>链接](https://example.com) 后续\n\n# 下一标题", False),
+        ("<kbd>press ![icon](x.png) now</kbd> after", True),
+        ("<kbd>press ![icon](x.png) now\n\nnext", True),
+        ("<kbd>Ctrl + <kbd>Shift</kbd> + P</kbd> after", True),
+    ],
+)
+def test_markdown_context_style_stack_invariant(
+    monkeypatch: pytest.MonkeyPatch,
+    markup: str,
+    hyperlinks: bool,
+) -> None:
+    """MarkdownContext.style_stack must never underflow and must end balanced at depth 1."""
+    created_contexts: list[MarkdownContext] = []
+
+    class TrackedMarkdownContext(MarkdownContext):
+        def __init__(
+            self,
+            console: Console,
+            options: ConsoleOptions,
+            style: Style,
+            inline_code_lexer: str | None = None,
+            inline_code_theme: str = "monokai",
+        ) -> None:
+            super().__init__(
+                console,
+                options,
+                style,
+                inline_code_lexer=inline_code_lexer,
+                inline_code_theme=inline_code_theme,
+            )
+            created_contexts.append(self)
+
+        def leave_style(self) -> Style:
+            assert len(self.style_stack._stack) > 1
+            return super().leave_style()
+
+    monkeypatch.setattr("rich.markdown.MarkdownContext", TrackedMarkdownContext)
+    theme = Theme(
+        {
+            "markdown.paragraph": "italic cyan",
+            "markdown.kbd": "bold red on black",
+        }
+    )
+    _render_segments(
+        Markdown(markup, hyperlinks=hyperlinks, style="green"),
+        theme=theme,
+    )
+    assert len(created_contexts) == 1
+    ctx = created_contexts[0]
+    assert len(ctx.stack) == 0
+    assert len(ctx.style_stack._stack) == 1
+    assert ctx.style_stack.current == Style(color="green")
