@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Iterable, Sequence
 
 import pytest
 
@@ -832,3 +832,331 @@ def test_empty_sequence_control_with_empty_text_parity(
     divided = list(Segment.divide([seg, Segment("hi")], [1, 2]))
     divided_oracle = list(Segment.divide([bell, Segment("hi")], [1, 2]))
     assert divided == [_replace_control(chunk, control) for chunk in divided_oracle]
+
+
+_CLEAR_CONTROL: list[ControlCode] = [(ControlType.CLEAR,)]
+_ALL_CONTROLS: tuple[Sequence[ControlCode], ...] = ([], (), _CLEAR_CONTROL)
+
+
+@pytest.mark.parametrize("control", _ALL_CONTROLS)
+@pytest.mark.parametrize("initial_style", [None, Style(color="blue")])
+def test_control_alignment_apply_style(
+    control: Sequence[ControlCode], initial_style: Style | None
+) -> None:
+    """Segment.apply_style strips style from all control segments (empty or non-empty) and styles non-controls."""
+    base = Style(color="red")
+    post = Style(bold=True)
+    ctrl_seg = Segment("ctrl", initial_style, control)
+    text_seg = Segment("text", initial_style, None)
+
+    # 1. style only (tests apply_style first pass)
+    styled = list(Segment.apply_style([ctrl_seg, text_seg], style=base))
+    assert styled[0] == Segment("ctrl", None, control)
+    assert styled[0].style is None
+    assert styled[0].control is control
+    assert styled[1] == Segment("text", base + initial_style, None)
+    assert styled[1].control is None
+
+    # 2. post_style only (tests apply_style second pass)
+    post_styled = list(Segment.apply_style([ctrl_seg, text_seg], post_style=post))
+    expected_text_post = initial_style + post if initial_style else post
+    assert post_styled[0] == Segment("ctrl", None, control)
+    assert post_styled[0].style is None
+    assert post_styled[0].control is control
+    assert post_styled[1] == Segment("text", expected_text_post, None)
+    assert post_styled[1].control is None
+
+    # 3. Both style and post_style
+    both_styled = list(
+        Segment.apply_style([ctrl_seg, text_seg], style=base, post_style=post)
+    )
+    assert both_styled[0] == Segment("ctrl", None, control)
+    assert both_styled[0].style is None
+    assert both_styled[0].control is control
+    assert both_styled[1] == Segment("text", (base + initial_style) + post, None)
+
+    # 4. Neither style nor post_style returns input iterable unchanged
+    segs = [ctrl_seg, text_seg]
+    assert Segment.apply_style(segs) is segs
+
+    # 5. Subclass preservation
+    sub_ctrl = SubSegment("ctrl", initial_style, control)
+    sub_out = list(SubSegment.apply_style([sub_ctrl], style=base, post_style=post))
+    assert type(sub_out[0]) is SubSegment
+    assert sub_out[0] == SubSegment("ctrl", None, control)
+    assert sub_out[0].control is control
+
+
+def test_control_alignment_filter_control() -> None:
+    """Segment.filter_control filters by is_control (control is not None) for empty and non-empty controls."""
+    text_plain = Segment("plain", None, None)
+    text_styled = Segment("styled", Style(color="green"), None)
+    ctrl_list = Segment("empty_list", None, [])
+    ctrl_tuple = Segment("empty_tuple", Style(bold=True), ())
+    ctrl_empty_obj = Control().segment
+    ctrl_clear = Segment("\x1b[2J", None, _CLEAR_CONTROL)
+    segments = [
+        text_plain,
+        ctrl_list,
+        text_styled,
+        ctrl_tuple,
+        ctrl_empty_obj,
+        ctrl_clear,
+    ]
+
+    # Default / is_control=False keeps only control is None
+    assert list(Segment.filter_control(segments)) == [text_plain, text_styled]
+    assert list(Segment.filter_control(segments, is_control=False)) == [
+        text_plain,
+        text_styled,
+    ]
+
+    # is_control=True keeps [], (), Control().segment, and [(ControlType.CLEAR,)]
+    controls = list(Segment.filter_control(segments, is_control=True))
+    assert controls == [ctrl_list, ctrl_tuple, ctrl_empty_obj, ctrl_clear]
+    assert controls[0] is ctrl_list
+    assert controls[1] is ctrl_tuple
+    assert controls[2] is ctrl_empty_obj
+    assert controls[3] is ctrl_clear
+
+    # Empty iterable returns empty for both flags
+    assert list(Segment.filter_control([], is_control=False)) == []
+    assert list(Segment.filter_control([], is_control=True)) == []
+
+    # True laziness check: constructing filter_control does not consume input prematurely
+    for is_ctrl, expected_first, expected_pulled in (
+        (False, text_plain, 1),
+        (True, ctrl_list, 2),
+    ):
+        pulled = 0
+
+        def _counting_stream() -> Iterable[Segment]:
+            nonlocal pulled
+            for seg in segments:
+                pulled += 1
+                yield seg
+
+        filtered = iter(Segment.filter_control(_counting_stream(), is_control=is_ctrl))
+        assert pulled == 0
+        assert next(filtered) is expected_first
+        assert pulled == expected_pulled
+
+    # Works lazily on one-shot iterators
+    assert list(Segment.filter_control((seg for seg in segments), is_control=True)) == [
+        ctrl_list,
+        ctrl_tuple,
+        ctrl_empty_obj,
+        ctrl_clear,
+    ]
+    assert list(
+        Segment.filter_control((seg for seg in segments), is_control=False)
+    ) == [text_plain, text_styled]
+
+
+@pytest.mark.parametrize("control", _ALL_CONTROLS)
+@pytest.mark.parametrize("ctrl_text", ["\n", "a\nb", "你好\n🚀"])
+def test_control_alignment_split_lines_and_terminator(
+    control: Sequence[ControlCode], ctrl_text: str
+) -> None:
+    """split_lines and split_lines_terminator never split control segments containing newlines."""
+    ctrl_seg = Segment(ctrl_text, Style(color="cyan"), control)
+    clear_seg = Segment(ctrl_text, Style(color="cyan"), _CLEAR_CONTROL)
+    text_nl = Segment("x\ny", Style(bold=True), None)
+
+    # split_lines: control with embedded newline stays intact on one line
+    assert list(Segment.split_lines([ctrl_seg])) == [[ctrl_seg]]
+    split_single = list(Segment.split_lines([ctrl_seg]))
+    assert split_single[0][0] is ctrl_seg
+    assert split_single[0][0].control is control
+
+    mixed = [Segment("pre\n"), ctrl_seg, text_nl]
+    mixed_oracle = [Segment("pre\n"), clear_seg, text_nl]
+    lines = list(Segment.split_lines(mixed))
+    oracle_lines = list(Segment.split_lines(mixed_oracle))
+    assert lines == [
+        [Segment("pre")],
+        [ctrl_seg, Segment("x", Style(bold=True))],
+        [Segment("y", Style(bold=True))],
+    ]
+    assert lines == [_replace_control(line, control) for line in oracle_lines]
+    assert lines[1][0] is ctrl_seg
+
+    # split_lines_terminator: control with embedded newline does not trigger terminator=True
+    term_single = list(Segment.split_lines_terminator([ctrl_seg]))
+    assert term_single == [([ctrl_seg], False)]
+    assert term_single[0][0][0] is ctrl_seg
+    assert term_single[0][0][0].control is control
+
+    term_mixed = list(Segment.split_lines_terminator(mixed))
+    term_oracle = list(Segment.split_lines_terminator(mixed_oracle))
+    assert term_mixed == [
+        ([Segment("pre")], True),
+        ([ctrl_seg, Segment("x", Style(bold=True))], True),
+        ([Segment("y", Style(bold=True))], False),
+    ]
+    assert term_mixed == [
+        (_replace_control(line, control), ended) for line, ended in term_oracle
+    ]
+    assert term_mixed[1][0][0] is ctrl_seg
+
+
+@pytest.mark.parametrize("control", _ALL_CONTROLS)
+@pytest.mark.parametrize("ctrl_text", ["\n", "a\nb", "你好\n🚀"])
+def test_control_alignment_split_and_crop_lines(
+    control: Sequence[ControlCode], ctrl_text: str
+) -> None:
+    """split_and_crop_lines keeps control segments with newlines intact and zero-width."""
+    ctrl_seg = Segment(ctrl_text, Style(color="yellow"), control)
+    clear_seg = Segment(ctrl_text, Style(color="yellow"), _CLEAR_CONTROL)
+    pad_style = Style(bgcolor="blue")
+
+    # Control-only stream stays on a single line and gets full width padding
+    padded = list(
+        Segment.split_and_crop_lines(
+            [ctrl_seg], length=4, style=pad_style, pad=True, include_new_lines=True
+        )
+    )
+    assert padded == [[ctrl_seg, Segment("    ", pad_style)]]
+    assert padded[0][0] is ctrl_seg
+    assert padded[0][0].control is control
+
+    unpadded = list(
+        Segment.split_and_crop_lines(
+            [ctrl_seg], length=4, style=pad_style, pad=False, include_new_lines=False
+        )
+    )
+    assert unpadded == [[ctrl_seg]]
+    assert unpadded[0][0] is ctrl_seg
+
+    # Mixed stream with non-control newlines and wide text matches non-empty control oracle
+    stream = [ctrl_seg, Segment("你好世界\n"), ctrl_seg, Segment("ab")]
+    oracle_stream = [clear_seg, Segment("你好世界\n"), clear_seg, Segment("ab")]
+    cropped = list(
+        Segment.split_and_crop_lines(
+            stream, length=4, style=pad_style, pad=True, include_new_lines=True
+        )
+    )
+    oracle_cropped = list(
+        Segment.split_and_crop_lines(
+            oracle_stream, length=4, style=pad_style, pad=True, include_new_lines=True
+        )
+    )
+    assert cropped == [
+        [ctrl_seg, Segment("你好"), Segment("\n")],
+        [ctrl_seg, Segment("ab"), Segment("  ", pad_style)],
+    ]
+    assert cropped == [_replace_control(line, control) for line in oracle_cropped]
+    assert cropped[0][0] is ctrl_seg
+    assert cropped[1][0] is ctrl_seg
+
+
+@pytest.mark.parametrize("control", _ALL_CONTROLS)
+@pytest.mark.parametrize("seg_style", [None, Style(color="red")])
+def test_control_alignment_simplify(
+    control: Sequence[ControlCode], seg_style: Style | None
+) -> None:
+    """Segment.simplify never merges control segments (leading, trailing, or adjacent) with anything."""
+    ctrl1 = Segment("\x1b[2J", seg_style, control)
+    ctrl2 = Segment("\x1b[H", seg_style, control)
+    text_a = Segment("hello", seg_style, None)
+    text_b = Segment(" world", seg_style, None)
+
+    # 1. Leading control followed by text of same style MUST NOT merge
+    lead = list(Segment.simplify([ctrl1, text_a]))
+    assert lead == [ctrl1, text_a]
+    assert lead[0] is ctrl1
+    assert lead[0].control is control
+    assert lead[1] is text_a
+
+    # 2. Leading text followed by control of same style MUST NOT merge
+    trail = list(Segment.simplify([text_a, ctrl1]))
+    assert trail == [text_a, ctrl1]
+    assert trail[0] is text_a
+    assert trail[1] is ctrl1
+    assert trail[1].control is control
+
+    # 3. Two consecutive control segments of same style MUST NOT merge
+    pair = list(Segment.simplify([ctrl1, ctrl2]))
+    assert pair == [ctrl1, ctrl2]
+    assert pair[0] is ctrl1
+    assert pair[1] is ctrl2
+
+    # 4. Text segments around a control still merge while control stays isolated
+    surrounded = list(
+        Segment.simplify(
+            [
+                text_a,
+                text_b,
+                ctrl1,
+                Segment("foo", seg_style),
+                Segment("bar", seg_style),
+            ]
+        )
+    )
+    assert surrounded == [
+        Segment("hello world", seg_style, None),
+        ctrl1,
+        Segment("foobar", seg_style, None),
+    ]
+    assert surrounded[1] is ctrl1
+    assert surrounded[1].control is control
+
+    # 5. Single control and empty iterable edge cases
+    assert list(Segment.simplify([ctrl1])) == [ctrl1]
+    assert list(Segment.simplify([])) == []
+
+
+def test_control_alignment_simplify_mixed_control_kinds() -> None:
+    """Segment.simplify keeps distinct control kinds (non-empty and empty) separate from each other and text."""
+    c_clear = Segment("\x1b[2J", None, _CLEAR_CONTROL)
+    c_list = Segment("c_list", None, [])
+    c_tuple = Segment("c_tuple", None, ())
+    t1 = Segment("a")
+    t2 = Segment("b")
+
+    result = list(Segment.simplify([c_clear, c_list, t1, t2, c_tuple, c_clear]))
+    assert result == [c_clear, c_list, Segment("ab"), c_tuple, c_clear]
+    assert result[0] is c_clear
+    assert result[1] is c_list
+    assert result[3] is c_tuple
+    assert result[4] is c_clear
+
+
+@pytest.mark.parametrize("control", _ALL_CONTROLS)
+def test_control_alignment_strip_links(control: Sequence[ControlCode]) -> None:
+    """Segment.strip_links preserves all control segments untouched while stripping links on non-controls."""
+    linked_style = Style(color="red", link="https://x.com")
+    ctrl_linked = Segment("ctrl_link", linked_style, control)
+    ctrl_null = Segment("ctrl_null", Style.null(), control)
+    ctrl_plain = Segment("ctrl_plain", None, control)
+    text_linked = Segment("click", linked_style, None)
+    text_plain = Segment("plain", None, None)
+    text_null = Segment("null", Style.null(), None)
+
+    result = list(
+        Segment.strip_links(
+            [ctrl_linked, ctrl_null, ctrl_plain, text_linked, text_plain, text_null]
+        )
+    )
+    assert result == [
+        ctrl_linked,
+        ctrl_null,
+        ctrl_plain,
+        Segment("click", Style(color="red"), None),
+        text_plain,
+        Segment("null", None, None),
+    ]
+    assert result[0] is ctrl_linked
+    assert result[0].style is linked_style
+    assert result[0].style.link == "https://x.com"
+    assert result[0].control is control
+    assert result[1] is ctrl_null
+    assert result[1].style == Style.null()
+    assert result[1].control is control
+    assert result[2] is ctrl_plain
+    assert result[2].control is control
+    assert result[3].style == Style(color="red")
+    assert result[3].style.link is None
+    assert result[3].control is None
+    assert result[4] is text_plain
+    assert result[5].style is None

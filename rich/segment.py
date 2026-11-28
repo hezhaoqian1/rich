@@ -1,7 +1,5 @@
 from enum import IntEnum
 from functools import lru_cache
-from itertools import filterfalse
-from operator import attrgetter
 from typing import TYPE_CHECKING, Iterable, NamedTuple, Sequence
 
 from ._unicode_data import _resolve_version
@@ -183,7 +181,7 @@ class Segment(NamedTuple):
         if style:
             apply = style.__add__
             result_segments = (
-                cls(text, None if control else apply(_style), control)
+                cls(text, None if control is not None else apply(_style), control)
                 for text, _style, control in result_segments
             )
         if post_style:
@@ -192,7 +190,7 @@ class Segment(NamedTuple):
                     text,
                     (
                         None
-                        if control
+                        if control is not None
                         else (_style + post_style if _style else post_style)
                     ),
                     control,
@@ -216,9 +214,9 @@ class Segment(NamedTuple):
 
         """
         if is_control:
-            return filter(attrgetter("control"), segments)
+            return (segment for segment in segments if segment.control is not None)
         else:
-            return filterfalse(attrgetter("control"), segments)
+            return (segment for segment in segments if segment.control is None)
 
     @classmethod
     def split_lines(cls, segments: Iterable["Segment"]) -> Iterable[list["Segment"]]:
@@ -234,7 +232,7 @@ class Segment(NamedTuple):
         append = line.append
 
         for segment in segments:
-            if "\n" in segment.text and not segment.control:
+            if "\n" in segment.text and segment.control is None:
                 text, style, _ = segment
                 while text:
                     _text, new_line, text = text.partition("\n")
@@ -265,7 +263,7 @@ class Segment(NamedTuple):
         append = line.append
 
         for segment in segments:
-            if "\n" in segment.text and not segment.control:
+            if "\n" in segment.text and segment.control is None:
                 text, style, _ = segment
                 while text:
                     _text, new_line, text = text.partition("\n")
@@ -308,7 +306,7 @@ class Segment(NamedTuple):
         new_line_segment = cls("\n")
 
         for segment in segments:
-            if "\n" in segment.text and not segment.control:
+            if "\n" in segment.text and segment.control is None:
                 text, segment_style, _ = segment
                 while text:
                     _text, new_line, text = text.partition("\n")
@@ -542,7 +540,11 @@ class Segment(NamedTuple):
 
         _Segment = Segment
         for segment in iter_segments:
-            if last_segment.style == segment.style and not segment.control:
+            if (
+                last_segment.style == segment.style
+                and last_segment.control is None
+                and segment.control is None
+            ):
                 last_segment = _Segment(
                     last_segment.text + segment.text, last_segment.style
                 )
@@ -562,7 +564,7 @@ class Segment(NamedTuple):
             Segment: Segments with link removed.
         """
         for segment in segments:
-            if segment.control or segment.style is None:
+            if segment.control is not None or segment.style is None:
                 yield segment
             else:
                 text, style, _control = segment

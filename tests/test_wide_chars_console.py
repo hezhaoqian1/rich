@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import io
-from typing import Any, Iterable
+from typing import Any, Iterable, Literal, Sequence
 
 import pytest
 
@@ -15,7 +15,8 @@ from rich.console import (
     OverflowMethod,
     RenderResult,
 )
-from rich.segment import Segment
+from rich.control import Control
+from rich.segment import ControlCode, ControlType, Segment, Segments
 from rich.style import Style
 from rich.text import Text
 
@@ -477,3 +478,314 @@ def test_render_lines_non_style_argument_raises_type_error() -> None:
 
     with pytest.raises(TypeError):
         render_lines_dynamic("hello", opts, style=_FakeStyleWithLink(), pad=False)
+
+
+_CLEAR_CONTROL: list[ControlCode] = [(ControlType.CLEAR,)]
+_CONTROL_PAYLOADS: tuple[Sequence[ControlCode], ...] = ([], (), _CLEAR_CONTROL)
+
+
+class _FalsyStyle(Style):
+    """Style subclass evaluating falsy to exercise Console._render_buffer fallback branches."""
+
+    def __bool__(self) -> bool:
+        return False
+
+
+@pytest.mark.parametrize(
+    "color_system",
+    [None, "truecolor"],
+)
+@pytest.mark.parametrize(
+    "style_kind",
+    ["none", "null_style", "falsy_subclass"],
+)
+@pytest.mark.parametrize("control", _CONTROL_PAYLOADS)
+def test_render_buffer_control_suppression_all_branches(
+    color_system: Literal["auto", "standard", "256", "truecolor", "windows"] | None,
+    style_kind: str,
+    control: Sequence[ControlCode],
+) -> None:
+    """Console._render_buffer treats [], (), and non-empty controls identically across all 6 branches."""
+    style: Style | None
+    if style_kind == "none":
+        style = None
+    elif style_kind == "null_style":
+        style = Style.null()
+    else:
+        style = _FalsyStyle()
+
+    ctrl_seg = Segment("\x1b[2J", style, control)
+    text_seg = Segment("hello", style, None)
+
+    # Non-terminal: all control segments are suppressed; control=None text is emitted
+    non_term = Console(
+        file=io.StringIO(),
+        width=20,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system=color_system,
+        _environ={},
+    )
+    assert non_term.is_terminal is False
+    assert non_term._render_buffer([ctrl_seg]) == ""
+    assert non_term._render_buffer([ctrl_seg, text_seg, ctrl_seg]) == "hello"
+
+    # Terminal: both control segments and text segments emit their text
+    term = Console(
+        file=io.StringIO(),
+        width=20,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=color_system,
+        _environ={},
+    )
+    assert term.is_terminal is True
+    assert term._render_buffer([ctrl_seg]) == "\x1b[2J"
+    assert term._render_buffer([ctrl_seg, text_seg]) == "\x1b[2Jhello"
+
+
+@pytest.mark.parametrize("control", _CONTROL_PAYLOADS)
+def test_render_buffer_no_color_and_styled_control_parity(
+    control: Sequence[ControlCode],
+) -> None:
+    """no_color=True and styled controls keep exact parity across [], (), and non-empty controls."""
+    red = Style(color="red")
+    red_bold = Style(color="red", bold=True)
+    ctrl_null = Segment("CTRL", Style.null(), control)
+    oracle_null = Segment("CTRL", Style.null(), _CLEAR_CONTROL)
+    ctrl_red = Segment("CTRL", red, control)
+    oracle_red = Segment("CTRL", red, _CLEAR_CONTROL)
+    ctrl_red_bold = Segment("CTRL", red_bold, control)
+    oracle_red_bold = Segment("CTRL", red_bold, _CLEAR_CONTROL)
+
+    # With no_color=True and color_system="truecolor", remove_color streams through Segment.remove_color:
+    # - Style.null() becomes None and is suppressed on non-terminals for [], (), and non-empty controls;
+    # - Style(color="red").without_color is non-null Style() (attrs=""), matching oracle_red ("CTRLok");
+    # - Style(color="red", bold=True).without_color preserves bold, matching oracle_red_bold.
+    no_color_non_term = Console(
+        file=io.StringIO(),
+        width=20,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system="truecolor",
+        no_color=True,
+        _environ={},
+    )
+    assert no_color_non_term._render_buffer([ctrl_null, Segment("ok")]) == "ok"
+    assert no_color_non_term._render_buffer(
+        [ctrl_null, Segment("ok")]
+    ) == no_color_non_term._render_buffer([oracle_null, Segment("ok")])
+    assert no_color_non_term._render_buffer([ctrl_red, Segment("ok")]) == "CTRLok"
+    assert no_color_non_term._render_buffer(
+        [ctrl_red, Segment("ok")]
+    ) == no_color_non_term._render_buffer([oracle_red, Segment("ok")])
+    assert (
+        no_color_non_term._render_buffer([ctrl_red_bold, Segment("ok")])
+        == "\x1b[1mCTRL\x1b[0mok"
+    )
+    assert no_color_non_term._render_buffer(
+        [ctrl_red_bold, Segment("ok")]
+    ) == no_color_non_term._render_buffer([oracle_red_bold, Segment("ok")])
+
+    # Without no_color, non-null styled controls retain existing precedence parity across control kinds
+    color_systems: tuple[
+        Literal["auto", "standard", "256", "truecolor", "windows"] | None, ...
+    ] = (None, "truecolor")
+    for cs in color_systems:
+        con = Console(
+            file=io.StringIO(),
+            width=20,
+            force_terminal=False,
+            legacy_windows=False,
+            color_system=cs,
+            _environ={},
+        )
+        assert con._render_buffer([ctrl_red]) == con._render_buffer([oracle_red])
+
+
+@pytest.mark.parametrize("control", _CONTROL_PAYLOADS)
+def test_export_text_excludes_all_control_segments(
+    control: Sequence[ControlCode],
+) -> None:
+    """Console.export_text(styles=False) omits [], (), and non-empty controls while keeping control=None."""
+    red = Style(color="red")
+    console = Console(
+        file=io.StringIO(),
+        width=20,
+        force_terminal=True,
+        color_system="truecolor",
+        record=True,
+        _environ={},
+    )
+    console._record_buffer.extend(
+        [
+            Segment("CTRL_LEAD", None, control),
+            Segment("hello", None, None),
+            Segment("CTRL_MID", red, control),
+            Segment(" world", red, None),
+            Segment("CTRL_END", None, control),
+        ]
+    )
+
+    assert console.export_text(styles=False, clear=False) == "hello world"
+    styled_export = console.export_text(styles=True, clear=True)
+    assert (
+        styled_export
+        == "CTRL_LEADhello\x1b[31mCTRL_MID\x1b[0m\x1b[31m world\x1b[0mCTRL_END"
+    )
+
+    # Positive control: control=None segments with the same text ARE included in plain export_text
+    console._record_buffer.extend(
+        [Segment("CTRL_LEAD", None, None), Segment("hello", None, None)]
+    )
+    assert console.export_text(styles=False, clear=True) == "CTRL_LEADhello"
+
+
+@pytest.mark.parametrize("inline_styles", [False, True])
+@pytest.mark.parametrize("control", _CONTROL_PAYLOADS)
+def test_export_html_excludes_all_control_segments_including_leading_controls(
+    inline_styles: bool, control: Sequence[ControlCode]
+) -> None:
+    """Console.export_html strips empty and non-empty controls even when adjacent to unstyled text."""
+    red = Style(color="red")
+
+    def _export(segs: list[Segment]) -> str:
+        con = Console(
+            file=io.StringIO(),
+            width=20,
+            force_terminal=True,
+            color_system="truecolor",
+            record=True,
+            _environ={},
+        )
+        con._record_buffer.extend(segs)
+        return con.export_html(inline_styles=inline_styles)
+
+    baseline = _export([Segment("hello"), Segment("world", red)])
+    with_controls = _export(
+        [
+            Segment("\x1b[2J", None, control),
+            Segment("hello"),
+            Segment("CTRL_MID", None, control),
+            Segment("world", red),
+            Segment("CTRL_END", red, control),
+        ]
+    )
+    assert with_controls == baseline
+    assert "\x1b[2J" not in with_controls
+    assert "CTRL_MID" not in with_controls
+    assert "CTRL_END" not in with_controls
+    assert "hello" in with_controls
+    assert "world" in with_controls
+
+    # Positive control: control=None segments appear in HTML
+    with_plain = _export([Segment("CTRL_MID", None, None), Segment("hello")])
+    assert "CTRL_MID" in with_plain
+
+
+@pytest.mark.parametrize("control", _CONTROL_PAYLOADS)
+def test_export_svg_excludes_all_control_segments(
+    control: Sequence[ControlCode],
+) -> None:
+    """Console.export_svg omits [], (), and non-empty controls identically to no-control baseline."""
+    red = Style(color="red")
+
+    def _export(segs: list[Segment]) -> str:
+        con = Console(
+            file=io.StringIO(),
+            width=20,
+            force_terminal=True,
+            color_system="truecolor",
+            record=True,
+            _environ={},
+        )
+        con._record_buffer.extend(segs)
+        return con.export_svg(title="Test", unique_id="test-id")
+
+    baseline = _export([Segment("hello"), Segment("world", red)])
+    with_controls = _export(
+        [
+            Segment("CTRL_LEAD", None, control),
+            Segment("hello"),
+            Segment("CTRL_MID\nLINE", None, control),
+            Segment("world", red),
+            Segment("CTRL_END", red, control),
+        ]
+    )
+    assert with_controls == baseline
+    assert "CTRL_LEAD" not in with_controls
+    assert "CTRL_MID" not in with_controls
+    assert "CTRL_END" not in with_controls
+    assert "hello" in with_controls
+    assert "world" in with_controls
+
+    # Positive control: control=None segments appear in SVG
+    with_plain = _export([Segment("CTRL_LEAD", None, None), Segment("hello")])
+    assert "CTRL_LEAD" in with_plain
+
+
+def test_console_control_end_to_end_exports() -> None:
+    """Public Console.control() + print() exports strip empty/non-empty controls and match baseline."""
+
+    def _make_recording_console() -> Console:
+        return Console(
+            file=io.StringIO(),
+            width=20,
+            force_terminal=True,
+            color_system="truecolor",
+            record=True,
+            _environ={},
+        )
+
+    baseline = _make_recording_console()
+    baseline.print("hello")
+
+    with_controls = _make_recording_console()
+    with_controls.control(Control.clear(), Control.move(0, 0), Control())
+    with_controls.print("hello")
+
+    assert with_controls.export_text(styles=False, clear=False) == baseline.export_text(
+        styles=False, clear=False
+    )
+    assert with_controls.export_html(
+        inline_styles=False, clear=False
+    ) == baseline.export_html(inline_styles=False, clear=False)
+    assert with_controls.export_html(
+        inline_styles=True, clear=False
+    ) == baseline.export_html(inline_styles=True, clear=False)
+    # unique_id=None hashes filtered segments via adler32; empty Control.move(0, 0) must not alter it
+    assert with_controls.export_svg(
+        title="Test", unique_id=None, clear=True
+    ) == baseline.export_svg(title="Test", unique_id=None, clear=True)
+
+
+@pytest.mark.parametrize("control", _CONTROL_PAYLOADS)
+def test_console_print_styled_control_segments_end_to_end(
+    control: Sequence[ControlCode],
+) -> None:
+    """Console.print(Segments(...), style=...) strips style from all controls so non-terminals suppress them."""
+    stream = Segments([Segment("CTRL", None, control), Segment("hello")])
+
+    non_term_buf = io.StringIO()
+    non_term = Console(
+        file=non_term_buf,
+        width=20,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    non_term.print(stream, style="red", end="")
+    assert non_term_buf.getvalue() == "hello"
+
+    term_buf = io.StringIO()
+    term = Console(
+        file=term_buf,
+        width=20,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    term.print(stream, style="red", end="")
+    assert term_buf.getvalue() == "CTRL\x1b[31mhello\x1b[0m"

@@ -2203,10 +2203,10 @@ class Console:
         if color_system is None:
             for text, style, control in buffer:
                 if style is None:
-                    if not (not_terminal and control):
+                    if not (not_terminal and control is not None):
                         append(text)
                 elif type(style) is _Style:
-                    if not style._null or not (not_terminal and control):
+                    if not style._null or not (not_terminal and control is not None):
                         append(text)
                 elif style:
                     append(
@@ -2216,13 +2216,13 @@ class Console:
                             legacy_windows=legacy_windows,
                         )
                     )
-                elif not (not_terminal and control):
+                elif not (not_terminal and control is not None):
                     append(text)
         else:
             allow_links = not legacy_windows
             for text, style, control in buffer:
                 if style is None:
-                    if not (not_terminal and control):
+                    if not (not_terminal and control is not None):
                         append(text)
                 elif type(style) is _Style:
                     if not style._null:
@@ -2234,7 +2234,7 @@ class Console:
                             if style._link and allow_links:
                                 rendered = f"\x1b]8;id={style._link_id};{style._link}\x1b\\{rendered}\x1b]8;;\x1b\\"
                             append(rendered)
-                    elif not (not_terminal and control):
+                    elif not (not_terminal and control is not None):
                         append(text)
                 elif style:
                     append(
@@ -2244,7 +2244,7 @@ class Console:
                             legacy_windows=legacy_windows,
                         )
                     )
-                elif not (not_terminal and control):
+                elif not (not_terminal and control is not None):
                     append(text)
 
         rendered = "".join(output)
@@ -2312,7 +2312,7 @@ class Console:
                 text = "".join(
                     segment.text
                     for segment in self._record_buffer
-                    if not segment.control
+                    if segment.control is None
                 )
             if clear:
                 del self._record_buffer[:]
