@@ -181,6 +181,7 @@ def _cell_len(text: str, unicode_version: str) -> int:
 
     cell_table = load_cell_table(unicode_version)
     widen_skin_tone = cell_table.unicode_version not in _PRE_EMOJI_WIDE_VERSIONS
+    pair_regional_indicators = cell_table.unicode_version not in _PRE_RI_VERSIONS
     total_width = 0
     last_measured_character: str | None = None
     last_character_width = 0
@@ -191,8 +192,13 @@ def _cell_len(text: str, unicode_version: str) -> int:
     while index < character_count:
         character = text[index]
         if character == "\u200d":
-            if total_width:
-                index += 1
+            if total_width and index + 1 < character_count:
+                next_character = text[index + 1]
+                if next_character != " " and not (
+                    pair_regional_indicators
+                    and "\U0001f1e6" <= next_character <= "\U0001f1ff"
+                ):
+                    index += 1
         elif character == "\ufe0f":
             if last_measured_character:
                 total_width += last_measured_character in cell_table.narrow_to_wide
@@ -256,7 +262,17 @@ def split_graphemes(
                 # zero width joiner
                 # Only join with the following character if preceded by a visible character.
                 # Also handles the case where a ZWJ is at the end of the string, and has nothing to join.
-                index += 2 if (total_width and index < (codepoint_count - 1)) else 1
+                if total_width and index < (codepoint_count - 1):
+                    next_character = text[index + 1]
+                    if next_character != " " and not (
+                        pair_regional_indicators
+                        and "\U0001f1e6" <= next_character <= "\U0001f1ff"
+                    ):
+                        index += 2
+                    else:
+                        index += 1
+                else:
+                    index += 1
                 start, _end, cell_length = spans[-1]
                 spans[-1] = (start, index, cell_length)
             else:
@@ -359,7 +375,17 @@ def _split_text(
                 span_end = index
                 continue
             if character == "\u200d":
-                index += 2 if (total_width and index < (codepoint_count - 1)) else 1
+                if total_width and index < (codepoint_count - 1):
+                    next_character = text[index + 1]
+                    if next_character != " " and not (
+                        pair_regional_indicators
+                        and "\U0001f1e6" <= next_character <= "\U0001f1ff"
+                    ):
+                        index += 2
+                    else:
+                        index += 1
+                else:
+                    index += 1
                 span_end = index
             else:
                 index += 1

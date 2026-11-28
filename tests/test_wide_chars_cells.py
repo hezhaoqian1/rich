@@ -7,6 +7,7 @@ import random
 
 import pytest
 
+from rich import box
 from rich._unicode_data import load as load_unicode_data
 from rich.cells import (
     _cell_len,
@@ -21,6 +22,7 @@ from rich.cells import (
 from rich.console import Console
 from rich.panel import Panel
 from rich.segment import Segment
+from rich.table import Table
 from rich.text import Text
 
 
@@ -530,3 +532,135 @@ def test_cell_len_long_ascii_printable_vs_control_chars() -> None:
 
         short_with_ctrl = f"abc{ctrl}def"
         assert cell_len(short_with_ctrl) == 6
+
+
+@pytest.mark.parametrize(
+    "sample,expected_spans,expected_width",
+    [
+        ("🇺🇸\u200d🇬🇧", [(0, 3, 2), (3, 5, 2)], 4),
+        ("🇺🇸\u200d🇺🇸", [(0, 3, 2), (3, 5, 2)], 4),
+        ("👩\u200d🇺🇸", [(0, 2, 2), (2, 4, 2)], 4),
+        ("🇬\u200d🇧", [(0, 2, 1), (2, 3, 1)], 2),
+        ("🇺🇸\u200d👩", [(0, 4, 2)], 2),
+    ],
+)
+def test_zwj_regional_indicator_cell_len_graphemes_and_split_parity(
+    sample: str, expected_spans: list[tuple[int, int, int]], expected_width: int
+) -> None:
+    """ZWJ never swallows a following Regional Indicator; cell_len, split_graphemes, _split_text & Segment agree."""
+    assert cell_len(sample) == expected_width
+    assert _cell_len(sample, "auto") == expected_width
+    assert split_graphemes(sample) == (expected_spans, expected_width)
+
+    for cut in range(-1, expected_width + 2):
+        expected_pair = _expected_split_from_graphemes(sample, cut)
+        left, right = _split_text(sample, cut)
+        assert (left, right) == expected_pair
+        assert cell_len(left) == min(max(0, cut), expected_width)
+        assert cell_len(left) + cell_len(right) == expected_width
+
+        if cut >= 0:
+            seg_left, seg_right = Segment(sample).split_cells(cut)
+            assert (seg_left.text, seg_right.text) == expected_pair
+            assert seg_left.cell_length == min(cut, expected_width)
+            assert seg_left.cell_length + seg_right.cell_length == expected_width
+
+    if sample == "🇺🇸\u200d🇬🇧":
+        assert _split_text(sample, 2) == ("🇺🇸\u200d", "🇬🇧")
+        assert _split_text(sample, 1) == (" ", " 🇬🇧")
+        assert _split_text(sample, 3) == ("🇺🇸\u200d ", " ")
+
+
+@pytest.mark.parametrize(
+    "sample,expected_width",
+    [
+        ("1\u200d2", 1),
+        ("1\u200d", 1),
+        ("👨\u200d👩\u200d👧\u200d👦", 2),
+        ("👩🏽\u200d🔧", 2),
+        ("\u2764\ufe0f\u200d🔥", 2),
+    ],
+)
+def test_zwj_non_regional_indicator_sequences_preserved(
+    sample: str, expected_width: int
+) -> None:
+    """Standard non-RI ZWJ sequences and trailing ZWJ preserve exact width without IndexError."""
+    assert cell_len(sample) == expected_width
+    assert _cell_len(sample, "auto") == expected_width
+    _, total = split_graphemes(sample)
+    assert total == expected_width
+
+    for cut in range(-1, expected_width + 2):
+        left, right = _split_text(sample, cut)
+        assert (left, right) == _expected_split_from_graphemes(sample, cut)
+        assert cell_len(left) == min(max(0, cut), expected_width)
+        assert cell_len(left) + cell_len(right) == expected_width
+
+
+def test_zwj_regional_indicator_unicode_version_gating_parity() -> None:
+    """ZWJ+RI follows pair_regional_indicators gating consistently across _cell_len, split_graphemes, _split_text."""
+    sample = "🇺🇸\u200d🇬🇧"
+
+    # Unicode 5.2.0: pair_regional_indicators=False -> consistent width 3 across all 3 functions
+    assert cell_len(sample, "5.2.0") == 3
+    assert _cell_len(sample, "5.2.0") == 3
+    assert split_graphemes(sample, "5.2.0")[1] == 3
+    for cut in range(-1, 5):
+        left, right = _split_text(sample, cut, "5.2.0")
+        assert (left, right) == _expected_split_from_graphemes(sample, cut, "5.2.0")
+        assert _cell_len(left, "5.2.0") + _cell_len(right, "5.2.0") == 3
+
+    # Unicode >= 6.0.0: pair_regional_indicators=True -> consistent width 4 across all 3 functions
+    for version in ("6.0.0", "17.0.0"):
+        assert cell_len(sample, version) == 4
+        assert _cell_len(sample, version) == 4
+        assert split_graphemes(sample, version) == ([(0, 3, 2), (3, 5, 2)], 4)
+        for cut in range(-1, 6):
+            left, right = _split_text(sample, cut, version)
+            assert (left, right) == _expected_split_from_graphemes(sample, cut, version)
+            assert _cell_len(left, version) + _cell_len(right, version) == 4
+
+
+def test_table_and_panel_render_zwj_flag_pair_uniformly_without_splitting_flags() -> (
+    None
+):
+    """Table and Panel render '中英 🇺🇸\\u200d🇬🇧 测试' with uniform borders and intact flags."""
+    sample = "中英 🇺🇸\u200d🇬🇧 测试"
+    assert cell_len(sample) == 14
+
+    def _render(renderable: Table | Panel, width: int) -> list[str]:
+        con = Console(
+            file=io.StringIO(),
+            width=width,
+            height=25,
+            record=True,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            _environ={},
+        )
+        con.print(renderable)
+        return con.export_text(styles=False).splitlines()
+
+    # Panel.fit at standard width
+    panel_lines = _render(Panel.fit(sample), width=30)
+    assert len(panel_lines) == 3
+    assert [cell_len(line) for line in panel_lines] == [18, 18, 18]
+    assert sample in panel_lines[1]
+
+    # Table at standard width and narrow wrapping width
+    for width in (30, 12):
+        table = Table(box=box.SQUARE)
+        table.add_column("标志", overflow="fold")
+        table.add_row(sample)
+        table_lines = _render(table, width=width)
+        assert table_lines
+        assert len({cell_len(line) for line in table_lines}) == 1
+        assert cell_len(table_lines[0]) <= width
+        if width == 30:
+            assert any(sample in line for line in table_lines)
+        # No Regional Indicator pair is ever severed across cell/line boundaries
+        for line in table_lines:
+            inner = line.strip("│┌┐├┤└┘─ ")
+            assert not inner.endswith(("\U0001f1fa", "\U0001f1ec"))
+            assert not inner.startswith(("\U0001f1f8", "\U0001f1e7"))
