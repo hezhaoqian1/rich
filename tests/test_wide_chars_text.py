@@ -723,3 +723,510 @@ def test_highlight_regex_zero_named_group_count_callable_style_and_empty_groups(
         Span(4, 6, "maybe"),
         Span(6, 9, "letter"),
     ]
+
+
+def _reference_divide(
+    plain: str, spans: list[Span], offsets: list[int]
+) -> list[tuple[str, list[Span]]]:
+    """Independent slice-semantics reference oracle for Text.divide(offsets)."""
+    n = len(plain)
+    divide_offsets = [0, *offsets, n]
+    result: list[tuple[str, list[Span]]] = []
+    for raw_start, raw_end in zip(divide_offsets, divide_offsets[1:]):
+        line_plain = plain[raw_start:raw_end]
+        line_start, line_end, _ = slice(raw_start, raw_end).indices(n)
+        line_spans: list[Span] = []
+        if line_end > line_start:
+            for span_start, span_end, style in spans:
+                clamped_start = max(0, span_start)
+                clamped_end = min(n, span_end)
+                if clamped_start >= clamped_end:
+                    continue
+                if clamped_start < line_end and clamped_end > line_start:
+                    new_start = max(0, clamped_start - line_start)
+                    new_end = min(line_end - line_start, clamped_end - line_start)
+                    if new_end > new_start:
+                        line_spans.append(Span(new_start, new_end, style))
+        result.append((line_plain, line_spans))
+    return result
+
+
+def test_divide_negative_spans_and_stylize_public_api() -> None:
+    """Negative spans (direct or via public Text.stylize) clamp cleanly without infinite looping."""
+    orig_spans = [
+        Span(-2, 5, "red"),
+        Span(-10, -5, "blue"),
+        Span(-100, 100, Style(bold=True)),
+    ]
+    text = Text("abcdef", spans=list(orig_spans))
+    lines = text.divide([2, 4])
+    assert [(line.plain, line.spans) for line in lines] == [
+        ("ab", [Span(0, 2, "red"), Span(0, 2, Style(bold=True))]),
+        ("cd", [Span(0, 2, "red"), Span(0, 2, Style(bold=True))]),
+        ("ef", [Span(0, 1, "red"), Span(0, 2, Style(bold=True))]),
+    ]
+    assert text.spans == orig_spans
+
+    # Public API repro: stylize() with negative start exceeding -len(text)
+    t_pub = Text("abcdef")
+    t_pub.stylize("red", -10, 4)
+    pub_orig = list(t_pub.spans)
+    pub_lines = t_pub.divide([2, 4])
+    assert [(line.plain, line.spans) for line in pub_lines] == [
+        ("ab", [Span(0, 2, "red")]),
+        ("cd", [Span(0, 2, "red")]),
+        ("ef", []),
+    ]
+    assert t_pub.spans == pub_orig
+
+    t_short = Text("abc")
+    t_short.stylize("red", -10, 2)
+    short_orig = list(t_short.spans)
+    short_lines = t_short.divide([1])
+    assert [(line.plain, line.spans) for line in short_lines] == [
+        ("a", [Span(0, 1, "red")]),
+        ("bc", [Span(0, 1, "red")]),
+    ]
+    assert t_short.spans == short_orig
+
+
+def test_divide_out_of_bounds_and_inverted_or_empty_spans() -> None:
+    """Out-of-bounds positive spans and inverted/empty spans clip or skip without IndexError."""
+    orig_spans = [
+        Span(2, 100, "red"),
+        Span(50, 100, "green"),
+        Span(6, 10, "magenta"),
+        Span(-5, 0, "cyan"),
+        Span(5, 2, "blue"),
+        Span(3, 3, "yellow"),
+        Span(0, 1, "dim"),
+        Span(5, 6, "italic"),
+    ]
+    text = Text("abcdef", spans=list(orig_spans))
+    lines = text.divide([2, 4])
+    assert [(line.plain, line.spans) for line in lines] == [
+        ("ab", [Span(0, 1, "dim")]),
+        ("cd", [Span(0, 2, "red")]),
+        ("ef", [Span(0, 2, "red"), Span(1, 2, "italic")]),
+    ]
+    assert text.spans == orig_spans
+
+
+def test_divide_duplicate_boundary_empty_offsets_and_empty_text() -> None:
+    """Duplicate/boundary offsets, empty offsets, and empty Text with spans work cleanly."""
+    abc_spans = [Span(0, 3, "red"), Span(1, 2, "bold")]
+    t_abc = Text("abc", spans=list(abc_spans))
+    assert [(line.plain, line.spans) for line in t_abc.divide([0, 3])] == [
+        ("", []),
+        ("abc", [Span(0, 3, "red"), Span(1, 2, "bold")]),
+        ("", []),
+    ]
+    assert [(line.plain, line.spans) for line in t_abc.divide([0, 0])] == [
+        ("", []),
+        ("", []),
+        ("abc", [Span(0, 3, "red"), Span(1, 2, "bold")]),
+    ]
+    assert [(line.plain, line.spans) for line in t_abc.divide([3, 3])] == [
+        ("abc", [Span(0, 3, "red"), Span(1, 2, "bold")]),
+        ("", []),
+        ("", []),
+    ]
+    abc_empty_lines = t_abc.divide([])
+    assert [(line.plain, line.spans) for line in abc_empty_lines] == [
+        ("abc", [Span(0, 3, "red"), Span(1, 2, "bold")]),
+    ]
+    # Valid-span divide([]) must still isolate returned line.spans from self.spans
+    abc_empty_lines[0].spans.clear()
+    assert t_abc.spans == abc_spans
+
+    abcd_spans = [Span(0, 4, "red"), Span(0, 2, "green"), Span(2, 4, "blue")]
+    t_abcd = Text("abcd", spans=list(abcd_spans))
+    assert [(line.plain, line.spans) for line in t_abcd.divide([2, 2])] == [
+        ("ab", [Span(0, 2, "red"), Span(0, 2, "green")]),
+        ("", []),
+        ("cd", [Span(0, 2, "red"), Span(0, 2, "blue")]),
+    ]
+    assert t_abcd.spans == abcd_spans
+
+    # Empty Text("") with out-of-bounds, negative, and empty spans
+    empty_spans = [Span(0, 5, "red"), Span(-2, 2, "blue"), Span(0, 0, "green")]
+    t_empty = Text("", spans=list(empty_spans))
+    for offsets in ([], [0], [0, 0], [5], [-2, 2]):
+        empty_lines = t_empty.divide(offsets)
+        assert len(empty_lines) == len(offsets) + 1
+        assert all(line.plain == "" and line.spans == [] for line in empty_lines)
+    assert t_empty.spans == empty_spans
+
+
+def test_divide_empty_offsets_clamps_invalid_spans_and_preserves_metadata() -> None:
+    """divide([]) clamps invalid spans without mutating self and preserves Text metadata."""
+    orig_spans = [
+        Span(-10, -5, "cyan"),
+        Span(-2, 2, "red"),
+        Span(1, 100, "bold"),
+        Span(5, 2, "blue"),
+        Span(2, 2, "yellow"),
+    ]
+    text = Text(
+        "abcdef",
+        style="dim",
+        justify="center",
+        overflow="ellipsis",
+        no_wrap=True,
+        end="",
+        tab_size=4,
+        spans=list(orig_spans),
+    )
+
+    lines = text.divide([])
+    assert len(lines) == 1
+    line = lines[0]
+    assert line.plain == "abcdef"
+    assert line.spans == [Span(0, 2, "red"), Span(1, 6, "bold")]
+    assert line.style == "dim"
+    assert line.justify == "center"
+    assert line.overflow == "ellipsis"
+    assert line.no_wrap is True
+    assert line.end == ""
+    assert line.tab_size == 4
+    # Must not mutate original spans
+    assert text.spans == orig_spans
+
+    # Empty generator behaves identically to []
+    empty_iter: Iterator[int] = iter(())
+    gen_lines = text.divide(empty_iter)
+    assert [(item.plain, item.spans) for item in gen_lines] == [
+        ("abcdef", [Span(0, 2, "red"), Span(1, 6, "bold")])
+    ]
+
+    # Rendered output must neither crash on inverted spans nor duplicate chars on negative spans
+    console = _make_console(width=20)
+    rendered = "".join(segment.text for segment in line.render(console))
+    assert rendered == "abcdef"
+
+    # Public API stylize() + divide([]) clamps negative start cleanly
+    t_pub = Text("abc")
+    t_pub.stylize("red", -10, 2)
+    pub_orig = list(t_pub.spans)
+    pub_lines = t_pub.divide([])
+    assert [(item.plain, item.spans) for item in pub_lines] == [
+        ("abc", [Span(0, 2, "red")])
+    ]
+    assert t_pub.spans == pub_orig
+
+    # Isolate each invalid-span condition individually in divide([]) so no clause masks another
+    isolated_cases: list[tuple[str, list[Span], list[Span]]] = [
+        (
+            "abcdef",
+            [Span(0, 2, "ok"), Span(-1, 3, "neg")],
+            [Span(0, 2, "ok"), Span(0, 3, "neg")],
+        ),
+        (
+            "abcdef",
+            [Span(0, 2, "ok"), Span(2, 7, "oob")],
+            [Span(0, 2, "ok"), Span(2, 6, "oob")],
+        ),
+        (
+            "abcdef",
+            [Span(0, 2, "ok"), Span(2, 2, "empty")],
+            [Span(0, 2, "ok")],
+        ),
+        (
+            "abcdef",
+            [Span(0, 2, "ok"), Span(4, 2, "inverted")],
+            [Span(0, 2, "ok")],
+        ),
+        (
+            "",
+            [Span(0, 0, "empty")],
+            [],
+        ),
+    ]
+    for case_plain, case_spans, expected_spans in isolated_cases:
+        case_text = Text(case_plain, spans=list(case_spans))
+        case_lines = case_text.divide([])
+        assert [(item.plain, item.spans) for item in case_lines] == [
+            (case_plain, expected_spans)
+        ]
+        assert case_text.spans == case_spans
+
+    # Multi-chunk Text (via append) keeps _length synchronized on divide([])
+    chunked = Text()
+    chunked.append("abc", style="red")
+    chunked.append("def", style="blue")
+    chunked._spans.append(Span(4, 10, "bold"))
+    chunked_orig = list(chunked.spans)
+    chunked_lines = chunked.divide([])
+    assert [(item.plain, item.spans) for item in chunked_lines] == [
+        ("abcdef", [Span(0, 3, "red"), Span(3, 6, "blue"), Span(4, 6, "bold")])
+    ]
+    assert chunked.spans == chunked_orig
+
+
+@pytest.mark.parametrize(
+    "offsets",
+    [
+        [],
+        [4, 2],
+        [100],
+        [-2, 2],
+        [-10, -2],
+        [10, 2],
+        [5, 1, 4, 2],
+        [-5, 100, -1, 3],
+        [0, 3, 3, 6],
+        [1, 1, 4, 4],
+        [4, 0, 4],
+        [-(10**30), 3, 10**30],
+    ],
+)
+def test_divide_non_monotonic_and_out_of_range_offsets_match_slice_semantics(
+    offsets: list[int],
+) -> None:
+    """Non-monotonic, negative, and >len offsets emit valid spans matching text[s:e] slices."""
+    plain = "abcdef"
+    spans = [
+        Span(0, 6, "red"),
+        Span(1, 5, "bold"),
+        Span(2, 4, "green"),
+        Span(-3, 3, "cyan"),
+        Span(4, 20, "magenta"),
+        Span(5, 2, "yellow"),
+        Span(3, 3, "dim"),
+        Span(-(10**30), 10**30, "italic"),
+    ]
+    text = Text(plain, spans=list(spans))
+    lines = text.divide(offsets)
+    actual = [(line.plain, line.spans) for line in lines]
+    expected = _reference_divide(plain, spans, offsets)
+    assert actual == expected
+    assert text.spans == spans
+    for line in lines:
+        for span in line.spans:
+            assert 0 <= span.start < span.end <= len(line.plain)
+
+
+def test_divide_non_monotonic_explicit_expected_and_inverted_slice() -> None:
+    """Explicit span expectations for divide([4, 2]), divide([100]), divide([-2, 2]), and slicing."""
+    orig_spans = [Span(1, 5, "red")]
+    base = Text("abcdef", spans=list(orig_spans))
+
+    assert [(line.plain, line.spans) for line in base.divide([4, 2])] == [
+        ("abcd", [Span(1, 4, "red")]),
+        ("", []),
+        ("cdef", [Span(0, 3, "red")]),
+    ]
+    assert [(line.plain, line.spans) for line in base.divide([100])] == [
+        ("abcdef", [Span(1, 5, "red")]),
+        ("", []),
+    ]
+    assert [(line.plain, line.spans) for line in base.divide([-2, 2])] == [
+        ("abcd", [Span(1, 4, "red")]),
+        ("", []),
+        ("cdef", [Span(0, 3, "red")]),
+    ]
+    # Single-use generator iterator
+    assert [(line.plain, line.spans) for line in base.divide(x for x in (2, 4))] == [
+        ("ab", [Span(1, 2, "red")]),
+        ("cd", [Span(0, 2, "red")]),
+        ("ef", [Span(0, 1, "red")]),
+    ]
+    assert base.spans == orig_spans
+
+    # Inverted Python slice delegates to divide([5, 2])
+    sliced = base[5:2]
+    assert sliced.plain == ""
+    assert sliced.spans == []
+
+    # Public API negative stylize + Python slices
+    t_neg = Text("abcdef")
+    t_neg.stylize("red", -10, 4)
+    assert t_neg[1:4] == Text("bcd", spans=[Span(0, 3, "red")])
+    assert t_neg[5:2] == Text("")
+    assert t_neg[0:0] == Text("")
+    assert t_neg[:] == Text("abcdef", spans=[Span(0, 4, "red")])
+
+
+def test_divide_non_monotonic_preserves_span_priority_order() -> None:
+    """Overlapping spans covering both line starts and interior points keep exact original order."""
+    spans = [
+        Span(2, 5, "red"),
+        Span(0, 6, Style(bold=True)),
+        Span(1, 4, "italic"),
+        Span(1, 4, Style(underline=True, color="green")),
+        Span(0, 3, "cyan"),
+        Span(3, 6, "magenta"),
+    ]
+    text = Text("abcdef", spans=list(spans))
+    for offsets in ([4, 0, 4], [5, 1, 6, 0], [-2, 3, -5]):
+        lines = text.divide(offsets)
+        assert [(line.plain, line.spans) for line in lines] == _reference_divide(
+            "abcdef", spans, offsets
+        )
+        assert text.spans == spans
+
+
+def test_divide_non_monotonic_pure_case_b_multi_span_order() -> None:
+    """Pure Case B lines (0 Case A spans, >=2 out-of-order interior spans) preserve original order."""
+    spans = [Span(3, 5, "a"), Span(1, 2, "b")]
+    text = Text("abcdef", spans=list(spans))
+    lines = text.divide([5, 1])
+    assert [(line.plain, line.spans) for line in lines] == [
+        ("abcde", [Span(3, 5, "a"), Span(1, 2, "b")]),
+        ("", []),
+        ("bcdef", [Span(2, 4, "a"), Span(0, 1, "b")]),
+    ]
+    assert [(line.plain, line.spans) for line in lines] == _reference_divide(
+        "abcdef", spans, [5, 1]
+    )
+    assert text.spans == spans
+
+    overlap_spans = [
+        Span(3, 5, Style(color="red")),
+        Span(1, 4, "bold"),
+        Span(2, 5, "italic"),
+    ]
+    overlap_text = Text("abcdef", spans=list(overlap_spans))
+    overlap_lines = overlap_text.divide([5, 1])
+    assert [(line.plain, line.spans) for line in overlap_lines] == [
+        (
+            "abcde",
+            [
+                Span(3, 5, Style(color="red")),
+                Span(1, 4, "bold"),
+                Span(2, 5, "italic"),
+            ],
+        ),
+        ("", []),
+        (
+            "bcdef",
+            [
+                Span(2, 4, Style(color="red")),
+                Span(0, 3, "bold"),
+                Span(1, 4, "italic"),
+            ],
+        ),
+    ]
+    assert [(line.plain, line.spans) for line in overlap_lines] == _reference_divide(
+        "abcdef", overlap_spans, [5, 1]
+    )
+    assert overlap_text.spans == overlap_spans
+
+
+def test_divide_non_monotonic_non_empty_text_only_invalid_spans() -> None:
+    """Non-monotonic divide on non-empty text with only invalid/empty spans exits cleanly."""
+    spans = [
+        Span(5, 2, "red"),
+        Span(-5, -1, "blue"),
+        Span(10, 20, "green"),
+        Span(3, 3, "yellow"),
+        Span(6, 6, Style(dim=True)),
+    ]
+    text = Text("abcdef", spans=list(spans))
+    assert [(line.plain, line.spans) for line in text.divide([4, 2])] == [
+        ("abcd", []),
+        ("", []),
+        ("cdef", []),
+    ]
+    assert text.spans == spans
+
+    for offsets in ([4, 2], [100], [-2, 2], [5, 1, 4, 2], [2, 4], [2, 2], []):
+        lines = text.divide(offsets)
+        assert [(line.plain, line.spans) for line in lines] == _reference_divide(
+            "abcdef", spans, offsets
+        )
+        assert all(line.spans == [] for line in lines)
+        assert text.spans == spans
+
+
+def test_divide_pathological_duplicate_and_non_monotonic_no_quadratic_blowup() -> None:
+    """Duplicate monotonic offsets and large non-monotonic divides scale cleanly without DoS."""
+    count = 2000
+
+    # Monotonic with thousands of duplicate empty lines
+    dup_spans = [Span(0, 6, "red")] * count
+    t_dup = Text("abcdef", spans=list(dup_spans))
+    dup_lines = t_dup.divide([2] * count)
+    assert len(dup_lines) == count + 1
+    assert dup_lines[0].plain == "ab"
+    assert dup_lines[0].spans == [Span(0, 2, "red")] * count
+    assert all(line.plain == "" and line.spans == [] for line in dup_lines[1:-1])
+    assert dup_lines[-1].plain == "cdef"
+    assert dup_lines[-1].spans == [Span(0, 4, "red")] * count
+    assert t_dup.spans == dup_spans
+
+    # Non-monotonic with thousands of out-of-range empty slices
+    oob_lines = t_dup.divide([100] * count)
+    assert len(oob_lines) == count + 1
+    assert oob_lines[0].plain == "abcdef"
+    assert oob_lines[0].spans == [Span(0, 6, "red")] * count
+    assert all(line.plain == "" and line.spans == [] for line in oob_lines[1:])
+    assert t_dup.spans == dup_spans
+
+    # Non-monotonic with many disjoint 1-char spans and lines
+    plain_long = "a" * count
+    disjoint_spans = [Span(i, i + 1, "green") for i in range(count)]
+    t_disjoint = Text(plain_long, spans=list(disjoint_spans))
+    nm_lines = t_disjoint.divide([count - 1, *range(1, count)])
+    assert len(nm_lines) == count + 1
+    assert nm_lines[0].plain == "a" * (count - 1)
+    assert nm_lines[0].spans == [Span(i, i + 1, "green") for i in range(count - 1)]
+    assert nm_lines[1].plain == ""
+    assert nm_lines[1].spans == []
+    for idx in range(2, count + 1):
+        assert nm_lines[idx].plain == "a"
+        assert nm_lines[idx].spans == [Span(0, 1, "green")]
+    assert t_disjoint.spans == disjoint_spans
+
+
+def test_divide_and_wrap_cjk_and_emoji_with_spans() -> None:
+    """CJK and emoji Text with spans preserves exact styled substrings across divide() and wrap()."""
+    sample = "简体中文测试🚀日本語"
+    spans = [
+        Span(-4, 4, "red"),
+        Span(2, 7, "bold"),
+        Span(6, 20, "cyan"),
+        Span(8, 3, "dim"),
+    ]
+    text = Text(sample, spans=list(spans))
+
+    # Monotonic, duplicate, empty, and non-monotonic divides all match slice semantics
+    for offsets in ([], [2, 6, 7], [0, 4, 4, len(sample)], [7, 2], [-3, 5]):
+        lines = text.divide(offsets)
+        assert [(line.plain, line.spans) for line in lines] == _reference_divide(
+            sample, spans, offsets
+        )
+        assert text.spans == spans
+        for line in lines:
+            for span in line.spans:
+                assert 0 <= span.start < span.end <= len(line.plain)
+
+    # Wrap CJK text containing public-API negative stylize span and OOB span
+    cjk_wrap = Text("简体中文测试 日本語テキスト")
+    cjk_wrap.stylize("bold red", -50, 6)
+    cjk_wrap._spans.append(Span(7, 99, "cyan"))
+    console = _make_console(width=6)
+
+    for width in (4, 6, 8, 40):
+        wrapped = cjk_wrap.wrap(console, width, overflow="fold")
+        assert len(wrapped) >= (1 if width == 40 else 2)
+        for line in wrapped:
+            for span in line.spans:
+                assert 0 <= span.start < span.end <= len(line.plain)
+            assert "".join(seg.text for seg in line.render(console)) == line.plain
+
+    wrapped_w6 = cjk_wrap.wrap(console, 6, overflow="fold")
+    assert [line.plain for line in wrapped_w6] == [
+        "简体中",
+        "文测试",
+        "日本語",
+        "テキス",
+        "ト",
+    ]
+    assert [line.spans for line in wrapped_w6] == [
+        [Span(0, 3, "bold red")],
+        [Span(0, 3, "bold red")],
+        [Span(0, 3, "cyan")],
+        [Span(0, 3, "cyan")],
+        [Span(0, 1, "cyan")],
+    ]

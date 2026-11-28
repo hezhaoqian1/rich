@@ -1,4 +1,5 @@
 import re
+from bisect import bisect_left, bisect_right
 from functools import lru_cache, partial, reduce
 from math import gcd
 from operator import itemgetter
@@ -1180,7 +1181,24 @@ class Text(JupyterMixin):
         _offsets = list(offsets)
 
         if not _offsets:
-            return Lines([self.copy()])
+            line = self.copy()
+            if line._spans:
+                text_length = line._length
+                for start, end, _ in line._spans:
+                    if start < 0 or end > text_length or start >= end:
+                        _Span = Span
+                        clamped_spans: list[Span] = []
+                        append_span = clamped_spans.append
+                        for span_start, span_end, span_style in line._spans:
+                            if span_start < 0:
+                                span_start = 0
+                            if span_end > text_length:
+                                span_end = text_length
+                            if span_start < span_end:
+                                append_span(_Span(span_start, span_end, span_style))
+                        line._spans = clamped_spans
+                        break
+            return Lines([line])
 
         text = self.plain
         text_length = len(text)
@@ -1203,47 +1221,137 @@ class Text(JupyterMixin):
         if not self._spans:
             return new_lines
 
-        _line_appends = [line._spans.append for line in new_lines._lines]
-        line_count = len(line_ranges)
         _Span = Span
+        _bisect_left = bisect_left
+        _bisect_right = bisect_right
+        is_monotonic = True
+        has_empty_line = False
+        for line_start, line_end in line_ranges:
+            if line_start > line_end:
+                is_monotonic = False
+                break
+            if line_start == line_end:
+                has_empty_line = True
 
-        for span_start, span_end, style in self._spans:
-            lower_bound = 0
-            upper_bound = line_count
-            start_line_no = (lower_bound + upper_bound) // 2
+        if is_monotonic:
+            if not has_empty_line:
+                _line_appends = [line._spans.append for line in new_lines._lines]
+                for span_start, span_end, span_style in self._spans:
+                    if span_start < 0:
+                        span_start = 0
+                    if span_end > text_length:
+                        span_end = text_length
+                    if span_start >= span_end:
+                        continue
 
-            while True:
-                line_start, line_end = line_ranges[start_line_no]
-                if span_start < line_start:
-                    upper_bound = start_line_no - 1
-                elif span_start > line_end:
-                    lower_bound = start_line_no + 1
-                else:
-                    break
-                start_line_no = (lower_bound + upper_bound) // 2
+                    start_line_no = _bisect_right(divide_offsets, span_start) - 1
+                    end_line_no = _bisect_left(divide_offsets, span_end) - 1
 
-            if span_end < line_end:
-                end_line_no = start_line_no
+                    for line_no in range(start_line_no, end_line_no + 1):
+                        line_start, line_end = line_ranges[line_no]
+                        new_start = max(0, span_start - line_start)
+                        new_end = min(span_end - line_start, line_end - line_start)
+                        _line_appends[line_no](_Span(new_start, new_end, span_style))
             else:
-                end_line_no = lower_bound = start_line_no
-                upper_bound = line_count
+                active_monotonic = [
+                    (line._spans.append, line_start, line_end)
+                    for line, (line_start, line_end) in zip(
+                        new_lines._lines, line_ranges
+                    )
+                    if line_start < line_end
+                ]
+                if not active_monotonic:
+                    return new_lines
+                active_offsets = [0, *(line_end for _, _, line_end in active_monotonic)]
+                for span_start, span_end, span_style in self._spans:
+                    if span_start < 0:
+                        span_start = 0
+                    if span_end > text_length:
+                        span_end = text_length
+                    if span_start >= span_end:
+                        continue
 
-                while True:
-                    line_start, line_end = line_ranges[end_line_no]
-                    if span_end < line_start:
-                        upper_bound = end_line_no - 1
-                    elif span_end > line_end:
-                        lower_bound = end_line_no + 1
-                    else:
-                        break
-                    end_line_no = (lower_bound + upper_bound) // 2
+                    start_idx = _bisect_right(active_offsets, span_start) - 1
+                    end_idx = _bisect_left(active_offsets, span_end) - 1
 
-            for line_no in range(start_line_no, end_line_no + 1):
-                line_start, line_end = line_ranges[line_no]
-                new_start = max(0, span_start - line_start)
-                new_end = min(span_end - line_start, line_end - line_start)
-                if new_end > new_start:
-                    _line_appends[line_no](_Span(new_start, new_end, style))
+                    for idx in range(start_idx, end_idx + 1):
+                        append_span, line_start, line_end = active_monotonic[idx]
+                        new_start = max(0, span_start - line_start)
+                        new_end = min(span_end - line_start, line_end - line_start)
+                        append_span(_Span(new_start, new_end, span_style))
+        else:
+            active_lines = [
+                (line_start, line_end, line_no)
+                for line_no, (raw_start, raw_end) in enumerate(line_ranges)
+                for line_start, line_end in (
+                    slice(raw_start, raw_end).indices(text_length)[:2],
+                )
+                if line_end > line_start
+            ]
+            if not active_lines:
+                return new_lines
+
+            indexed_spans: list[tuple[int, int, int, str | Style]] = []
+            for span_idx, (span_start, span_end, span_style) in enumerate(self._spans):
+                if span_start < 0:
+                    span_start = 0
+                if span_end > text_length:
+                    span_end = text_length
+                if span_start < span_end:
+                    indexed_spans.append((span_start, span_end, span_idx, span_style))
+
+            if not indexed_spans:
+                return new_lines
+
+            lines_by_start = sorted(active_lines)
+            line_starts = [line_start for line_start, _, _ in lines_by_start]
+            line_entries: list[list[tuple[int, Span]]] = [
+                [] for _ in range(len(line_ranges))
+            ]
+
+            # Case A: span_start <= line_start < span_end
+            for span_start, span_end, span_idx, span_style in indexed_spans:
+                lo = _bisect_left(line_starts, span_start)
+                hi = _bisect_left(line_starts, span_end)
+                for idx in range(lo, hi):
+                    line_start, line_end, line_no = lines_by_start[idx]
+                    new_end = (
+                        span_end - line_start
+                        if span_end < line_end
+                        else line_end - line_start
+                    )
+                    line_entries[line_no].append(
+                        (span_idx, _Span(0, new_end, span_style))
+                    )
+
+            # Case B: line_start < span_start < line_end
+            spans_by_start = sorted(indexed_spans, key=itemgetter(0))
+            span_starts = [span_start for span_start, _, _, _ in spans_by_start]
+            needs_sort: set[int] = set()
+            for line_start, line_end, line_no in active_lines:
+                lo = _bisect_right(span_starts, line_start)
+                hi = _bisect_left(span_starts, line_end)
+                if lo < hi:
+                    entries = line_entries[line_no]
+                    if entries or hi - lo > 1:
+                        needs_sort.add(line_no)
+                    for idx in range(lo, hi):
+                        span_start, span_end, span_idx, span_style = spans_by_start[idx]
+                        new_start = span_start - line_start
+                        new_end = (
+                            span_end - line_start
+                            if span_end < line_end
+                            else line_end - line_start
+                        )
+                        entries.append(
+                            (span_idx, _Span(new_start, new_end, span_style))
+                        )
+
+            for line_no, entries in enumerate(line_entries):
+                if entries:
+                    if line_no in needs_sort:
+                        entries.sort(key=itemgetter(0))
+                    new_lines._lines[line_no]._spans = [span for _, span in entries]
 
         return new_lines
 
