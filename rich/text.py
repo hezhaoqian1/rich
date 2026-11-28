@@ -614,7 +614,15 @@ class Text(JupyterMixin):
         plain = self.plain
         if isinstance(re_highlight, str):
             re_highlight = re.compile(re_highlight)
-        named_groups = _compile_named_groups(re_highlight, style_prefix)
+        named_groups: tuple[tuple[int, str], ...] | None
+        if type(re_highlight) is re.Pattern:
+            named_groups = (
+                _compile_named_groups(re_highlight, style_prefix)
+                if re_highlight.groupindex
+                else ()
+            )
+        else:
+            named_groups = None
         for match in re_highlight.finditer(plain):
             get_span = match.span
             if style:
@@ -624,10 +632,16 @@ class Text(JupyterMixin):
                     append_span(_Span(start, end, match_style))
 
             count += 1
-            for group_index, group_style in named_groups:
-                start, end = get_span(group_index)
-                if start < end:
-                    append_span(_Span(start, end, group_style))
+            if named_groups:
+                for group_index, group_style in named_groups:
+                    start, end = get_span(group_index)
+                    if start < end:
+                        append_span(_Span(start, end, group_style))
+            elif named_groups is None:
+                for name in match.groupdict():
+                    start, end = get_span(name)
+                    if start < end:
+                        append_span(_Span(start, end, f"{style_prefix}{name}"))
         return count
 
     def highlight_words(

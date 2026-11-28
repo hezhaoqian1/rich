@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import re
+from typing import Iterator, cast
 
 import pytest
 
@@ -11,11 +13,12 @@ from rich._wrap import divide_line
 from rich.align import AlignMethod
 from rich.cells import cell_len
 from rich.console import Console, JustifyMethod, OverflowMethod
+from rich.highlighter import ISO8601Highlighter, ReprHighlighter
 from rich.measure import Measurement
 from rich.segment import Segment
 from rich.style import Style
 from rich.table import Table
-from rich.text import Span, Text
+from rich.text import Span, Text, _compile_named_groups
 
 
 def _make_console(width: int = 20, *, tab_size: int = 8) -> Console:
@@ -448,3 +451,275 @@ def test_text_fast_path_rejects_overflowing_text(
     )
     assert rendered == expected
     assert "".join(seg.text for seg in rendered).splitlines() == expected_lines
+
+
+class _DuckMatch:
+    """Minimal duck-typed match implementing .span() and .groupdict()."""
+
+    def __init__(self, wrapped: re.Match[str]) -> None:
+        self._wrapped = wrapped
+
+    def span(self, group: int | str = 0) -> tuple[int, int]:
+        return self._wrapped.span(group)
+
+    def groupdict(self) -> dict[str, str | None]:
+        return self._wrapped.groupdict()
+
+
+class _UnhashableDuckRegex:
+    """Unhashable custom regex WITHOUT .groupindex, implementing only .finditer()."""
+
+    def __init__(self, pattern: str) -> None:
+        self._compiled = re.compile(pattern)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _UnhashableDuckRegex) and (
+            self._compiled.pattern == other._compiled.pattern
+        )
+
+    def finditer(self, string: str) -> Iterator[_DuckMatch]:
+        for match in self._compiled.finditer(string):
+            yield _DuckMatch(match)
+
+
+class _UnhashableDuckRegexWithGroupindex(_UnhashableDuckRegex):
+    """Unhashable custom regex WITH .groupindex mapping."""
+
+    @property
+    def groupindex(self) -> dict[str, int]:
+        return dict(self._compiled.groupindex)
+
+
+def _reference_highlight_regex_spans(
+    plain: str,
+    pattern: re.Pattern[str],
+    *,
+    style_prefix: str = "",
+) -> tuple[int, list[Span]]:
+    """Reference pre-OPT-5c highlight_regex groupdict() logic for parity assertions."""
+    count = 0
+    spans: list[Span] = []
+    for match in pattern.finditer(plain):
+        count += 1
+        for name in match.groupdict().keys():
+            start, end = match.span(name)
+            if start != -1 and end > start:
+                spans.append(Span(start, end, f"{style_prefix}{name}"))
+    return count, spans
+
+
+def test_highlight_regex_groupless_patterns_do_not_pollute_or_evict_cache() -> None:
+    """Group-less str / re.Pattern calls neither pollute nor evict _compile_named_groups."""
+    _compile_named_groups.cache_clear()
+    assert _compile_named_groups.cache_info().currsize == 0
+
+    named_pattern = re.compile(r"(?P<key>\w+)=(?P<val>\d+)")
+    t1 = Text("alpha=42 beta=99")
+    assert t1.highlight_regex(named_pattern, style_prefix="kv.") == 2
+    assert t1.spans == [
+        Span(0, 5, "kv.key"),
+        Span(6, 8, "kv.val"),
+        Span(9, 13, "kv.key"),
+        Span(14, 16, "kv.val"),
+    ]
+
+    info_after_named = _compile_named_groups.cache_info()
+    assert info_after_named.currsize == 1
+    assert info_after_named.misses == 1
+
+    # 300 (> maxsize=256) distinct group-less str and re.Pattern calls
+    for i in range(300):
+        word = f"word{i}"
+        groupless: str | re.Pattern[str] = (
+            rf"\b{word}\b" if i % 2 == 0 else re.compile(rf"\b{word}\b")
+        )
+        sample = Text(f"pre {word} post")
+        assert sample.highlight_regex(groupless, "bold") == 1
+        assert sample.spans == [Span(4, 4 + len(word), "bold")]
+
+    info_after_groupless = _compile_named_groups.cache_info()
+    assert info_after_groupless.currsize == 1
+    assert info_after_groupless.misses == info_after_named.misses
+
+    # Re-highlighting the named-group pattern must be a cache HIT (0 new misses)
+    t2 = Text("gamma=7")
+    assert t2.highlight_regex(named_pattern, style_prefix="kv.") == 1
+    assert t2.spans == [Span(0, 5, "kv.key"), Span(6, 7, "kv.val")]
+    info_after_rehit = _compile_named_groups.cache_info()
+    assert info_after_rehit.currsize == 1
+    assert info_after_rehit.misses == info_after_named.misses
+    assert info_after_rehit.hits == info_after_named.hits + 1
+
+
+def test_highlight_regex_unhashable_duck_typed_regex_without_groupindex() -> None:
+    """Unhashable custom regexes without (or with) .groupindex highlight cleanly via groupdict()."""
+    pattern_src = r"(?P<empty>)(?P<key>\w+)=(?P<val>\d+)(?P<opt>!\w+)?"
+    duck_no_gi = _UnhashableDuckRegex(pattern_src)
+    duck_with_gi = _UnhashableDuckRegexWithGroupindex(pattern_src)
+
+    assert _UnhashableDuckRegex.__hash__ is None
+    assert not hasattr(duck_no_gi, "groupindex")
+    with pytest.raises(TypeError):
+        hash(duck_no_gi)
+    with pytest.raises(TypeError):
+        hash(duck_with_gi)
+
+    for duck in (duck_no_gi, duck_with_gi):
+        text = Text("a=1 b=22!ok")
+        count = text.highlight_regex(
+            cast("re.Pattern[str]", duck),
+            style="underline",
+            style_prefix="duck.",
+        )
+        assert count == 2
+        assert text.spans == [
+            Span(0, 3, "underline"),
+            Span(0, 1, "duck.key"),
+            Span(2, 3, "duck.val"),
+            Span(4, 11, "underline"),
+            Span(4, 5, "duck.key"),
+            Span(6, 8, "duck.val"),
+            Span(8, 11, "duck.opt"),
+        ]
+
+
+def test_highlight_regex_multi_group_ordering_and_nested_groups_parity() -> None:
+    """Multi-group ordering and nested/overlapping highlighter groups match groupdict() parity."""
+    # Multi-group ordering with interleaved unnamed group, optional group, and CJK text
+    multi_pattern = re.compile(
+        r"(?P<first>[a-z]+)-(\d+)-(?P<opt>[A-Z]+)?(?P<second>[\u4e00-\u9fff]+)"
+    )
+    sample_plain = "abc-12-中文 def-34-OK世界"
+    expected_count, expected_spans = _reference_highlight_regex_spans(
+        sample_plain, multi_pattern, style_prefix="m."
+    )
+    t_multi = Text(sample_plain)
+    assert t_multi.highlight_regex(multi_pattern, style_prefix="m.") == expected_count
+    assert t_multi.spans == expected_spans
+    assert t_multi.spans == [
+        Span(0, 3, "m.first"),
+        Span(7, 9, "m.second"),
+        Span(10, 13, "m.first"),
+        Span(17, 19, "m.opt"),
+        Span(19, 21, "m.second"),
+    ]
+
+    # ISO8601Highlighter nested/overlapping named groups parity (anchored full-line patterns)
+    iso_hl = ISO8601Highlighter()
+    for iso_plain in (
+        "2026-11-28T02:30:39+08:00",
+        "2026-11-28 02:30:39",
+        "2026-W48-6",
+    ):
+        iso_actual = Text(iso_plain)
+        iso_hl.highlight(iso_actual)
+        iso_expected_spans: list[Span] = []
+        for raw_re in iso_hl.highlights:
+            _, pat_spans = _reference_highlight_regex_spans(
+                iso_plain, re.compile(raw_re), style_prefix=iso_hl.base_style
+            )
+            iso_expected_spans.extend(pat_spans)
+        assert iso_actual.spans == iso_expected_spans
+        assert any(s.style == "iso8601.date" for s in iso_actual.spans)
+        assert any(s.style == "iso8601.year" for s in iso_actual.spans)
+
+    # Specifically verify nested date/time/timezone overlap on full timestamp
+    ts_text = Text("2026-11-28T02:30:39+08:00")
+    iso_hl.highlight(ts_text)
+    assert any(s.style == "iso8601.time" for s in ts_text.spans)
+    assert any(s.style == "iso8601.timezone" for s in ts_text.spans)
+
+    # ReprHighlighter nested/overlapping named groups parity (incl. wide CJK/emoji)
+    repr_hl = ReprHighlighter()
+    repr_plain = (
+        "User(id=42, ok=True, ip='192.168.1.1', "
+        "url='https://example.com/path', "
+        "uuid=123e4567-e89b-12d3-a456-426614174000, label='简体中文🚀')"
+    )
+    repr_actual = Text(repr_plain)
+    repr_hl.highlight(repr_actual)
+    repr_expected_spans: list[Span] = []
+    for raw_re in repr_hl.highlights:
+        _, pat_spans = _reference_highlight_regex_spans(
+            repr_plain, re.compile(raw_re), style_prefix=repr_hl.base_style
+        )
+        repr_expected_spans.extend(pat_spans)
+    assert repr_actual.spans == repr_expected_spans
+    assert len(repr_actual.spans) > 0
+
+
+def test_highlight_regex_zero_named_group_count_callable_style_and_empty_groups() -> (
+    None
+):
+    """Zero-named-group count with style=None, callable style hooks, and empty-match groups stay exact."""
+    # 1. Zero named groups with style=None must still return exact match count
+    t_count_str = Text("one 11 two 222 three 3333")
+    assert t_count_str.highlight_regex(r"\d+", style=None) == 3
+    assert t_count_str.spans == []
+
+    t_count_pat = Text("one 11 two 222 three 3333")
+    assert t_count_pat.highlight_regex(re.compile(r"(\d+)"), style=None) == 3
+    assert t_count_pat.spans == []
+
+    t_no_match = Text("no digits here")
+    assert t_no_match.highlight_regex(r"\d+", style=None) == 0
+    assert t_no_match.spans == []
+
+    # 2. Callable style returning Style | None (both group-less and named-group patterns)
+    seen: list[str] = []
+
+    def style_fn(matched: str) -> Style | None:
+        seen.append(matched)
+        if matched.startswith("ERR"):
+            return Style(color="red", bold=True)
+        return None
+
+    t_call_plain = Text("ERR:500 OK:200 ERR:404")
+    assert t_call_plain.highlight_regex(r"(?:ERR|OK):\d+", style=style_fn) == 3
+    assert seen == ["ERR:500", "OK:200", "ERR:404"]
+    assert t_call_plain.spans == [
+        Span(0, 7, Style(color="red", bold=True)),
+        Span(15, 22, Style(color="red", bold=True)),
+    ]
+
+    seen.clear()
+    t_call_named = Text("ERR:500 OK:200")
+    assert (
+        t_call_named.highlight_regex(
+            r"(?P<level>ERR|OK):(?P<code>\d+)", style=style_fn, style_prefix="log."
+        )
+        == 2
+    )
+    assert seen == ["ERR:500", "OK:200"]
+    assert t_call_named.spans == [
+        Span(0, 7, Style(color="red", bold=True)),
+        Span(0, 3, "log.level"),
+        Span(4, 7, "log.code"),
+        Span(8, 10, "log.level"),
+        Span(11, 14, "log.code"),
+    ]
+
+    # 3. Empty-match named groups (?P<empty>) emit zero spans
+    t_empty_only = Text("abc")
+    assert t_empty_only.highlight_regex(r"(?P<empty>)", style="red") == 4
+    assert t_empty_only.spans == []
+
+    t_empty_with_word = Text("hello world")
+    assert (
+        t_empty_with_word.highlight_regex(
+            r"(?P<empty>)(?P<word>\w+)", style_prefix="p."
+        )
+        == 2
+    )
+    assert t_empty_with_word.spans == [
+        Span(0, 5, "p.word"),
+        Span(6, 11, "p.word"),
+    ]
+
+    t_maybe_empty = Text("abc 12def")
+    assert t_maybe_empty.highlight_regex(r"(?P<maybe>\d*)(?P<letter>[a-z]+)") == 2
+    assert t_maybe_empty.spans == [
+        Span(0, 3, "letter"),
+        Span(4, 6, "maybe"),
+        Span(6, 9, "letter"),
+    ]
