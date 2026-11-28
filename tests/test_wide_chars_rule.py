@@ -10,6 +10,7 @@ from rich.align import AlignMethod
 from rich.cells import cell_len
 from rich.console import Console
 from rich.rule import Rule
+from rich.text import Span, Text
 
 
 def _make_console(width: int) -> Console:
@@ -66,3 +67,63 @@ def test_rule_right_aligned_styled_cjk_title_with_emoji_characters(width: int) -
     assert cell_len(lines[0]) == width
     assert lines[0].endswith(" 部署状态 🚀")
     assert "\x1b[" in styled
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+def test_rule_does_not_mutate_text_title_across_narrow_and_wide_renders(
+    align: AlignMethod,
+) -> None:
+    """Rendering Rule(Text(...)) at a narrow width does not truncate or mutate the caller's Text."""
+    raw_title = "中英文混排标题测试 🚀"
+    orig_spans = [Span(0, 4, "underline")]
+    title = Text(raw_title, style="bold cyan", spans=list(orig_spans))
+    rule = Rule(title, align=align)
+
+    # 1. Narrow render truncates internally without mutating title
+    narrow_console = _make_console(width=12)
+    narrow_console.print(rule)
+    narrow_lines = narrow_console.export_text(styles=False).splitlines()
+    assert len(narrow_lines) == 1
+    assert cell_len(narrow_lines[0]) == 12
+    assert "…" in narrow_lines[0]
+    assert title.plain == raw_title
+    assert title.spans == orig_spans
+
+    # 2. Re-rendering the same Rule at width=40 matches a fresh Rule byte-for-byte
+    wide_console = _make_console(width=40)
+    wide_console.print(rule)
+    wide_plain = wide_console.export_text(clear=False, styles=False)
+    wide_styled = wide_console.export_text(styles=True)
+
+    fresh_console = _make_console(width=40)
+    fresh_console.print(
+        Rule(Text(raw_title, style="bold cyan", spans=list(orig_spans)), align=align)
+    )
+    fresh_plain = fresh_console.export_text(clear=False, styles=False)
+    fresh_styled = fresh_console.export_text(styles=True)
+
+    assert wide_plain == fresh_plain
+    assert wide_styled == fresh_styled
+    wide_lines = wide_plain.splitlines()
+    assert len(wide_lines) == 1
+    assert cell_len(wide_lines[0]) == 40
+    assert raw_title in wide_lines[0]
+    assert title.plain == raw_title
+    assert title.spans == orig_spans
+
+
+def test_rule_does_not_mutate_text_title_newlines_or_tabs() -> None:
+    """Rule(Text(...)) does not mutate caller Text when normalizing newlines or expanding tabs."""
+    raw_title = "中文\n换行\t制表"
+    orig_spans = [Span(0, 2, "bold"), Span(3, 5, "italic")]
+    title = Text(raw_title, spans=list(orig_spans))
+
+    console = _make_console(width=40)
+    console.print(Rule(title))
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 1
+    assert cell_len(lines[0]) == 40
+    assert "\t" not in lines[0]
+    assert title.plain == raw_title
+    assert title.spans == orig_spans
