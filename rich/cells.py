@@ -233,6 +233,23 @@ def _can_zwj_join(next_character: str, pair_regional_indicators: bool) -> bool:
     return True
 
 
+def _zwj_vs16_character(
+    last_measured_character: str | None,
+    joined_character: str,
+    narrow_to_wide: frozenset[str],
+) -> str | None:
+    """Return ``joined_character`` if a narrow emoji ZWJ sequence may still widen on a following VS16."""
+    if (
+        last_measured_character is not None
+        and not last_measured_character.isascii()
+        and last_measured_character in narrow_to_wide
+        and not joined_character.isascii()
+        and joined_character in narrow_to_wide
+    ):
+        return joined_character
+    return None
+
+
 def _cell_len(text: str, unicode_version: str) -> int:
     """Get the cell length of a string (length as it appears in the terminal).
 
@@ -267,6 +284,7 @@ def _cell_len(text: str, unicode_version: str) -> int:
 
     resolved_version = _resolve_unicode_version(unicode_version)
     cell_table = _load_cell_table(resolved_version)
+    narrow_to_wide = cell_table.narrow_to_wide
     widen_skin_tone = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
     pair_regional_indicators = resolved_version not in _PRE_RI_VERSIONS
     total_width = 0
@@ -280,12 +298,20 @@ def _cell_len(text: str, unicode_version: str) -> int:
         character = text[index]
         if character == "\u200d":
             if total_width and index + 1 < character_count:
-                if _can_zwj_join(text[index + 1], pair_regional_indicators):
+                joined_character = text[index + 1]
+                if _can_zwj_join(joined_character, pair_regional_indicators):
                     index += 1
-            last_measured_character = None
+                    last_measured_character = _zwj_vs16_character(
+                        last_measured_character, joined_character, narrow_to_wide
+                    )
+                    last_character_width = 0
+                else:
+                    last_measured_character = None
+            else:
+                last_measured_character = None
         elif character == "\ufe0f":
             if last_measured_character:
-                total_width += last_measured_character in cell_table.narrow_to_wide
+                total_width += last_measured_character in narrow_to_wide
                 last_measured_character = None
         else:
             if character_width := _get_character_cell_size(character, resolved_version):
@@ -326,6 +352,7 @@ def split_graphemes(
 
     resolved_version = _resolve_unicode_version(unicode_version)
     cell_table = _load_cell_table(resolved_version)
+    narrow_to_wide = cell_table.narrow_to_wide
     widen_skin_tone = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
     pair_regional_indicators = resolved_version not in _PRE_RI_VERSIONS
     codepoint_count = len(text)
@@ -348,21 +375,27 @@ def split_graphemes(
                 # Only join with the following character if preceded by a visible character.
                 # Also handles the case where a ZWJ is at the end of the string, and has nothing to join.
                 if total_width and index < (codepoint_count - 1):
-                    if _can_zwj_join(text[index + 1], pair_regional_indicators):
+                    joined_character = text[index + 1]
+                    if _can_zwj_join(joined_character, pair_regional_indicators):
                         index += 2
+                        last_measured_character = _zwj_vs16_character(
+                            last_measured_character, joined_character, narrow_to_wide
+                        )
+                        last_character_width = 0
                     else:
                         index += 1
+                        last_measured_character = None
                 else:
                     index += 1
+                    last_measured_character = None
                 start, _end, cell_length = spans[-1]
                 spans[-1] = (start, index, cell_length)
-                last_measured_character = None
             else:
                 # variation selector 16
                 index += 1
                 if last_measured_character:
                     start, _end, cell_length = spans[-1]
-                    if last_measured_character in cell_table.narrow_to_wide:
+                    if last_measured_character in narrow_to_wide:
                         cell_length += 1
                         total_width += 1
                     last_measured_character = None
@@ -459,14 +492,20 @@ def _split_text(
                 continue
             if character == "\u200d":
                 if total_width and index < (codepoint_count - 1):
-                    if _can_zwj_join(text[index + 1], pair_regional_indicators):
+                    joined_character = text[index + 1]
+                    if _can_zwj_join(joined_character, pair_regional_indicators):
                         index += 2
+                        last_measured_character = _zwj_vs16_character(
+                            last_measured_character, joined_character, narrow_to_wide
+                        )
+                        last_character_width = 0
                     else:
                         index += 1
+                        last_measured_character = None
                 else:
                     index += 1
+                    last_measured_character = None
                 span_end = index
-                last_measured_character = None
             else:
                 index += 1
                 if last_measured_character:

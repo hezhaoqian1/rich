@@ -11,7 +11,9 @@ import typing
 import pytest
 
 from rich import box
+from rich._emoji_codes import EMOJI
 from rich._unicode_data import load as load_unicode_data
+from rich._unicode_data._versions import VERSIONS as UNICODE_VERSIONS
 from rich.cells import (
     CellTable,
     _cell_len,
@@ -1097,3 +1099,218 @@ def test_narrow_base_rgi_zwj_emojis_remain_two_cells(sequence: str) -> None:
         assert cell_len(left) + cell_len(right) == 2
     assert set_cell_size(sequence, 1) == " "
     assert set_cell_size(sequence, 2) == sequence
+
+
+UNQUALIFIED_NARROW_BASE_ZWJ_EMOJIS: tuple[str, ...] = (
+    "\U0001f575\u200d\u2640\ufe0f",  # Woman Detective unqualified
+    "\U0001f575\u200d\u2642\ufe0f",  # Man Detective unqualified
+    "\u26f9\u200d\u2640\ufe0f",  # Woman Bouncing Ball unqualified
+    "\u26f9\u200d\u2642\ufe0f",  # Man Bouncing Ball unqualified
+    "\U0001f3cb\u200d\u2640\ufe0f",  # Woman Lifting Weights unqualified
+    "\U0001f3cb\u200d\u2642\ufe0f",  # Man Lifting Weights unqualified
+    "\U0001f3cc\u200d\u2640\ufe0f",  # Woman Golfing unqualified
+    "\U0001f3cc\u200d\u2642\ufe0f",  # Man Golfing unqualified
+    "\U0001f441\u200d\U0001f5e8\ufe0f",  # Eye in Speech Bubble unqualified
+    "\U0001f3f3\u200d\u26a7\ufe0f",  # Transgender Flag unqualified
+)
+
+
+@pytest.mark.parametrize("sequence", UNQUALIFIED_NARROW_BASE_ZWJ_EMOJIS)
+def test_unqualified_narrow_base_zwj_emojis_width_and_split_parity(
+    sequence: str,
+) -> None:
+    """All 10 unqualified narrow-base ZWJ emoji sequences measure width 2 with full API parity."""
+    assert cell_len(sequence) == 2
+    assert cached_cell_len(sequence) == 2
+    assert _cell_len(sequence, "17.0.0") == 2
+    # Exercise uncached long-string _cell_len path (len >= 512)
+    long_seq = sequence * 130
+    assert len(long_seq) >= 512
+    assert cell_len(long_seq) == 260
+
+    assert split_graphemes(sequence) == ([(0, len(sequence), 2)], 2)
+    assert split_text(sequence, 1) == (" ", " ")
+    assert _split_text(sequence, 1) == (" ", " ")
+
+    for sample, expected_width in ((sequence, 2), (f"a{sequence}b", 4)):
+        spans, total = split_graphemes(sample)
+        assert total == expected_width
+        assert cell_len(sample) == expected_width
+        _assert_contiguous_spans(sample, spans)
+        for cut in range(-1, expected_width + 2):
+            expected_pair = _expected_split_from_graphemes(sample, cut)
+            left, right = split_text(sample, cut)
+            assert (left, right) == expected_pair
+            assert _split_text(sample, cut) == expected_pair
+            assert cell_len(left) == min(max(0, cut), expected_width)
+            assert cell_len(left) + cell_len(right) == expected_width
+
+    assert set_cell_size(sequence, 0) == ""
+    assert set_cell_size(sequence, 1) == " "
+    assert set_cell_size(sequence, 2) == sequence
+    assert set_cell_size(sequence, 3) == f"{sequence} "
+
+    assert chop_cells(sequence, 1) == [sequence]
+    assert chop_cells(sequence, 2) == [sequence]
+    assert chop_cells(f"{sequence}{sequence}", 2) == [sequence, sequence]
+    assert chop_cells(f"a{sequence}b", 2) == ["a", sequence, "b"]
+    assert chop_cells(f"a{sequence}b", 3) == [f"a{sequence}", "b"]
+
+
+def test_unqualified_narrow_base_zwj_emojis_panel_and_table_alignment() -> None:
+    """Panel and Table borders align identically for unqualified and fully-qualified narrow-base ZWJ emojis."""
+
+    def _render(renderable: Table | Panel, width: int = 40) -> list[str]:
+        con = Console(
+            file=io.StringIO(),
+            width=width,
+            height=40,
+            record=True,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            _environ={},
+        )
+        con.print(renderable)
+        return con.export_text(styles=False).splitlines()
+
+    all_ten = " ".join(UNQUALIFIED_NARROW_BASE_ZWJ_EMOJIS)
+    assert cell_len(all_ten) == 29  # 10 * 2 + 9 spaces
+
+    panel_lines = _render(Panel.fit(all_ten), width=40)
+    assert len(panel_lines) == 3
+    assert [cell_len(line) for line in panel_lines] == [33, 33, 33]
+    assert all_ten in panel_lines[1]
+
+    table = Table(box=box.SQUARE, show_header=True)
+    table.add_column("Unqualified")
+    table.add_column("Qualified")
+    for unq in UNQUALIFIED_NARROW_BASE_ZWJ_EMOJIS:
+        rgi = unq[0] + "\ufe0f" + unq[1:]
+        assert cell_len(unq) == cell_len(rgi) == 2
+        table.add_row(f"{unq} OK", f"{rgi} OK")
+
+    table_lines = _render(table, width=40)
+    assert len(table_lines) == 14  # top + header + sep + 10 rows + bottom
+    line_widths = {cell_len(line) for line in table_lines}
+    assert len(line_widths) == 1
+    # Every data row aligns columns identically for unqualified vs qualified pairs
+    for line in table_lines[3:-1]:
+        assert line.startswith("│") and line.endswith("│")
+        assert cell_len(line) == cell_len(table_lines[0])
+
+
+def test_unqualified_narrow_base_zwj_all_unicode_versions_and_gating() -> None:
+    """All 10 unqualified narrow-base ZWJ sequences maintain 21-version parity while preserving 8.0.0 vs 9.0.0+ gating."""
+    # narrow_to_wide holds all 213 VS16 codepoints across all 21 Unicode tables (4.1.0..17.0.0),
+    # matching direct VS16 and fully-qualified RGI narrow-base ZWJ behavior.
+    for version in UNICODE_VERSIONS:
+        for seq in UNQUALIFIED_NARROW_BASE_ZWJ_EMOJIS:
+            assert _cell_len(seq, version) == 2
+            assert cell_len(seq, version) == 2
+            spans, total = split_graphemes(seq, version)
+            assert (spans, total) == ([(0, len(seq), 2)], 2)
+            for cut in (-1, 0, 1, 2, 3):
+                left, right = _split_text(seq, cut, version)
+                assert (left, right) == _expected_split_from_graphemes(
+                    seq, cut, version
+                )
+                assert _cell_len(left, version) == min(max(0, cut), 2)
+                assert _cell_len(left, version) + _cell_len(right, version) == 2
+            assert set_cell_size(seq, 1, version) == " "
+            assert set_cell_size(seq, 2, version) == seq
+            assert chop_cells(seq, 1, version) == [seq]
+
+    # Narrow-base skin-tone ZWJ sequences MUST remain gated at 8.0.0 (width 1) vs 9.0.0..17.0.0 (width 2),
+    # and 4.1.0 (width 2 = base 1 + unallocated skin tone 1, no widening to 3).
+    skin_tone_zwj_sequences = (
+        "\U0001f575\U0001f3fd\u200d\u2640\ufe0f",  # 🕵🏽‍♀️
+        "\u26f9\U0001f3fd\u200d\u2640\ufe0f",  # ⛹🏽‍♀️
+        "\U0001f3cb\U0001f3fd\u200d\u2642\ufe0f",  # 🏋🏽‍♂️
+        "\U0001f3cc\U0001f3fd\u200d\u2642\ufe0f",  # 🏌🏽‍♂️
+    )
+    for seq in skin_tone_zwj_sequences:
+        assert _cell_len(seq, "8.0.0") == 1
+        assert split_graphemes(seq, "8.0.0") == ([(0, len(seq), 1)], 1)
+        assert _split_text(seq, 1, "8.0.0") == (seq, "")
+
+        assert _cell_len(seq, "4.1.0") == 2
+        assert split_graphemes(seq, "4.1.0") == ([(0, 1, 1), (1, len(seq), 1)], 2)
+        assert _split_text(seq, 1, "4.1.0") == (seq[:1], seq[1:])
+
+        for version in ("9.0.0", "13.0.0", "17.0.0"):
+            assert _cell_len(seq, version) == 2
+            assert split_graphemes(seq, version) == ([(0, len(seq), 2)], 2)
+            assert _split_text(seq, 1, version) == (" ", " ")
+
+    # Wide-base ZWJ + narrow_to_wide + VS16 sequences MUST stay width 1 on 8.0.0 vs width 2 on 9.0.0..17.0.0.
+    wide_base_zwj_vs16_sequences = (
+        "\U0001f468\u200d\u2695\ufe0f",  # 👨‍⚕️
+        "\U0001f3f4\u200d\u2620\ufe0f",  # 🏴‍☠️
+        "\U0001f43b\u200d\u2744\ufe0f",  # 🐻‍❄️
+        "\U0001f642\u200d\u2194\ufe0f",  # 🙂‍↔️
+    )
+    for seq in wide_base_zwj_vs16_sequences:
+        assert _cell_len(seq, "8.0.0") == 1
+        assert split_graphemes(seq, "8.0.0") == ([(0, len(seq), 1)], 1)
+        assert _split_text(seq, 1, "8.0.0") == (seq, "")
+        for version in ("9.0.0", "15.1.0", "17.0.0"):
+            assert _cell_len(seq, version) == 2
+            assert split_graphemes(seq, version) == ([(0, len(seq), 2)], 2)
+            assert _split_text(seq, 1, version) == (" ", " ")
+
+
+@pytest.mark.parametrize(
+    "text,expected_spans,expected_width",
+    [
+        # Non-emoji / ASCII / intervening zero-width / post-ZWJ skin-tone guards stay width 1
+        ("!\u200da\ufe0f", [(0, 4, 1)], 1),
+        ("#\u200dx\ufe0f", [(0, 4, 1)], 1),
+        ("a\u200d\u2764\ufe0f", [(0, 4, 1)], 1),
+        ("\u2764\u200da\ufe0f", [(0, 4, 1)], 1),
+        ("1\u200d2\ufe0f", [(0, 4, 1)], 1),
+        ("1\u200d\u2640\ufe0f", [(0, 4, 1)], 1),
+        ("\U0001f575\u200d1\ufe0f", [(0, 4, 1)], 1),
+        ("\u270c\u200d\u26f9\U0001f3fd", [(0, 4, 1)], 1),
+        ("\U0001f575\u200d\u2640\U0001f3fd", [(0, 4, 1)], 1),
+        ("\U0001f575\u200b\u200d\u2640\ufe0f", [(0, 5, 1)], 1),
+        ("\U0001f575\u200d\u2640\u200b\ufe0f", [(0, 5, 1)], 1),
+        ("\U0001f575\u200d\u2640\ufe0e\ufe0f", [(0, 5, 1)], 1),
+        ("\U0001f575\u200d\u2640", [(0, 3, 1)], 1),
+        # No double-widening to 3 on repeated VS16, trailing skin tone, chained ZWJ, or RI + ZWJ
+        ("\U0001f575\u200d\u2640\ufe0f\ufe0f", [(0, 5, 2)], 2),
+        ("\U0001f575\u200d\u2640\ufe0f\U0001f3fd", [(0, 5, 2)], 2),
+        ("\U0001f575\u200d\u2640\ufe0f\u200d\u2642\ufe0f", [(0, 7, 2)], 2),
+        ("\U0001f575\u200d\u2640\u200d\u2642\ufe0f", [(0, 6, 2)], 2),
+        ("\U0001f1fa\U0001f1f8\u200d\u2640\ufe0f", [(0, 5, 2)], 2),
+        # Leading ZWJ and double ZWJ boundaries
+        ("\u200d\u2640\ufe0f", [(0, 1, 0), (1, 3, 2)], 2),
+        ("\U0001f575\u200d\u200d\u2640\ufe0f", [(0, 3, 1), (3, 5, 2)], 3),
+    ],
+)
+def test_zwj_vs16_edge_cases_guards_and_no_double_widening(
+    text: str,
+    expected_spans: list[tuple[int, int, int]],
+    expected_width: int,
+) -> None:
+    """ZWJ+VS16 widening blocks non-emoji/ASCII/intervening-ZW/skin-tone leakage and never double-widens."""
+    assert cell_len(text) == expected_width
+    assert _cell_len(text, "17.0.0") == expected_width
+    assert split_graphemes(text) == (expected_spans, expected_width)
+
+    for cut in range(-1, expected_width + 2):
+        left, right = _split_text(text, cut)
+        assert (left, right) == _expected_split_from_graphemes(text, cut)
+        assert cell_len(left) == min(max(0, cut), expected_width)
+        assert cell_len(left) + cell_len(right) == expected_width
+
+
+def test_all_rgi_zwj_emojis_in_emoji_catalog_width_two() -> None:
+    """Every ZWJ emoji in rich._emoji_codes.EMOJI measures width 2 with full split parity."""
+    zwj_emojis = sorted({value for value in EMOJI.values() if "\u200d" in value})
+    assert len(zwj_emojis) == 718
+    for seq in zwj_emojis:
+        assert cell_len(seq) == 2
+        assert _cell_len(seq, "17.0.0") == 2
+        assert split_graphemes(seq) == ([(0, len(seq), 2)], 2)
+        assert _split_text(seq, 1) == (" ", " ")
