@@ -617,7 +617,10 @@ class Syntax(JupyterMixin):
         if self.code_width is not None:
             width = self.code_width + self._numbers_column_width + padding + 1
             return Measurement(self._numbers_column_width, width)
-        lines = self.code.splitlines()
+        code = self.code
+        if self.dedent or "\t" in code:
+            _, code = self._process_code(code)
+        lines = code.splitlines()
         width = (
             self._numbers_column_width
             + padding
@@ -830,8 +833,42 @@ class Syntax(JupyterMixin):
         processed_code = (
             textwrap.dedent(processed_code) if self.dedent else processed_code
         )
-        processed_code = processed_code.expandtabs(self.tab_size)
+        processed_code = _expand_tabs(processed_code, self.tab_size)
         return ends_on_nl, processed_code
+
+
+_RE_LINE_BREAK = re.compile(r"(\r\n|\r|\n)")
+
+
+def _expand_tabs(code: str, tab_size: int) -> str:
+    """Expand tabs to spaces using terminal cell widths while preserving line endings."""
+    if "\t" not in code:
+        return code
+    if tab_size <= 0:
+        return code.replace("\t", "")
+
+    chunks = _RE_LINE_BREAK.split(code)
+    for chunk_index in range(0, len(chunks), 2):
+        line = chunks[chunk_index]
+        if "\t" not in line:
+            continue
+        if line.isascii() and line.replace("\t", " ").isprintable():
+            chunks[chunk_index] = line.expandtabs(tab_size)
+            continue
+        parts = line.split("\t")
+        last_part = len(parts) - 1
+        col = 0
+        expanded: list[str] = []
+        for part_index, part in enumerate(parts):
+            if part:
+                expanded.append(part)
+                col += cell_len(part)
+            if part_index < last_part:
+                spaces = tab_size - (col % tab_size)
+                expanded.append(" " * spaces)
+                col += spaces
+        chunks[chunk_index] = "".join(expanded)
+    return "".join(chunks)
 
 
 def _get_code_index_for_syntax_position(

@@ -10,6 +10,8 @@ from rich import box
 from rich.cells import cell_len
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.measure import Measurement
+from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
 
@@ -180,3 +182,126 @@ def test_markdown_fenced_cjk_codeblock_in_table_wraps_cleanly(width: int) -> Non
     body_text = "\n".join(lines[3:-1])
     assert "…" not in body_text
     assert _extract_wide_chars(body_text) == _extract_wide_chars(code)
+
+
+@pytest.mark.parametrize(
+    "code,tab_size,expected_lines,expected_col",
+    [
+        ("中\tx\nab\ty", 4, ["中  x", "ab  y"], 4),
+        ("中文\tx\nabcd\ty", 8, ["中文    x", "abcd    y"], 8),
+        ("👩\u200d🔧\tx\nab\ty", 4, ["👩\u200d🔧  x", "ab  y"], 4),
+        ("e\u0301\tx\na\ty", 4, ["e\u0301   x", "a   y"], 4),
+        ("中\t\tx\nab\t\ty", 4, ["中      x", "ab      y"], 8),
+        ("中文\tx\nabcd\ty", 4, ["中文    x", "abcd    y"], 8),
+    ],
+)
+def test_syntax_cell_aware_tab_expansion_visual_alignment(
+    code: str, tab_size: int, expected_lines: list[str], expected_col: int
+) -> None:
+    """CJK, emoji, combining marks, and consecutive tabs align to identical visual columns."""
+    console = _make_console(width=30)
+    console.print(Syntax(code, "python", tab_size=tab_size, background_color="default"))
+    lines = console.export_text(styles=False).splitlines()
+
+    assert lines == expected_lines
+    assert cell_len(lines[0].split("x")[0]) == expected_col
+    assert cell_len(lines[1].split("y")[0]) == expected_col
+
+    # Default (background-padded) Syntax also aligns both markers to expected_col
+    console_default = _make_console(width=30)
+    console_default.print(Syntax(code, "python", tab_size=tab_size))
+    default_lines = console_default.export_text(styles=False).splitlines()
+    assert [line.rstrip(" ") for line in default_lines] == expected_lines
+    assert cell_len(default_lines[0].split("x")[0]) == expected_col
+    assert cell_len(default_lines[1].split("y")[0]) == expected_col
+
+
+def test_syntax_tab_expansion_preserves_crlf_and_resets_column_on_cr() -> None:
+    """\\r\\n and bare \\r line endings are preserved by _process_code and reset tab column to 0."""
+    # CRLF line endings preserved and both lines align at visual column 4
+    crlf_code = "中\tx\r\n英\ty\r\n"
+    syn_crlf = Syntax(crlf_code, "python", tab_size=4, background_color="default")
+    assert syn_crlf._process_code(crlf_code) == (True, "中  x\r\n英  y\r\n")
+
+    console_crlf = _make_console(width=20)
+    console_crlf.print(syn_crlf)
+    crlf_lines = console_crlf.export_text(styles=False).splitlines()
+    assert crlf_lines == ["中  x", "英  y", ""]
+    assert cell_len(crlf_lines[0].split("x")[0]) == 4
+    assert cell_len(crlf_lines[1].split("y")[0]) == 4
+
+    # CRLF without trailing newline produces exactly two aligned lines
+    crlf_no_trailing = "中\tx\r\n英\ty"
+    syn_crlf2 = Syntax(
+        crlf_no_trailing, "python", tab_size=4, background_color="default"
+    )
+    assert syn_crlf2._process_code(crlf_no_trailing) == (False, "中  x\r\n英  y\n")
+    console_crlf2 = _make_console(width=20)
+    console_crlf2.print(syn_crlf2)
+    assert console_crlf2.export_text(styles=False).splitlines() == ["中  x", "英  y"]
+
+    # Bare CR preserves \\r and resets visual column to 0 for the following segment
+    cr_code = "中\tx\r中\ty"
+    syn_cr = Syntax(cr_code, "python", tab_size=4, background_color="default")
+    assert syn_cr._process_code(cr_code) == (False, "中  x\r中  y\n")
+
+    console_cr = _make_console(width=20)
+    console_cr.print(syn_cr)
+    cr_lines = console_cr.export_text(styles=False).splitlines()
+    assert cr_lines == ["中  x", "中  y"]
+    assert cell_len(cr_lines[0].split("x")[0]) == 4
+    assert cell_len(cr_lines[1].split("y")[0]) == 4
+
+
+def test_syntax_tab_measure_panel_fit_table_dedent_and_edge_options() -> None:
+    """Syntax.__rich_measure__ reflects cell-aware tab expansion and dedent in Panel.fit and Table."""
+    console = _make_console(width=40)
+
+    # 1. CJK + tab measures expanded visual width 5 (was 3 before fix)
+    syn_tab = Syntax("中\tx", "python", tab_size=4)
+    assert syn_tab.__rich_measure__(console, console.options) == Measurement(0, 5)
+
+    # Panel.fit renders "中  x" completely intact with uniform 9-cell borders (no "x" crop)
+    panel_console = _make_console(width=20)
+    panel_console.print(Panel.fit(Syntax("中\tx", "python", tab_size=4)))
+    panel_lines = panel_console.export_text(styles=False).splitlines()
+    assert panel_lines == ["╭───────╮", "│ 中  x │", "╰───────╯"]
+    assert all(cell_len(line) == 9 for line in panel_lines)
+
+    # Nested inside a Table cell renders "中  x" intact with zero ellipsis or cropping
+    table = Table(box=box.SQUARE)
+    table.add_column("C")
+    table.add_row(Syntax("中\tx", "python", tab_size=4))
+    table_console = _make_console(width=20)
+    table_console.print(table)
+    table_lines = table_console.export_text(styles=False).splitlines()
+    assert table_lines == [
+        "┌───────┐",
+        "│ C     │",
+        "├───────┤",
+        "│ 中  x │",
+        "└───────┘",
+    ]
+    assert all(cell_len(line) == 9 for line in table_lines)
+
+    # 2. dedent=True runs before tab expansion (common indent removed, remaining tabs expanded)
+    syn_dedent_flat = Syntax("\tfoo\n\tbar", "python", dedent=True, tab_size=4)
+    assert syn_dedent_flat.__rich_measure__(console, console.options) == Measurement(
+        0, 3
+    )
+    syn_dedent_nested = Syntax("\tfoo\n\t\tbar", "python", dedent=True, tab_size=4)
+    assert syn_dedent_nested.__rich_measure__(console, console.options) == Measurement(
+        0, 7
+    )
+
+    # 3. tab_size=0 strips tabs cleanly and measures width 3
+    syn_zero = Syntax("中\tx", "python", tab_size=0, background_color="default")
+    assert syn_zero._process_code("中\tx") == (False, "中x\n")
+    assert syn_zero.__rich_measure__(console, console.options) == Measurement(0, 3)
+    zero_console = _make_console(width=20)
+    zero_console.print(syn_zero)
+    assert zero_console.export_text(styles=False).splitlines() == ["中x"]
+
+    # 4. Explicit code_width=20 still overrides measured line width (code_width + 1 = 21)
+    syn_fixed = Syntax("中\tx", "python", tab_size=4, code_width=20)
+    assert syn_fixed.__rich_measure__(console, console.options) == Measurement(0, 21)
