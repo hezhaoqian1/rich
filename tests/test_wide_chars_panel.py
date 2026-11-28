@@ -14,6 +14,7 @@ from rich.measure import Measurement
 from rich.padding import PaddingDimensions
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 LONG_CJK_TITLE = "很长的中文标题测试用于验证固定宽度面板不会被撑宽 🚀"
 LONG_CJK_SUBTITLE = "很长的中文副标题测试用于验证底部边框宽度一致 🔥"
@@ -311,3 +312,142 @@ def test_panel_measure_matches_rendered_width_for_non_default_padding(
             assert title in rendered_table
         if subtitle is not None:
             assert subtitle in rendered_table
+
+
+def test_panel_overflow_ignore_on_annotations_or_console_options_never_shatters_borders() -> (
+    None
+):
+    """overflow='ignore' on Text title/subtitle or ConsoleOptions cannot overflow fixed Panel borders."""
+    title_text = Text("中文长标题溢出边框测试🚀", overflow="ignore")
+    subtitle_text = Text("中文长副标题溢出边框测试👍🏽", overflow="ignore")
+
+    # 1. Text(..., overflow="ignore") directly on title and subtitle
+    con_text = _make_console(width=60)
+    panel_text = Panel("OK", title=title_text, subtitle=subtitle_text, width=12)
+    con_text.print(panel_text)
+    lines_text = con_text.export_text(styles=False).splitlines()
+
+    assert len(lines_text) == 3
+    assert [cell_len(line) for line in lines_text] == [12, 12, 12]
+    assert lines_text[0].startswith("╭") and lines_text[0].endswith("╮")
+    assert lines_text[1].startswith("│") and lines_text[1].endswith("│")
+    assert lines_text[2].startswith("╰") and lines_text[2].endswith("╯")
+    # Caller Text instances must not be mutated
+    assert title_text.overflow == "ignore"
+    assert subtitle_text.overflow == "ignore"
+
+    # 2. Inherited overflow="ignore" via console.print(..., overflow="ignore")
+    con_opts = _make_console(width=60)
+    panel_str = Panel(
+        "OK",
+        title="中文长标题溢出边框测试🚀",
+        subtitle="中文长副标题溢出边框测试👍🏽",
+        width=12,
+    )
+    con_opts.print(panel_str, overflow="ignore")
+    lines_opts = con_opts.export_text(styles=False).splitlines()
+
+    assert len(lines_opts) == 3
+    assert [cell_len(line) for line in lines_opts] == [12, 12, 12]
+    assert lines_opts[0].startswith("╭") and lines_opts[0].endswith("╮")
+    assert lines_opts[1].startswith("│") and lines_opts[1].endswith("│")
+    assert lines_opts[2].startswith("╰") and lines_opts[2].endswith("╯")
+
+    # 3. Combined Text(..., overflow="ignore") + console.print(..., overflow="ignore")
+    # Pre-fix, align_text skipped truncation (negative excess_space -> untruncated Text.assemble)
+    # and inherited options.overflow="ignore" shattered borders to 30+ cells wide!
+    con_both = _make_console(width=60)
+    con_both.print(panel_text, overflow="ignore")
+    lines_both = con_both.export_text(styles=False).splitlines()
+
+    assert len(lines_both) == 3
+    assert [cell_len(line) for line in lines_both] == [12, 12, 12]
+    assert lines_both[0].startswith("╭") and lines_both[0].endswith("╮")
+    assert lines_both[1].startswith("│") and lines_both[1].endswith("│")
+    assert lines_both[2].startswith("╰") and lines_both[2].endswith("╯")
+    assert title_text.overflow == "ignore"
+    assert subtitle_text.overflow == "ignore"
+
+
+def test_panel_inherited_and_text_justify_right_preserves_symmetric_border_padding() -> (
+    None
+):
+    """Inherited justify='right' (Table column, console.print, or Text) never jams Panel borders."""
+    # 1. Nested inside a right-aligned Table column
+    con_table = _make_console(width=40)
+    table = Table(box=box.SQUARE)
+    table.add_column("右对齐", justify="right")
+    table.add_row(Panel.fit("OK", title="中文标题", subtitle="中文副标题"))
+    con_table.print(table)
+    table_lines = con_table.export_text(styles=False).splitlines()
+    rendered_table = "\n".join(table_lines)
+
+    assert table_lines
+    assert len({cell_len(line) for line in table_lines}) == 1
+    assert "─ 中文标题 ─" in rendered_table
+    assert "─ 中文副标题 ─" in rendered_table
+    assert "─  中文标题─" not in rendered_table
+    assert "─  中文副标题─" not in rendered_table
+
+    # 2. Direct console.print(..., justify="right") (both title-only and title+subtitle)
+    con_print = _make_console(width=40)
+    con_print.print(
+        Panel.fit("OK", title="中文标题", subtitle="中文副标题"), justify="right"
+    )
+    print_lines = con_print.export_text(styles=False).splitlines()
+
+    assert len(print_lines) == 3
+    assert [cell_len(line) for line in print_lines] == [40, 40, 40]
+    assert [cell_len(line.strip()) for line in print_lines] == [16, 16, 16]
+    assert "─ 中文标题 ─" in print_lines[0]
+    assert "─ 中文副标题 ─" in print_lines[2]
+    assert "─  中文标题─" not in print_lines[0]
+    assert "─  中文副标题─" not in print_lines[2]
+
+    con_title_only = _make_console(width=40)
+    con_title_only.print(Panel.fit("OK", title="中文标题"), justify="right")
+    title_only_lines = con_title_only.export_text(styles=False).splitlines()
+
+    assert len(title_only_lines) == 3
+    assert [cell_len(line) for line in title_only_lines] == [40, 40, 40]
+    assert [cell_len(line.strip()) for line in title_only_lines] == [14, 14, 14]
+    assert "╭─ 中文标题 ─╮" in title_only_lines[0]
+    assert "─  中文标题─" not in title_only_lines[0]
+
+    # 3. Text(..., justify="right") passed directly as title/subtitle
+    title_right = Text("中文标题", justify="right")
+    subtitle_right = Text("中文副标题", justify="right")
+    con_text = _make_console(width=40)
+    con_text.print(Panel.fit("OK", title=title_right, subtitle=subtitle_right))
+    text_lines = con_text.export_text(styles=False).splitlines()
+
+    assert len(text_lines) == 3
+    assert [cell_len(line) for line in text_lines] == [16, 16, 16]
+    assert "─ 中文标题 ─" in text_lines[0]
+    assert "─ 中文副标题 ─" in text_lines[2]
+    assert "─  中文标题─" not in text_lines[0]
+    assert "─  中文副标题─" not in text_lines[2]
+    # Caller Text instances must not be mutated
+    assert title_right.justify == "right"
+    assert subtitle_right.justify == "right"
+
+
+def test_panel_explicit_overflow_ellipsis_on_title_and_subtitle_preserved() -> None:
+    """Explicit Text(..., overflow='ellipsis') on Panel title/subtitle still truncates with ellipsis."""
+    title_ell = Text("超长中文标题显式省略🚀", overflow="ellipsis")
+    subtitle_ell = Text("超长中文副标题显式省略👍🏽", overflow="ellipsis")
+    console = _make_console(width=60)
+    panel = Panel("OK", title=title_ell, subtitle=subtitle_ell, width=14)
+    console.print(panel)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 3
+    assert [cell_len(line) for line in lines] == [14, 14, 14]
+    assert lines[0].startswith("╭") and lines[0].endswith("╮")
+    assert "…" in lines[0]
+    assert "🚀" not in lines[0]
+    assert lines[2].startswith("╰") and lines[2].endswith("╯")
+    assert "…" in lines[2]
+    assert "👍🏽" not in lines[2]
+    assert title_ell.overflow == "ellipsis"
+    assert subtitle_ell.overflow == "ellipsis"

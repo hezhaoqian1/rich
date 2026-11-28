@@ -172,6 +172,9 @@ class Panel(JupyterMixin):
                 Text: New text instance
             """
             text = text.copy()
+            if text.overflow == "ignore":
+                text.overflow = "crop"
+            text.justify = None
             text.truncate(width)
             excess_space = width - cell_len(text.plain)
             if text.style:
@@ -245,7 +248,12 @@ class Panel(JupyterMixin):
                 border_style,
             )
             yield Segment(box.top_left + box.top, border_style)
-            yield from console.render(title_text, child_options.update_width(width - 4))
+            yield from console.render(
+                title_text,
+                child_options.update(
+                    width=width - 4, justify="default", overflow="crop"
+                ),
+            )
             yield Segment(box.top + box.top_right, border_style)
 
         yield new_line
@@ -267,7 +275,10 @@ class Panel(JupyterMixin):
             )
             yield Segment(box.bottom_left + box.bottom, border_style)
             yield from console.render(
-                subtitle_text, child_options.update_width(width - 4)
+                subtitle_text,
+                child_options.update(
+                    width=width - 4, justify="default", overflow="crop"
+                ),
             )
             yield Segment(box.bottom + box.bottom_right, border_style)
 
