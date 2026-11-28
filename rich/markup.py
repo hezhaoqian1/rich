@@ -64,9 +64,8 @@ def escape(
         return f"{backslashes}{backslashes}\\{text}"
 
     markup = _escape(escape_backslashes, markup)
-    if markup.endswith("\\"):
-        if (len(markup) - len(markup.rstrip("\\"))) % 2:
-            return markup + "\\"
+    if markup.endswith("\\") and not markup.endswith("\\\\"):
+        return markup + "\\"
 
     return markup
 

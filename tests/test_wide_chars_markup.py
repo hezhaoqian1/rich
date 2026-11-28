@@ -45,7 +45,7 @@ def test_markup_backslash_redos_linear_time() -> None:
         ("\\" * 20_000 + "[a", "\\" * 20_000 + "[a", "\\" * 19_999 + "[a"),
         ("\\" * 20_000 + "[a\nb", "\\" * 20_000 + "[a\nb", "\\" * 19_999 + "[a\nb"),
         ("\\" * 20_000, "\\" * 20_000, "\\" * 20_000),
-        ("\\" * 20_001, "\\" * 20_002, "\\" * 20_001),
+        ("\\" * 20_001, "\\" * 20_001, "\\" * 20_001),
         ("\\" * 20_000 + "a[1]", "\\" * 20_000 + "a[1]", "\\" * 20_000 + "a[1]"),
     ],
 )
@@ -57,6 +57,7 @@ def test_markup_backslash_redos_additional_variants(
     escaped = escape(payload)
     parsed = list(_parse(payload))
     rendered = render(payload)
+    rendered_escaped = render(escaped)
     elapsed = time.perf_counter() - start
 
     assert elapsed < 0.5
@@ -64,43 +65,79 @@ def test_markup_backslash_redos_additional_variants(
     assert parsed == [(0, payload, None)]
     assert rendered.plain == expected_rendered
     assert rendered.spans == []
+    assert rendered_escaped.plain == expected_rendered
+    assert rendered_escaped.spans == []
 
 
-@pytest.mark.parametrize("k", [1, 3, 5, 7])
-def test_escape_odd_trailing_backslashes_close_tags_cleanly(k: int) -> None:
-    """Odd trailing backslash runs of any length get padded to even so closing tags are not swallowed."""
-    raw = "中文" + "\\" * k
+def test_escape_single_trailing_backslash_closes_tags_cleanly() -> None:
+    """Single trailing backslash rule (issue #2987): only a lone trailing '\\' is doubled so following tags close cleanly."""
+    raw = "中文\\"
     escaped = escape(raw)
-    assert escaped == "中文" + "\\" * (k + 1)
+    assert escaped == "中文\\\\"
+    # Standalone render does not halve backslashes unless immediately before a tag
+    assert render(escaped).plain == "中文\\\\"
+    assert render(escaped).spans == []
 
-    expected_bs = (k + 1) // 2
     rendered = render(f"[red]{escaped}[/red]")
     assert "[/red]" not in rendered.plain
-    assert rendered.plain == "中文" + "\\" * expected_bs
-    assert rendered.spans == [Span(0, 2 + expected_bs, "red")]
+    assert rendered.plain == raw
+    assert rendered.spans == [Span(0, 3, "red")]
 
     with_suffix = render(f"[red]{escaped}[/red]后续")
     assert "[/red]" not in with_suffix.plain
-    assert with_suffix.plain == "中文" + "\\" * expected_bs + "后续"
-    assert with_suffix.spans == [Span(0, 2 + expected_bs, "red")]
+    assert with_suffix.plain == "中文\\后续"
+    assert with_suffix.spans == [Span(0, 3, "red")]
 
     implicit_close = render(f"[red]{escaped}[/]后续")
     assert "[/]" not in implicit_close.plain
-    assert implicit_close.plain == "中文" + "\\" * expected_bs + "后续"
-    assert implicit_close.spans == [Span(0, 2 + expected_bs, "red")]
+    assert implicit_close.plain == "中文\\后续"
+    assert implicit_close.spans == [Span(0, 3, "red")]
 
-    # Odd trailing backslashes before an opening tag must not swallow [bold] (which would raise MarkupError)
     before_open = render(f"{escaped}[bold]后续[/bold]")
     assert "[bold]" not in before_open.plain
-    assert before_open.plain == "中文" + "\\" * expected_bs + "后续"
-    assert before_open.spans == [Span(2 + expected_bs, 2 + expected_bs + 2, "bold")]
+    assert before_open.plain == "中文\\后续"
+    assert before_open.spans == [Span(3, 5, "bold")]
 
-    # Text.markup invokes escape() before emitting span tags; round-tripping must not raise MarkupError
-    text = Text("中文" + "\\" * k + "后续")
-    text.stylize("bold", 2 + k, 2 + k + 2)
+    # Text.markup invokes escape() before emitting span tags; single trailing '\\' round-trips cleanly
+    text = Text("中文\\后续")
+    text.stylize("bold", 3, 5)
     round_tripped = Text.from_markup(text.markup)
-    assert round_tripped.plain == "中文" + "\\" * expected_bs + "后续"
-    assert round_tripped.spans == [Span(2 + expected_bs, 2 + expected_bs + 2, "bold")]
+    assert round_tripped.plain == "中文\\后续"
+    assert round_tripped.spans == [Span(3, 5, "bold")]
+
+
+@pytest.mark.parametrize("k", [1, 2, 3, 4, 5, 7])
+def test_escape_trailing_backslash_standalone_round_trip_parity(k: int) -> None:
+    r"""Trailing backslash parity matches upstream Rich's single-trailing-'\' rule.
+
+    Because render() only halves backslashes immediately before a tag (locked by
+    tests/test_markup.py:test_escape_escape), only a single trailing backslash
+    (endswith("\\") and not endswith("\\\\")) is doubled. Any trailing run of
+    length >= 2 is left untouched so standalone render(escape(s)).plain == s holds
+    for all k >= 2 (both even and odd), across both the no-'[' fast path and the
+    full _parse()/render() loop.
+    """
+    for prefix, expected_prefix in (
+        ("", ""),
+        ("a", "a"),
+        ("C:", "C:"),
+        ("中文", "中文"),
+        ("[1]", "[1]"),
+        ("[bold]中文", r"\[bold]中文"),
+    ):
+        raw = prefix + "\\" * k
+        escaped = escape(raw)
+        standalone = render(escaped)
+        assert standalone.spans == []
+        if k == 1:
+            assert escaped == expected_prefix + "\\\\"
+            assert standalone.plain == prefix + "\\\\"
+            wrapped = render(f"[red]{escaped}[/red]")
+            assert wrapped.plain == raw
+            assert wrapped.spans == [Span(0, len(raw), "red")]
+        else:
+            assert escaped == expected_prefix + "\\" * k
+            assert standalone.plain == raw
 
 
 @pytest.mark.parametrize("k", [2, 4, 6])
@@ -118,37 +155,50 @@ def test_escape_even_trailing_backslashes_not_doubled(k: int) -> None:
 
 
 def test_escape_pure_backslashes_empty_and_tag_with_trailing_backslashes() -> None:
-    """Empty strings, pure backslash runs, Windows paths, and tags followed by odd backslashes follow even parity."""
+    """Empty strings, pure backslash runs, Windows paths, and tags with trailing backslashes follow the single-trailing-'\\' rule."""
     assert escape("") == ""
     assert escape("C:\\") == "C:\\\\"
     assert escape("C:\\\\") == "C:\\\\"
-    assert escape("C:\\\\\\") == "C:\\\\\\\\"
-    assert escape("C:\\\\\\\\\\") == "C:\\\\\\\\\\\\"
+    assert escape("C:\\\\\\") == "C:\\\\\\"
+    assert escape("C:\\\\\\\\\\") == "C:\\\\\\\\\\"
 
-    for k in (1, 3, 5):
-        assert escape("\\" * k) == "\\" * (k + 1)
-    for k in (2, 4, 6):
-        assert escape("\\" * k) == "\\" * k
+    assert escape("\\") == "\\\\"
+    for k in (2, 3, 4, 5, 6, 7):
+        pure = "\\" * k
+        assert escape(pure) == pure
+        assert render(escape(pure)).plain == pure
 
-    mixed = "[bold]中文" + "\\" * 3
-    escaped = escape(mixed)
-    assert escaped == r"\[bold]中文" + "\\" * 4
-    rendered = render(f"[red]{escaped}[/red]x")
-    assert rendered.plain == "[bold]中文\\\\x"
-    assert rendered.spans == [Span(0, 10, "red")]
+    # Single trailing backslash after an escaped tag is doubled so wrapped closing tags still work
+    mixed_single = "[bold]中文\\"
+    escaped_single = escape(mixed_single)
+    assert escaped_single == r"\[bold]中文\\"
+    wrapped_single = render(f"[red]{escaped_single}[/red]x")
+    assert wrapped_single.plain == "[bold]中文\\x"
+    assert wrapped_single.spans == [Span(0, 9, "red")]
+
+    # Odd trailing runs >= 3 after an escaped tag stay untouched and round-trip cleanly standalone
+    mixed_odd = "[bold]中文" + "\\" * 3
+    escaped_odd = escape(mixed_odd)
+    assert escaped_odd == r"\[bold]中文" + "\\" * 3
+    standalone_odd = render(escaped_odd)
+    assert standalone_odd.plain == mixed_odd
+    assert standalone_odd.spans == []
 
 
-def test_escape_custom_escape_callable_preserves_trailing_parity() -> None:
-    """Passing a custom _escape callable preserves the public signature and still enforces trailing backslash parity."""
+def test_escape_custom_escape_callable_preserves_trailing_rule() -> None:
+    """Passing a custom _escape callable preserves the public signature and applies the single-trailing-'\\' rule."""
     seen: list[str] = []
 
     def custom_sub(repl: _ReSubCallable, string: str) -> str:
         seen.append(string)
         return string
 
-    assert escape("x" + "\\" * 3, _escape=custom_sub) == "x" + "\\" * 4
+    assert escape("", _escape=custom_sub) == ""
+    assert escape("\\", _escape=custom_sub) == "\\\\"
+    assert escape("x\\", _escape=custom_sub) == "x\\\\"
     assert escape("x" + "\\" * 2, _escape=custom_sub) == "x" + "\\" * 2
-    assert seen == ["x\\\\\\", "x\\\\"]
+    assert escape("x" + "\\" * 3, _escape=custom_sub) == "x" + "\\" * 3
+    assert seen == ["", "\\", "x\\", "x\\\\", "x\\\\\\"]
 
 
 @pytest.mark.parametrize(
