@@ -3,6 +3,7 @@ import collections
 import dataclasses
 import inspect
 import os
+import re
 import reprlib
 import sys
 from array import array
@@ -27,7 +28,8 @@ from ._loop import loop_last
 from ._pick import pick_bool
 from .abc import RichRenderable
 from .cells import cell_len
-from .highlighter import ReprHighlighter
+from .control import strip_control_codes
+from .highlighter import NullHighlighter, ReprHighlighter
 from .jupyter import JupyterMixin, JupyterRenderable
 from .measure import Measurement
 from .text import Text
@@ -285,18 +287,23 @@ class Pretty(JupyterMixin):
         self.margin = margin
         self.insert_line = insert_line
 
-    def __rich_console__(
-        self, console: "Console", options: "ConsoleOptions"
-    ) -> "RenderResult":
-        pretty_str = pretty_repr(
-            self._object,
-            max_width=options.max_width - self.margin,
-            indent_size=self.indent_size,
-            max_length=self.max_length,
-            max_string=self.max_string,
-            max_depth=self.max_depth,
-            expand_all=self.expand_all,
-        )
+    def _build_pretty_text(
+        self,
+        options: "ConsoleOptions",
+        *,
+        highlight: bool = True,
+        pretty_str: str | None = None,
+    ) -> Text:
+        if pretty_str is None:
+            pretty_str = pretty_repr(
+                self._object,
+                max_width=max(0, options.max_width - self.margin),
+                indent_size=self.indent_size,
+                max_length=self.max_length,
+                max_string=self.max_string,
+                max_depth=self.max_depth,
+                expand_all=self.expand_all,
+            )
         pretty_text = Text.from_ansi(
             pretty_str,
             justify=self.justify or options.justify,
@@ -304,18 +311,24 @@ class Pretty(JupyterMixin):
             no_wrap=pick_bool(self.no_wrap, options.no_wrap),
             style="pretty",
         )
-        pretty_text = (
-            self.highlighter(pretty_text)
-            if pretty_text
-            else Text(
+        if pretty_text:
+            if highlight:
+                pretty_text = self.highlighter(pretty_text)
+        else:
+            pretty_text = Text(
                 f"{type(self._object)}.__repr__ returned empty string",
                 style="dim italic",
             )
-        )
         if self.indent_guides and not options.ascii_only:
             pretty_text = pretty_text.with_indent_guides(
                 self.indent_size, style="repr.indent"
             )
+        return pretty_text
+
+    def __rich_console__(
+        self, console: "Console", options: "ConsoleOptions"
+    ) -> "RenderResult":
+        pretty_text = self._build_pretty_text(options, highlight=True)
         if self.insert_line and "\n" in pretty_text:
             yield ""
         yield pretty_text
@@ -323,19 +336,582 @@ class Pretty(JupyterMixin):
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> "Measurement":
+        highlight = type(self.highlighter) not in (ReprHighlighter, NullHighlighter)
+        use_indent_guides = self.indent_guides and not options.ascii_only
         pretty_str = pretty_repr(
             self._object,
-            max_width=options.max_width,
+            max_width=max(0, options.max_width - self.margin),
             indent_size=self.indent_size,
             max_length=self.max_length,
             max_string=self.max_string,
             max_depth=self.max_depth,
             expand_all=self.expand_all,
         )
-        text_width = (
-            max(cell_len(line) for line in pretty_str.splitlines()) if pretty_str else 0
+        if (
+            not highlight
+            and not use_indent_guides
+            and "\x1b" not in pretty_str
+            and "\r" not in pretty_str
+        ):
+            if (
+                "\x07" in pretty_str
+                or "\x08" in pretty_str
+                or "\x0b" in pretty_str
+                or "\x0c" in pretty_str
+            ):
+                plain = strip_control_codes(pretty_str)
+            else:
+                plain = pretty_str
+            if plain:
+                text_width = _measure_plain_width(plain, tab_size=8)
+            else:
+                fallback = strip_control_codes(
+                    f"{type(self._object)}.__repr__ returned empty string"
+                )
+                text_width = _measure_plain_width(fallback, tab_size=console.tab_size)
+            return Measurement(text_width, text_width)
+        pretty_text = self._build_pretty_text(
+            options, highlight=highlight, pretty_str=pretty_str
         )
+        tab_size = (
+            console.tab_size if pretty_text.tab_size is None else pretty_text.tab_size
+        )
+        text_width = _measure_plain_width(pretty_text.plain, tab_size=tab_size)
         return Measurement(text_width, text_width)
+
+
+_ANSI_NORMAL = 0
+_ANSI_SKIP_NEXT = 1
+_ANSI_ESC = 2
+_ANSI_CSI_PARAM = 3
+_ANSI_CSI_INTERM = 4
+
+_RE_PLAIN_SPECIAL = re.compile(
+    r"[\x07\x08\x09\x0a\x0b\x0c\x0d\x1b\u200d\ufe0f\U0001f3fb-\U0001f3ff]"
+)
+_RE_NON_PRINTABLE_ASCII_OR_NL = re.compile(r"[^\x20-\x7e\n]")
+_RE_CSI_PARAM = re.compile(r"[0-?]*")
+_RE_CSI_INTERM = re.compile(r"[ -/]*")
+_STRIP_WITH_TAB_TRANSLATE: dict[int, None] = {
+    7: None,
+    8: None,
+    9: None,
+    11: None,
+    12: None,
+    13: None,
+}
+
+
+def _measure_plain_line_width(
+    line: str, start_length: int = 0, tab_size: int = 8
+) -> int:
+    """Measure terminal cell width of a single decoded plain line starting at start_length."""
+    if not line:
+        return start_length
+    if "\t" not in line:
+        return start_length + cell_len(line)
+    if tab_size <= 0:
+        return start_length + cell_len(line.replace("\t", ""))
+    cell_position = start_length
+    parts = line.split("\t")
+    for part in parts[:-1]:
+        cell_position += cell_len(part)
+        cell_position += tab_size - (cell_position % tab_size)
+    return cell_position + cell_len(parts[-1])
+
+
+def _measure_plain_width(plain: str, tab_size: int = 8) -> int:
+    """Measure the maximum line width in terminal cells of decoded plain text."""
+    if not plain:
+        return 0
+    if _RE_NON_PRINTABLE_ASCII_OR_NL.search(plain) is None:
+        if "\n" not in plain:
+            return len(plain)
+        return max(map(len, plain.split("\n")))
+    if "\t" not in plain:
+        if "\n" not in plain:
+            return cell_len(plain)
+        return max(map(cell_len, plain.split("\n")))
+    if tab_size <= 0:
+        plain_no_tabs = plain.replace("\t", "")
+        if "\n" not in plain_no_tabs:
+            return cell_len(plain_no_tabs)
+        return max(map(cell_len, plain_no_tabs.split("\n")))
+    max_width = 0
+    for line in plain.split("\n"):
+        width = _measure_plain_line_width(line, 0, tab_size)
+        if width > max_width:
+            max_width = width
+    return max_width
+
+
+def _advance_plain_segment(
+    part: str,
+    width: int,
+    has_visible: bool,
+    last_char: str,
+    pending_zwj: bool,
+) -> tuple[int, bool, str, bool]:
+    """Advance incremental cell-width and grapheme state by a tab-free plain segment."""
+    if not part:
+        return width, has_visible, last_char, pending_zwj
+
+    if not pending_zwj:
+        if part.isascii() and part.isprintable():
+            return width + len(part), True, part[-1], False
+        if (
+            "\u200d" not in part
+            and "\ufe0f" not in part
+            and "\U0001f3fb" not in part
+            and "\U0001f3fc" not in part
+            and "\U0001f3fd" not in part
+            and "\U0001f3fe" not in part
+            and "\U0001f3ff" not in part
+        ):
+            part_width = cell_len(part)
+            if part_width:
+                last = part[-1]
+                new_last = (
+                    last
+                    if (last.isascii() and last.isprintable()) or cell_len(last)
+                    else ""
+                )
+                return width + part_width, True, new_last, False
+            return width, has_visible, "", False
+
+    if pending_zwj:
+        prefix = "\u2764\u200d" if last_char else "a\u200d"
+        prefix_width = 1
+    elif last_char:
+        prefix = last_char
+        prefix_width = (
+            1
+            if last_char.isascii() and last_char.isprintable()
+            else cell_len(last_char)
+        )
+    elif has_visible:
+        prefix = "a"
+        prefix_width = 1
+    else:
+        prefix = ""
+        prefix_width = 0
+
+    combined = f"{prefix}{part}" if prefix else part
+    combined_width = cell_len(combined)
+    new_width = width + (combined_width - prefix_width)
+    if combined_width == 0:
+        return new_width, False, "", False
+
+    last = part[-1]
+    if last == "\u200d":
+        trailing_zwj = len(combined) - len(combined.rstrip("\u200d"))
+        if trailing_zwj & 1:
+            zwj_last = (
+                "\u2764"
+                if trailing_zwj == 1
+                and len(combined) >= 2
+                and not combined[-2].isascii()
+                and cell_len(f"{combined}\u2640\ufe0f") > combined_width
+                else ""
+            )
+            return new_width, True, zwj_last, True
+        return new_width, True, "", False
+
+    if last.isascii() and last.isprintable():
+        last_width = 1
+    else:
+        last_width = cell_len(last)
+    if last_width == 0:
+        return new_width, True, "", False
+    if len(combined) >= 2 and combined[-2] == "\u200d":
+        if cell_len(combined[:-1]) == combined_width:
+            zwj_last = (
+                "\u2764"
+                if not last.isascii() and cell_len(f"{combined}\ufe0f") > combined_width
+                else ""
+            )
+            return new_width, True, zwj_last, False
+    return new_width, True, last, False
+
+
+def _advance_plain_text(
+    text: str,
+    width: int,
+    has_visible: bool,
+    last_char: str,
+    pending_zwj: bool,
+    tab_size: int,
+) -> tuple[int, bool, str, bool]:
+    """Advance incremental width/grapheme state by a plain (ANSI/CR/LF-free) chunk."""
+    if not text:
+        return width, has_visible, last_char, pending_zwj
+    if not pending_zwj and text.isascii() and text.isprintable():
+        return width + len(text), True, text[-1], False
+
+    if tab_size <= 0:
+        if (
+            "\t" in text
+            or "\x07" in text
+            or "\x08" in text
+            or "\x0b" in text
+            or "\x0c" in text
+        ):
+            text = text.translate(_STRIP_WITH_TAB_TRANSLATE)
+        if not text:
+            return width, has_visible, last_char, pending_zwj
+        return _advance_plain_segment(text, width, has_visible, last_char, pending_zwj)
+
+    if "\x07" in text or "\x08" in text or "\x0b" in text or "\x0c" in text:
+        text = strip_control_codes(text)
+    if not text:
+        return width, has_visible, last_char, pending_zwj
+
+    if "\t" not in text:
+        return _advance_plain_segment(text, width, has_visible, last_char, pending_zwj)
+
+    parts = text.split("\t")
+    if parts[0]:
+        width, has_visible, last_char, pending_zwj = _advance_plain_segment(
+            parts[0], width, has_visible, last_char, pending_zwj
+        )
+    for part in parts[1:]:
+        width += tab_size - (width % tab_size)
+        has_visible = False
+        last_char = ""
+        pending_zwj = False
+        if part:
+            width, has_visible, last_char, pending_zwj = _advance_plain_segment(
+                part, width, has_visible, last_char, pending_zwj
+            )
+    return width, has_visible, last_char, pending_zwj
+
+
+class _LineLengthState:
+    """Incremental O(1)-memory ANSI, CR, tab, and grapheme width tracker."""
+
+    __slots__ = (
+        "width",
+        "has_visible",
+        "last_char",
+        "pending_zwj",
+        "ansi_state",
+        "after_paren",
+        "csi_len",
+        "csi_last",
+        "in_osc",
+        "osc_saved",
+        "osc_prev_esc",
+        "tab_size",
+    )
+
+    def __init__(
+        self,
+        width: int,
+        has_visible: bool,
+        last_char: str,
+        pending_zwj: bool,
+        tab_size: int,
+    ) -> None:
+        self.width = width
+        self.has_visible = has_visible
+        self.last_char = last_char
+        self.pending_zwj = pending_zwj
+        self.ansi_state = _ANSI_NORMAL
+        self.after_paren = False
+        self.csi_len = 0
+        self.csi_last = ""
+        self.in_osc = False
+        self.osc_saved: tuple[int, bool, str, bool] = (0, False, "", False)
+        self.osc_prev_esc = False
+        self.tab_size = tab_size
+
+    def reset_line(self) -> None:
+        self.width = 0
+        self.has_visible = False
+        self.last_char = ""
+        self.pending_zwj = False
+        self.ansi_state = _ANSI_NORMAL
+        self.after_paren = False
+        self.csi_len = 0
+        self.csi_last = ""
+        self.in_osc = False
+        self.osc_prev_esc = False
+
+    def finish_line(self, max_length: int) -> bool:
+        if self.ansi_state == _ANSI_CSI_PARAM or self.ansi_state == _ANSI_CSI_INTERM:
+            self.width += self.csi_len
+            self.ansi_state = _ANSI_NORMAL
+        return self.width <= max_length
+
+    def feed_subline(self, subline: str) -> None:
+        if not subline:
+            return
+        pos = 0
+        length = len(subline)
+        if self.in_osc:
+            if self.osc_prev_esc and subline[0] == "\\":
+                self.width, self.has_visible, self.last_char, self.pending_zwj = (
+                    self.osc_saved
+                )
+                self.in_osc = False
+                self.osc_prev_esc = False
+                self.ansi_state = _ANSI_NORMAL
+                self.after_paren = False
+                pos = 1
+            else:
+                st_idx = subline.find("\x1b\\")
+                if st_idx != -1:
+                    self.width, self.has_visible, self.last_char, self.pending_zwj = (
+                        self.osc_saved
+                    )
+                    self.in_osc = False
+                    self.osc_prev_esc = False
+                    self.ansi_state = _ANSI_NORMAL
+                    self.after_paren = False
+                    pos = st_idx + 2
+                else:
+                    self.osc_prev_esc = subline[-1] == "\x1b"
+
+        while pos < length:
+            ansi_state = self.ansi_state
+            if ansi_state == _ANSI_NORMAL:
+                esc_idx = subline.find("\x1b", pos)
+                if esc_idx == -1:
+                    self.width, self.has_visible, self.last_char, self.pending_zwj = (
+                        _advance_plain_text(
+                            subline[pos:] if pos else subline,
+                            self.width,
+                            self.has_visible,
+                            self.last_char,
+                            self.pending_zwj,
+                            self.tab_size,
+                        )
+                    )
+                    return
+                if esc_idx > pos:
+                    self.width, self.has_visible, self.last_char, self.pending_zwj = (
+                        _advance_plain_text(
+                            subline[pos:esc_idx],
+                            self.width,
+                            self.has_visible,
+                            self.last_char,
+                            self.pending_zwj,
+                            self.tab_size,
+                        )
+                    )
+                self.ansi_state = _ANSI_ESC
+                self.after_paren = False
+                pos = esc_idx + 1
+            elif ansi_state == _ANSI_SKIP_NEXT:
+                if subline[pos] == "\x1b":
+                    self.ansi_state = _ANSI_ESC
+                    self.after_paren = True
+                else:
+                    self.ansi_state = _ANSI_NORMAL
+                pos += 1
+            elif ansi_state == _ANSI_ESC:
+                ch = subline[pos]
+                if ch == "[":
+                    self.ansi_state = _ANSI_CSI_PARAM
+                    self.csi_len = 1
+                    self.csi_last = "["
+                    pos += 1
+                elif ch == "]":
+                    self.ansi_state = _ANSI_NORMAL
+                    self.after_paren = False
+                    pos += 1
+                    if not self.in_osc:
+                        st_idx = subline.find("\x1b\\", pos)
+                        if st_idx != -1:
+                            pos = st_idx + 2
+                        else:
+                            self.osc_saved = (
+                                self.width,
+                                self.has_visible,
+                                self.last_char,
+                                self.pending_zwj,
+                            )
+                            self.in_osc = True
+                            self.osc_prev_esc = pos < length and subline[-1] == "\x1b"
+                elif ch == "(":
+                    self.ansi_state = _ANSI_SKIP_NEXT
+                    self.after_paren = False
+                    pos += 1
+                else:
+                    code = ord(ch)
+                    if (
+                        0x30 <= code <= 0x3F
+                        or 0x40 <= code <= 0x5A
+                        or 0x5C <= code <= 0x5F
+                    ):
+                        self.ansi_state = _ANSI_NORMAL
+                        self.after_paren = False
+                        pos += 1
+                    else:
+                        if not self.after_paren:
+                            self.last_char = ""
+                            self.pending_zwj = False
+                        self.ansi_state = _ANSI_NORMAL
+                        self.after_paren = False
+            elif ansi_state == _ANSI_CSI_PARAM:
+                match = _RE_CSI_PARAM.match(subline, pos)
+                assert match is not None
+                end = match.end()
+                if end > pos:
+                    self.csi_len += end - pos
+                    self.csi_last = subline[end - 1]
+                    pos = end
+                if pos < length:
+                    code = ord(subline[pos])
+                    if 0x20 <= code <= 0x2F:
+                        self.ansi_state = _ANSI_CSI_INTERM
+                    elif 0x40 <= code <= 0x7E:
+                        self.ansi_state = _ANSI_NORMAL
+                        self.after_paren = False
+                        pos += 1
+                    else:
+                        self.width += self.csi_len
+                        self.has_visible = True
+                        self.last_char = self.csi_last
+                        self.pending_zwj = False
+                        self.ansi_state = _ANSI_NORMAL
+                        self.after_paren = False
+            else:
+                match = _RE_CSI_INTERM.match(subline, pos)
+                assert match is not None
+                end = match.end()
+                if end > pos:
+                    self.csi_len += end - pos
+                    self.csi_last = subline[end - 1]
+                    pos = end
+                if pos < length:
+                    code = ord(subline[pos])
+                    if 0x40 <= code <= 0x7E:
+                        self.ansi_state = _ANSI_NORMAL
+                        self.after_paren = False
+                        pos += 1
+                    else:
+                        self.width += self.csi_len
+                        self.has_visible = True
+                        self.last_char = self.csi_last
+                        self.pending_zwj = False
+                        self.ansi_state = _ANSI_NORMAL
+                        self.after_paren = False
+
+    def feed_token(self, token: str, max_length: int) -> bool:
+        if self.ansi_state == _ANSI_NORMAL and not self.in_osc and not self.pending_zwj:
+            if token.isascii() and token.isprintable():
+                self.width += len(token)
+                if self.width > max_length:
+                    return False
+                self.has_visible = True
+                self.last_char = token[-1]
+                return True
+            if _RE_PLAIN_SPECIAL.search(token) is None:
+                token_width = cell_len(token)
+                if token_width:
+                    self.width += token_width
+                    if self.width > max_length:
+                        return False
+                    self.has_visible = True
+                    last = token[-1]
+                    self.last_char = (
+                        last
+                        if len(token) == 1
+                        or (last.isascii() and last.isprintable())
+                        or cell_len(last)
+                        else ""
+                    )
+                else:
+                    self.last_char = ""
+                    if self.width > max_length:
+                        return False
+                return True
+
+        if "\n" in token:
+            sublines = token.split("\n")
+            first = sublines[0]
+            if "\r" in first:
+                self.reset_line()
+                first = first.rsplit("\r", 1)[-1]
+            self.feed_subline(first)
+            if not self.finish_line(max_length):
+                return False
+            for middle in sublines[1:-1]:
+                self.reset_line()
+                if "\r" in middle:
+                    middle = middle.rsplit("\r", 1)[-1]
+                self.feed_subline(middle)
+                if not self.finish_line(max_length):
+                    return False
+            self.reset_line()
+            tail = sublines[-1]
+            if "\r" in tail:
+                tail = tail.rsplit("\r", 1)[-1]
+            self.feed_subline(tail)
+        elif "\r" in token:
+            self.reset_line()
+            self.feed_subline(token.rsplit("\r", 1)[-1])
+        else:
+            self.feed_subline(token)
+
+        # Early-exit once a line overflows without buffering for a later token's \r.
+        return self.in_osc or self.width <= max_length
+
+
+def _check_tokens_length(
+    tokens: Iterable[str],
+    start_length: int,
+    max_length: int,
+    tab_size: int = 8,
+) -> bool:
+    """Check whether streamed tokens fit within max_length terminal cells on every line."""
+    width = start_length
+    has_visible = False
+    last_char = ""
+    state: _LineLengthState | None = None
+    _cell_len = cell_len
+    _special_search = _RE_PLAIN_SPECIAL.search
+
+    for token in tokens:
+        if not token:
+            continue
+        if state is None:
+            if token.isascii() and token.isprintable():
+                width += len(token)
+                if width > max_length:
+                    return False
+                has_visible = True
+                last_char = token[-1]
+                continue
+            if _special_search(token) is None:
+                token_width = _cell_len(token)
+                if token_width:
+                    width += token_width
+                    if width > max_length:
+                        return False
+                    has_visible = True
+                    last = token[-1]
+                    last_char = (
+                        last
+                        if len(token) == 1
+                        or (last.isascii() and last.isprintable())
+                        or _cell_len(last)
+                        else ""
+                    )
+                else:
+                    last_char = ""
+                    if width > max_length:
+                        return False
+                continue
+            state = _LineLengthState(width, has_visible, last_char, False, tab_size)
+
+        if not state.feed_token(token, max_length):
+            return False
+
+    if state is None:
+        return width <= max_length
+    return state.finish_line(max_length)
 
 
 def _get_braces_for_defaultdict(_object: defaultdict[Any, Any]) -> tuple[str, str, str]:
@@ -437,12 +1013,7 @@ class Node:
         Returns:
             bool: True if the node can be rendered within max length, otherwise False.
         """
-        total_length = start_length
-        for token in self.iter_tokens():
-            total_length += cell_len(token)
-            if total_length > max_length:
-                return False
-        return True
+        return _check_tokens_length(self.iter_tokens(), start_length, max_length)
 
     def __str__(self) -> str:
         repr_text = "".join(self.iter_tokens())
@@ -492,13 +1063,22 @@ class _Line:
         """Check if the line may be expanded."""
         return bool(self.node is not None and self.node.children)
 
+    def _iter_tokens(self) -> Iterable[str]:
+        """Generate rendered tokens for this line in output order."""
+        if self.whitespace:
+            yield self.whitespace
+        if self.text:
+            yield self.text
+        if self.node is not None:
+            yield from self.node.iter_tokens()
+        if not self.last:
+            rendered_suffix = self.suffix.rstrip()
+            if rendered_suffix:
+                yield rendered_suffix
+
     def check_length(self, max_length: int) -> bool:
         """Check this line fits within a given number of cells."""
-        start_length = (
-            len(self.whitespace) + cell_len(self.text) + cell_len(self.suffix)
-        )
-        assert self.node is not None
-        return self.node.check_length(start_length, max_length)
+        return _check_tokens_length(self._iter_tokens(), 0, max_length)
 
     def expand(self, indent_size: int) -> Iterable["_Line"]:
         """Expand this line by adding children on their own line."""
