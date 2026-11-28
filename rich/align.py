@@ -198,7 +198,7 @@ class Align(JupyterMixin):
                     yield new_line
 
         blank_line = (
-            Segment(f"{' ' * (self.width or options.max_width)}\n", style)
+            Segment(f"{' ' * options.max_width}\n", style)
             if self.pad
             else Segment("\n")
         )

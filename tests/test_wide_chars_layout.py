@@ -9,13 +9,15 @@ from typing import Any
 import pytest
 
 from rich import box
-from rich.align import AlignMethod
+from rich.align import Align, AlignMethod, VerticalAlignMethod
 from rich.cells import cell_len
 from rich.columns import Columns
 from rich.console import Console, JustifyMethod, OverflowMethod
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.rule import Rule
+from rich.segment import Segment
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
@@ -245,3 +247,137 @@ def test_seeded_randomized_mixed_layout_invariants() -> None:
         assert all(cell_len(ln) <= w for ln in tight)
         _assert_rectangular_box(tight, w)
         _assert_no_dangling_marks(tight)
+
+
+@pytest.mark.parametrize("vertical", ["top", "middle", "bottom"])
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+def test_align_vertical_width_less_than_console_uniform_blank_lines(
+    vertical: VerticalAlignMethod, align: AlignMethod
+) -> None:
+    """Vertical Align with width < console.width pads blank lines to full console width with style."""
+    console = Console(
+        file=io.StringIO(),
+        width=24,
+        height=5,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    renderable = Align(
+        "中文测试 🚀",
+        align=align,
+        vertical=vertical,
+        width=12,
+        style="on blue",
+    )
+    seg_lines = list(
+        Segment.split_lines(
+            console.render(renderable, console.options.update_height(5))
+        )
+    )
+
+    assert len(seg_lines) == 5
+    text_lines = ["".join(seg.text for seg in line) for line in seg_lines]
+    assert [cell_len(line) for line in text_lines] == [24, 24, 24, 24, 24]
+    assert [sum(seg.cell_length for seg in line) for line in seg_lines] == [
+        24,
+        24,
+        24,
+        24,
+        24,
+    ]
+
+    expected_content_idx = {"top": 0, "middle": 2, "bottom": 4}[vertical]
+    assert "中文测试 🚀" in text_lines[expected_content_idx]
+
+    blank_indices = [idx for idx in range(5) if idx != expected_content_idx]
+    for idx in blank_indices:
+        assert text_lines[idx] == " " * 24
+        assert seg_lines[idx]
+        assert all(seg.style == Style(bgcolor="blue") for seg in seg_lines[idx])
+
+
+def test_align_vertical_width_greater_than_console_no_overflow() -> None:
+    """Vertical Align with width > console.width clamps blank lines to console width without overflow."""
+    console = Console(
+        file=io.StringIO(),
+        width=20,
+        height=5,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    renderable = Align(
+        "中文测试 🚀",
+        align="center",
+        vertical="middle",
+        width=40,
+        style="on blue",
+    )
+    seg_lines = list(
+        Segment.split_lines(
+            console.render(renderable, console.options.update_height(5))
+        )
+    )
+
+    assert len(seg_lines) == 5
+    text_lines = ["".join(seg.text for seg in line) for line in seg_lines]
+    assert [cell_len(line) for line in text_lines] == [20, 20, 20, 20, 20]
+    assert "中文测试 🚀" in text_lines[2]
+    for idx in (0, 1, 3, 4):
+        assert text_lines[idx] == " " * 20
+        assert all(seg.style == Style(bgcolor="blue") for seg in seg_lines[idx])
+
+    # Also verify via Align(..., height=5) printed directly to Console
+    console.print(
+        Align("中文测试 🚀", align="center", vertical="middle", width=40, height=5)
+    )
+    printed_lines = console.export_text(styles=False).splitlines()
+    assert len(printed_lines) == 5
+    assert [cell_len(line) for line in printed_lines] == [20, 20, 20, 20, 20]
+
+
+def test_align_vertical_pad_false_preserves_empty_blank_lines() -> None:
+    """Align(..., pad=False) emits empty blank lines with no trailing space padding."""
+    console = Console(
+        file=io.StringIO(),
+        width=24,
+        height=5,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    renderable = Align("中文", vertical="middle", width=12, pad=False)
+    seg_lines = list(
+        Segment.split_lines(
+            console.render(renderable, console.options.update_height(5))
+        )
+    )
+    assert len(seg_lines) == 5
+    text_lines = ["".join(seg.text for seg in line) for line in seg_lines]
+    assert text_lines == ["", "", "中文", "", ""]
+    for idx in (0, 1, 3, 4):
+        assert seg_lines[idx] == []
+
+    centered = Align("中文", align="center", vertical="middle", width=12, pad=False)
+    centered_lines = list(
+        Segment.split_lines(console.render(centered, console.options.update_height(5)))
+    )
+    assert len(centered_lines) == 5
+    for idx in (0, 1, 3, 4):
+        assert centered_lines[idx] == []
+    content_text = "".join(seg.text for seg in centered_lines[2])
+    assert content_text.endswith("中文")
+    assert not content_text.endswith(" ")
