@@ -13,6 +13,7 @@ from rich.align import Align, AlignMethod, VerticalAlignMethod
 from rich.cells import cell_len
 from rich.columns import Columns
 from rich.console import Console, JustifyMethod, OverflowMethod
+from rich.measure import Measurement
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.rule import Rule
@@ -20,6 +21,7 @@ from rich.segment import Segment
 from rich.style import Style
 from rich.table import Table
 from rich.text import Text
+from rich.tree import Tree
 
 WIDTHS = (6, 10, 15, 20, 31, 40, 80)
 BOX_LEFT_BORDERS = frozenset("╭╰│┌└┏┗┃┡├")
@@ -381,3 +383,114 @@ def test_align_vertical_pad_false_preserves_empty_blank_lines() -> None:
     content_text = "".join(seg.text for seg in centered_lines[2])
     assert content_text.endswith("中文")
     assert not content_text.endswith(" ")
+
+
+def test_tree_hide_root_long_cjk_measure_panel_fit_and_table() -> None:
+    """Tree(hide_root=True) excludes hidden root width and renders compactly in Panel.fit and Table."""
+    tree = Tree("一个超长的隐藏根节点中文标题🚀", hide_root=True)
+    tree.add("节点甲").add("子节点乙")
+
+    console = _make_console(60)
+    assert tree.__rich_measure__(console, console.options) == Measurement(12, 12)
+
+    tree_lines = _render_lines(tree, 60)
+    assert tree_lines == ["节点甲", "└── 子节点乙"]
+    assert max(cell_len(line) for line in tree_lines) == 12
+
+    panel_lines = _render_lines(Panel.fit(tree), 60)
+    assert panel_lines == [
+        "╭──────────────╮",
+        "│ 节点甲       │",
+        "│ └── 子节点乙 │",
+        "╰──────────────╯",
+    ]
+    assert [cell_len(line) for line in panel_lines] == [16, 16, 16, 16]
+
+    table = Table(box=box.SQUARE)
+    table.add_column("T")
+    table.add_row(tree)
+    table_lines = _render_lines(table, 60)
+    assert table_lines == [
+        "┌──────────────┐",
+        "│ T            │",
+        "├──────────────┤",
+        "│ 节点甲       │",
+        "│ └── 子节点乙 │",
+        "└──────────────┘",
+    ]
+    assert [cell_len(line) for line in table_lines] == [16, 16, 16, 16, 16, 16]
+
+
+def test_tree_hide_root_short_root_has_no_extra_indent_bloat() -> None:
+    """Short hidden root measures children at (level - 1) * 4 without +4 phantom root indent."""
+    tree = Tree("R", hide_root=True)
+    tree.add("节点甲").add("子节点乙")
+
+    console = _make_console(40)
+    assert tree.__rich_measure__(console, console.options) == Measurement(12, 12)
+    lines = _render_lines(tree, 40)
+    assert lines == ["节点甲", "└── 子节点乙"]
+    assert max(cell_len(line) for line in lines) == 12
+
+
+def test_tree_hide_root_empty_and_collapsed_measure_zero() -> None:
+    """Empty or collapsed hidden-root Tree renders nothing and measures Measurement(0, 0)."""
+    console = _make_console(40)
+
+    empty_tree = Tree("一个超长的隐藏根节点中文标题🚀", hide_root=True)
+    assert empty_tree.__rich_measure__(console, console.options) == Measurement(0, 0)
+    console.print(empty_tree)
+    assert console.export_text(styles=False) == ""
+
+    collapsed_tree = Tree(
+        "一个超长的隐藏根节点中文标题🚀", hide_root=True, expanded=False
+    )
+    collapsed_tree.add("节点甲")
+    assert collapsed_tree.__rich_measure__(console, console.options) == Measurement(
+        0, 0
+    )
+    console.print(collapsed_tree)
+    assert console.export_text(styles=False) == ""
+
+
+def test_tree_visible_root_and_nested_hide_root_subtrees_match_rendered_widths() -> (
+    None
+):
+    """hide_root=False, child.hide_root=True, and nested hide_root=True Tree labels match rendered widths."""
+    console = _make_console(60)
+
+    # 1. Standard hide_root=False tree
+    visible_tree = Tree("根节点")
+    visible_tree.add("节点甲").add("子节点乙")
+    visible_lines = _render_lines(visible_tree, 60)
+    assert visible_lines == ["根节点", "└── 节点甲", "    └── 子节点乙"]
+    assert visible_tree.__rich_measure__(console, console.options) == Measurement(
+        16, 16
+    )
+    assert max(cell_len(line) for line in visible_lines) == 16
+
+    # 2. Child node in root.children with child.hide_root=True is STILL rendered at depth=1
+    child_flag_tree = Tree("根")
+    child = child_flag_tree.add("很长的可见子节点标题")
+    child.hide_root = True
+    child.add("叶")
+    child_flag_lines = _render_lines(child_flag_tree, 60)
+    assert child_flag_lines == [
+        "根",
+        "└── 很长的可见子节点标题",
+        "    └── 叶",
+    ]
+    assert child_flag_tree.__rich_measure__(console, console.options) == Measurement(
+        24, 24
+    )
+    assert max(cell_len(line) for line in child_flag_lines) == 24
+
+    # 3. Nested Tree(hide_root=True) passed as a child label excludes its own hidden root
+    nested_tree = Tree("根节点")
+    sub = Tree("一个超长的隐藏嵌套根节点中文标题🚀", hide_root=True)
+    sub.add("子叶")
+    nested_tree.add(sub)
+    nested_lines = _render_lines(nested_tree, 60)
+    assert nested_lines == ["根节点", "└── 子叶"]
+    assert nested_tree.__rich_measure__(console, console.options) == Measurement(8, 8)
+    assert max(cell_len(line) for line in nested_lines) == 8

@@ -182,7 +182,7 @@ class Tree(JupyterMixin):
         minimum = 0
         maximum = 0
         measure = Measurement.get
-        level = 0
+        level = -1 if self.hide_root else 0
         while stack:
             iter_tree = pop()
             try:
@@ -191,10 +191,11 @@ class Tree(JupyterMixin):
                 level -= 1
                 continue
             push(iter_tree)
-            min_measure, max_measure = measure(console, options, tree.label)
-            indent = level * 4
-            minimum = max(min_measure + indent, minimum)
-            maximum = max(max_measure + indent, maximum)
+            if level >= 0:
+                min_measure, max_measure = measure(console, options, tree.label)
+                indent = level * 4
+                minimum = max(min_measure + indent, minimum)
+                maximum = max(max_measure + indent, maximum)
             if tree.expanded and tree.children:
                 push(iter(tree.children))
                 level += 1
