@@ -1116,18 +1116,25 @@ class Table(JupyterMixin):
                     row_style = get_style(self.get_row_style(console, data_index))
                 elif num_row_styles:
                     row_style = resolved_row_styles[data_index % num_row_styles]
-                    if row.style is not None:
+                    if type(row_style) is not Style:
+                        row_style = null_style + row_style
+                        if row.style is not None:
+                            row_style = row_style + get_style(row.style)
+                    elif row.style is not None:
                         row_style = row_style + get_style(row.style)
                     elif row_style.link:
                         row_style = row_style.copy()
                 elif row.style is not None:
                     row_style = get_style(row.style)
-                    if row_style.link:
+                    if type(row_style) is not Style:
+                        row_style = null_style + row_style
+                    elif row_style.link:
                         row_style = row_style.copy()
                 else:
                     row_style = null_style
 
             has_row_style = bool(row_style)
+            row_style_exact = type(row_style) is Style
             max_height = 1
             cells: list[list[list[Segment]]] = []
 
@@ -1147,7 +1154,7 @@ class Table(JupyterMixin):
                     pad_bottom = 0
 
                 is_data_row = not header_row and not footer_row
-                use_default_segs = is_data_row and not has_row_style
+                use_default_segs = is_data_row and not has_row_style and row_style_exact
 
                 row_height = 0
                 cell_styles: list[Style] = []
@@ -1166,7 +1173,12 @@ class Table(JupyterMixin):
 
                     combined_style = (
                         base_style + row_style
-                        if (has_row_style or base_style.link)
+                        if (
+                            has_row_style
+                            or not row_style_exact
+                            or base_style.link
+                            or type(base_style) is not Style
+                        )
                         else base_style
                     )
 
@@ -1175,9 +1187,9 @@ class Table(JupyterMixin):
                     pad_right = spec.pad_right
                     if width < 1:
                         lines: list[list[Segment]] = []
-                    elif combined_style.link and (
-                        pad_left or pad_right or pad_top or pad_bottom
-                    ):
+                    elif (
+                        combined_style.link or type(combined_style) is not Style
+                    ) and (pad_left or pad_right or pad_top or pad_bottom):
                         lines = render_lines(
                             Padding(
                                 renderable,
@@ -1198,8 +1210,11 @@ class Table(JupyterMixin):
                             else []
                         )
 
+                        use_spec_segs = (
+                            use_default_segs and combined_style is base_style
+                        )
                         if lines and (pad_left or pad_right):
-                            if use_default_segs:
+                            if use_spec_segs:
                                 left_seg = spec.left_seg
                                 right_seg = spec.right_seg
                             else:
@@ -1223,7 +1238,7 @@ class Table(JupyterMixin):
                         if pad_top or pad_bottom:
                             blank_line = (
                                 spec.blank_line
-                                if use_default_segs
+                                if use_spec_segs
                                 else [_Segment(spec.width_spaces, combined_style)]
                             )
                             if pad_top:
@@ -1323,7 +1338,10 @@ class Table(JupyterMixin):
 
                 # If the column divider is whitespace also style it with the row background
                 if divider_has_text or (
-                    not has_row_style and not (_divider.style and _divider.style.link)
+                    not has_row_style
+                    and row_style_exact
+                    and not (_divider.style and _divider.style.link)
+                    and (_divider.style is None or type(_divider.style) is Style)
                 ):
                     divider = _divider
                 else:

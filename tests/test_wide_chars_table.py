@@ -820,3 +820,238 @@ def test_table_explicit_text_annotation_ellipsis_and_no_wrap_preserved() -> None
     assert explicit_title.no_wrap is True
     assert explicit_caption.overflow == "ellipsis"
     assert explicit_caption.no_wrap is True
+
+
+class _SlowPathTable(Table):
+    """Table subclass forcing _get_cells + get_row_style slow path as exact oracle."""
+
+    def _get_cells(
+        self, console: Console, column_index: int, column: Column
+    ) -> Iterable[_Cell]:
+        return super()._get_cells(console, column_index, column)
+
+    def get_row_style(self, console: Console, index: int) -> StyleType:
+        return super().get_row_style(console, index)
+
+
+def _render_segments(table: Table, width: int = 30) -> list[Segment]:
+    console = _make_console(width)
+    return list(console.render(table))
+
+
+def test_table_column_style_subclass_add_hook_with_padding() -> None:
+    """LHS Style subclass __add__ on column.style styles content and all padding spaces."""
+
+    class _BgHookStyle(Style):
+        def __add__(self, style: Style | None) -> Style:
+            return Style(bgcolor="red")
+
+    # Truthy Style subclass so `column.style or ""` retains the subclass instance
+    col_style = _BgHookStyle(color="green")
+    assert bool(col_style) is True
+
+    fast = Table(box=box.SQUARE, padding=(1, 1), show_header=False)
+    slow = _SlowPathTable(box=box.SQUARE, padding=(1, 1), show_header=False)
+    for tbl in (fast, slow):
+        tbl.add_column(style=col_style)
+        tbl.add_row("x")
+
+    fast_segs = _render_segments(fast)
+    slow_segs = _render_segments(slow)
+    assert fast_segs == slow_segs
+
+    border_chars = set("┌─┐│└┘\n")
+    interior_segs = [
+        seg for seg in fast_segs if seg.text and not set(seg.text) <= border_chars
+    ]
+    assert [seg.text for seg in interior_segs] == ["   ", " ", "x", " ", "   "]
+    assert all(seg.style == Style(bgcolor="red") for seg in interior_segs)
+
+
+def test_table_row_style_subclass_radd_and_combined_hooks() -> None:
+    """RHS null-like Style subclass __radd__ in row_styles/row.style matches slow-path Table."""
+
+    class _RaddStyle(Style):
+        def __radd__(self, style: Style | None) -> Style:
+            return Style(color="cyan")
+
+    class _SubRowAChained(Style):
+        def __add__(self, style: Style | None) -> Style:
+            if style is not None and style.bold:
+                return Style(color="green", bold=True)
+            return super().__add__(style)
+
+    class _SubRowA(Style):
+        def __radd__(self, style: Style | None) -> Style:
+            return _SubRowAChained()
+
+    class _PersistentNullCellRadd(Style):
+        def __init__(self, *, stage: int = 0) -> None:
+            super().__init__()
+            self._stage = stage
+
+        def __radd__(self, style: Style | None) -> Style:
+            if self._stage == 0:
+                return _PersistentNullCellRadd(stage=1)
+            return Style(color="yellow")
+
+    assert bool(_RaddStyle()) is False
+    assert bool(_SubRowA()) is False
+    assert bool(_PersistentNullCellRadd()) is False
+
+    # Case 1: Table(row_styles=[_RaddStyle()])
+    fast_rs = Table(
+        box=box.SQUARE, padding=(0, 1), show_header=False, row_styles=[_RaddStyle()]
+    )
+    slow_rs = _SlowPathTable(
+        box=box.SQUARE, padding=(0, 1), show_header=False, row_styles=[_RaddStyle()]
+    )
+    for tbl in (fast_rs, slow_rs):
+        tbl.add_column()
+        tbl.add_row("x")
+    fast_rs_segs = _render_segments(fast_rs)
+    assert fast_rs_segs == _render_segments(slow_rs)
+    assert any(
+        seg.text == "x" and seg.style == Style(color="cyan") for seg in fast_rs_segs
+    )
+
+    # Case 2: table.add_row("x", style=_RaddStyle())
+    fast_row = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+    slow_row = _SlowPathTable(box=box.SQUARE, padding=(0, 1), show_header=False)
+    for tbl in (fast_row, slow_row):
+        tbl.add_column()
+        tbl.add_row("x", style=_RaddStyle())
+    fast_row_segs = _render_segments(fast_row)
+    assert fast_row_segs == _render_segments(slow_row)
+    assert any(
+        seg.text == "x" and seg.style == Style(color="cyan") for seg in fast_row_segs
+    )
+
+    # Case 3: Combined row_styles=[_SubRowA()] + row.style=Style(bold=True)
+    fast_comb = Table(
+        box=box.SQUARE, padding=(0, 1), show_header=False, row_styles=[_SubRowA()]
+    )
+    slow_comb = _SlowPathTable(
+        box=box.SQUARE, padding=(0, 1), show_header=False, row_styles=[_SubRowA()]
+    )
+    for tbl in (fast_comb, slow_comb):
+        tbl.add_column()
+        tbl.add_row("x", style=Style(bold=True))
+    fast_comb_segs = _render_segments(fast_comb)
+    assert fast_comb_segs == _render_segments(slow_comb)
+    assert any(
+        seg.text == "x" and seg.style == Style(color="green", bold=True)
+        for seg in fast_comb_segs
+    )
+
+    # Case 4: Row style stays null-like subclass after get_row_style, hooking base_style + row_style
+    fast_null_rhs = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+    slow_null_rhs = _SlowPathTable(box=box.SQUARE, padding=(0, 1), show_header=False)
+    for tbl in (fast_null_rhs, slow_null_rhs):
+        tbl.add_column()
+        tbl.add_row("x", style=_PersistentNullCellRadd())
+    fast_null_rhs_segs = _render_segments(fast_null_rhs)
+    assert fast_null_rhs_segs == _render_segments(slow_null_rhs)
+    assert any(
+        seg.text == "x" and seg.style == Style(color="yellow")
+        for seg in fast_null_rhs_segs
+    )
+
+
+def test_table_whitespace_divider_style_subclass_row_and_border_hooks() -> None:
+    """box.SIMPLE whitespace divider honors Style subclass row_style and border_style hooks."""
+
+    class _NullBgRowStyle(Style):
+        @property
+        def background_style(self) -> Style:
+            return Style(bgcolor="yellow")
+
+        def __radd__(self, style: Style | None) -> Style:
+            return self
+
+    class _DividerRaddBorderStyle(Style):
+        def __init__(self, *, stage: int = 0) -> None:
+            # Truthy so `self.border_style or ""` retains the subclass instance
+            super().__init__(color="white")
+            self._stage = stage
+
+        def __radd__(self, style: Style | None) -> Style:
+            if self._stage == 0:
+                return _DividerRaddBorderStyle(stage=1)
+            return Style(bgcolor="magenta")
+
+    assert bool(_NullBgRowStyle()) is False
+    assert bool(_DividerRaddBorderStyle()) is True
+
+    def _divider_between_a_and_b(segs: list[Segment]) -> Segment:
+        for idx in range(1, len(segs) - 1):
+            if segs[idx - 1].text == "a" and segs[idx + 1].text == "b":
+                return segs[idx]
+        raise AssertionError(f"Divider between 'a' and 'b' not found in {segs!r}")
+
+    # Subcase A: null-like Style subclass row_style overriding background_style
+    fast_row_bg = Table(
+        box=box.SIMPLE,
+        padding=(0, 0),
+        show_header=False,
+        row_styles=[_NullBgRowStyle()],
+    )
+    slow_row_bg = _SlowPathTable(
+        box=box.SIMPLE,
+        padding=(0, 0),
+        show_header=False,
+        row_styles=[_NullBgRowStyle()],
+    )
+    for tbl in (fast_row_bg, slow_row_bg):
+        tbl.add_column()
+        tbl.add_column()
+        tbl.add_row("a", "b")
+    segs_a = _render_segments(fast_row_bg)
+    assert segs_a == _render_segments(slow_row_bg)
+    assert _divider_between_a_and_b(segs_a) == Segment(" ", Style(bgcolor="yellow"))
+
+    # Subcase B: Style subclass border_style hooking row_style.background_style + _divider.style
+    fast_border = Table(
+        box=box.SIMPLE,
+        padding=(0, 0),
+        show_header=False,
+        border_style=_DividerRaddBorderStyle(),
+    )
+    slow_border = _SlowPathTable(
+        box=box.SIMPLE,
+        padding=(0, 0),
+        show_header=False,
+        border_style=_DividerRaddBorderStyle(),
+    )
+    for tbl in (fast_border, slow_border):
+        tbl.add_column()
+        tbl.add_column()
+        tbl.add_row("a", "b")
+    segs_b = _render_segments(fast_border)
+    assert segs_b == _render_segments(slow_border)
+    assert _divider_between_a_and_b(segs_b) == Segment(" ", Style(bgcolor="magenta"))
+
+    # Subcase C: null-like Style subclass row_style combined with colored border_style
+    fast_both = Table(
+        box=box.SIMPLE,
+        padding=(0, 0),
+        show_header=False,
+        row_styles=[_NullBgRowStyle()],
+        border_style=Style(color="cyan"),
+    )
+    slow_both = _SlowPathTable(
+        box=box.SIMPLE,
+        padding=(0, 0),
+        show_header=False,
+        row_styles=[_NullBgRowStyle()],
+        border_style=Style(color="cyan"),
+    )
+    for tbl in (fast_both, slow_both):
+        tbl.add_column()
+        tbl.add_column()
+        tbl.add_row("a", "b")
+    segs_c = _render_segments(fast_both)
+    assert segs_c == _render_segments(slow_both)
+    assert _divider_between_a_and_b(segs_c) == Segment(
+        " ", Style(color="cyan", bgcolor="yellow")
+    )
