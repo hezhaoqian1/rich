@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 
 import pytest
@@ -127,3 +128,58 @@ def test_rule_does_not_mutate_text_title_newlines_or_tabs() -> None:
     assert "\t" not in lines[0]
     assert title.plain == raw_title
     assert title.spans == orig_spans
+
+
+@pytest.mark.parametrize("characters", ["─", "中", "🔥"])
+def test_rule_untitled_honors_ascii_only_options(characters: str) -> None:
+    """Untitled Rule with non-ASCII characters falls back to '-' under encoding='ascii'."""
+    console = _make_console(width=10)
+    ascii_options = dataclasses.replace(console.options, encoding="ascii", max_width=10)
+    assert ascii_options.ascii_only is True
+
+    rule = Rule(characters=characters)
+    rendered = "".join(seg.text for seg in console.render(rule, ascii_options))
+    lines = rendered.splitlines()
+    assert lines == ["----------"]
+    assert len(lines[0]) == 10
+    assert lines[0].isascii()
+
+    # ASCII characters remain intact under ascii_only=True
+    ascii_rule = Rule(characters="=")
+    ascii_rendered = "".join(
+        seg.text for seg in console.render(ascii_rule, ascii_options)
+    )
+    assert ascii_rendered.splitlines() == ["=========="]
+
+
+@pytest.mark.parametrize(
+    "align,width",
+    [
+        ("center", 4),
+        ("left", 2),
+        ("right", 2),
+    ],
+)
+def test_rule_narrow_fallback_honors_ascii_only_options(
+    align: AlignMethod, width: int
+) -> None:
+    """Titled Rule falling back to a plain rule line when truncate_width <= 0 honors ascii_only."""
+    console = _make_console(width=width)
+    ascii_options = dataclasses.replace(
+        console.options, encoding="ascii", max_width=width
+    )
+    assert ascii_options.ascii_only is True
+
+    rule = Rule("中文标题", characters="中", align=align)
+    rendered = "".join(seg.text for seg in console.render(rule, ascii_options))
+    lines = rendered.splitlines()
+    assert lines == ["-" * width]
+    assert len(lines[0]) == width
+    assert lines[0].isascii()
+
+
+def test_rule_line_backward_compatible_two_arg_call() -> None:
+    """Direct Rule._rule_line(chars_len, width) 2-arg call stays backward compatible."""
+    rule_line = Rule(characters="=")._rule_line(1, 5)
+    assert rule_line.plain == "====="
+    assert cell_len(rule_line.plain) == 5
