@@ -636,12 +636,12 @@ class Text(JupyterMixin):
             if named_groups:
                 for group_index, group_style in named_groups:
                     start, end = get_span(group_index)
-                    if start < end:
+                    if start != -1 and end > start:
                         append_span(_Span(start, end, group_style))
             elif named_groups is None:
-                for name in match.groupdict():
+                for name in match.groupdict().keys():
                     start, end = get_span(name)
-                    if start < end:
+                    if start != -1 and end > start:
                         append_span(_Span(start, end, f"{style_prefix}{name}"))
         return count
 

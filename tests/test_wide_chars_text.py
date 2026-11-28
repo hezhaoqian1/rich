@@ -8,6 +8,7 @@ from typing import Iterator, cast
 
 import pytest
 
+import rich.text as rich_text
 from rich import box
 from rich._wrap import divide_line
 from rich.align import AlignMethod
@@ -722,6 +723,349 @@ def test_highlight_regex_zero_named_group_count_callable_style_and_empty_groups(
         Span(0, 3, "letter"),
         Span(4, 6, "maybe"),
         Span(6, 9, "letter"),
+    ]
+
+
+class _UnmatchedSentinelDuckMatch:
+    """Duck-typed match returning caller-specified (start, end) spans per group."""
+
+    def __init__(
+        self,
+        group_spans: dict[str, tuple[int, int]],
+        whole_span: tuple[int, int],
+    ) -> None:
+        self._group_spans = group_spans
+        self._ordered_spans = tuple(group_spans.values())
+        self._whole_span = whole_span
+
+    def span(self, group: int | str = 0) -> tuple[int, int]:
+        if isinstance(group, str):
+            return self._group_spans[group]
+        if group == 0:
+            return self._whole_span
+        return self._ordered_spans[group - 1]
+
+    def groupdict(self) -> dict[str, str | None]:
+        return {
+            name: None if start == -1 else ""
+            for name, (start, _end) in self._group_spans.items()
+        }
+
+
+class _UnmatchedSentinelDuckRegex:
+    """Duck-typed regex WITHOUT .groupindex returning synthetic group spans."""
+
+    def __init__(
+        self,
+        group_spans: dict[str, tuple[int, int]],
+        whole_span: tuple[int, int] = (0, 5),
+    ) -> None:
+        self._group_spans = group_spans
+        self._whole_span = whole_span
+
+    def finditer(self, string: str) -> Iterator[_UnmatchedSentinelDuckMatch]:
+        if string:
+            yield _UnmatchedSentinelDuckMatch(self._group_spans, self._whole_span)
+
+
+class _UnmatchedSentinelDuckRegexWithGroupindex(_UnmatchedSentinelDuckRegex):
+    """Duck-typed regex WITH .groupindex returning synthetic group spans."""
+
+    @property
+    def groupindex(self) -> dict[str, int]:
+        return {name: idx for idx, name in enumerate(self._group_spans, 1)}
+
+
+@pytest.mark.parametrize("unmatched_span", [(-1, 0), (-1, 2), (-1, -1)])
+@pytest.mark.parametrize("has_groupindex", [False, True])
+@pytest.mark.parametrize("group_name", ["red", "opt"])
+def test_highlight_regex_duck_typed_unmatched_negative_one_sentinel_ignored(
+    unmatched_span: tuple[int, int],
+    has_groupindex: bool,
+    group_name: str,
+) -> None:
+    """Duck-typed regexes returning (-1, 0), (-1, 2), or (-1, -1) emit no spans or corrupted segments."""
+    cls: type[_UnmatchedSentinelDuckRegex] = (
+        _UnmatchedSentinelDuckRegexWithGroupindex
+        if has_groupindex
+        else _UnmatchedSentinelDuckRegex
+    )
+    duck = cls({group_name: unmatched_span}, whole_span=(0, 5))
+    assert hasattr(duck, "groupindex") is has_groupindex
+
+    console = _make_console(width=20)
+    text = Text("hello")
+    count = text.highlight_regex(cast("re.Pattern[str]", duck))
+    assert count == 1
+    assert text.spans == []
+    assert list(text.render(console)) == [Segment("hello")]
+
+
+@pytest.mark.parametrize("has_groupindex", [False, True])
+def test_highlight_regex_duck_typed_unmatched_sentinel_mixed_with_valid_groups(
+    has_groupindex: bool,
+) -> None:
+    """Unmatched (-1, end) groups are skipped while valid sibling groups render cleanly."""
+    cls: type[_UnmatchedSentinelDuckRegex] = (
+        _UnmatchedSentinelDuckRegexWithGroupindex
+        if has_groupindex
+        else _UnmatchedSentinelDuckRegex
+    )
+    console = _make_console(width=20)
+
+    duck = cls(
+        {
+            "unmatched_zero": (-1, 0),
+            "unmatched_pos": (-1, 2),
+            "unmatched_neg": (-1, -1),
+            "empty": (2, 2),
+            "inverted": (4, 2),
+            "bold": (1, 4),
+        },
+        whole_span=(0, 5),
+    )
+    text = Text("hello")
+    assert text.highlight_regex(cast("re.Pattern[str]", duck)) == 1
+    assert text.spans == [Span(1, 4, "bold")]
+    assert list(text.render(console)) == [
+        Segment("h", Style.null()),
+        Segment("ell", Style(bold=True)),
+        Segment("o", Style.null()),
+    ]
+
+    cjk_duck = cls(
+        {"red": (-1, 2), "cyan": (-1, 0), "bold": (2, 4)},
+        whole_span=(0, 4),
+    )
+    cjk_text = Text("你好世界")
+    assert cjk_text.highlight_regex(cast("re.Pattern[str]", cjk_duck)) == 1
+    assert cjk_text.spans == [Span(2, 4, "bold")]
+    assert list(cjk_text.render(console)) == [
+        Segment("你好", Style.null()),
+        Segment("世界", Style(bold=True)),
+    ]
+
+
+class _KeysOnlyGroupDict:
+    """Minimal mapping-like object implementing only .keys() (matching main's contract)."""
+
+    def __init__(self, names: tuple[str, ...]) -> None:
+        self._names = names
+
+    def keys(self) -> tuple[str, ...]:
+        return self._names
+
+
+class _EmptyIterKeysGroupDict(_KeysOnlyGroupDict):
+    """MagicMock-like object whose .keys() yields group names while __iter__ yields nothing."""
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(())
+
+
+class _KeysOnlyDuckMatch:
+    """Duck-typed match whose groupdict() exposes .keys() as called by upstream main."""
+
+    def __init__(
+        self,
+        group_spans: dict[str, tuple[int, int]],
+        whole_span: tuple[int, int],
+        *,
+        empty_iter: bool = False,
+    ) -> None:
+        self._group_spans = group_spans
+        self._whole_span = whole_span
+        self._empty_iter = empty_iter
+
+    def span(self, group: int | str = 0) -> tuple[int, int]:
+        if isinstance(group, str):
+            return self._group_spans[group]
+        return self._whole_span
+
+    def groupdict(self) -> _KeysOnlyGroupDict:
+        names = tuple(self._group_spans.keys())
+        if self._empty_iter:
+            return _EmptyIterKeysGroupDict(names)
+        return _KeysOnlyGroupDict(names)
+
+
+class _MultiMatchDuckRegex:
+    """Duck-typed regex yielding an explicit sequence of synthetic matches (even on empty text)."""
+
+    def __init__(
+        self,
+        matches: tuple[_UnmatchedSentinelDuckMatch | _KeysOnlyDuckMatch, ...],
+    ) -> None:
+        self._matches = matches
+
+    def finditer(
+        self, string: str
+    ) -> Iterator[_UnmatchedSentinelDuckMatch | _KeysOnlyDuckMatch]:
+        del string
+        yield from self._matches
+
+
+@pytest.mark.parametrize("empty_iter", [False, True])
+def test_highlight_regex_duck_typed_groupdict_keys_contract(empty_iter: bool) -> None:
+    """Duck-typed fallback iterates match.groupdict().keys() (matching main) and skips (-1, end)."""
+    match = _KeysOnlyDuckMatch(
+        {"unmatched_zero": (-1, 0), "unmatched_pos": (-1, 2), "bold": (1, 4)},
+        whole_span=(0, 5),
+        empty_iter=empty_iter,
+    )
+    duck = _MultiMatchDuckRegex((match,))
+    console = _make_console(width=20)
+
+    text = Text("hello")
+    assert text.highlight_regex(cast("re.Pattern[str]", duck)) == 1
+    assert text.spans == [Span(1, 4, "bold")]
+    assert list(text.render(console)) == [
+        Segment("h", Style.null()),
+        Segment("ell", Style(bold=True)),
+        Segment("o", Style.null()),
+    ]
+
+    prefixed = Text("hello")
+    assert (
+        prefixed.highlight_regex(cast("re.Pattern[str]", duck), style_prefix="m.") == 1
+    )
+    assert prefixed.spans == [Span(1, 4, "m.bold")]
+
+
+@pytest.mark.parametrize(
+    ("raw_span", "expected_emitted"),
+    [
+        ((-1, -1), False),
+        ((-1, 0), False),
+        ((-1, 2), False),
+        ((-2, 2), True),
+        ((0, 0), False),
+        ((0, 2), True),
+        ((3, 1), False),
+    ],
+)
+@pytest.mark.parametrize("path", ["duck_no_groupindex", "duck_groupindex", "compiled"])
+def test_highlight_regex_sentinel_main_parity_all_branches(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_span: tuple[int, int],
+    expected_emitted: bool,
+    path: str,
+) -> None:
+    """Both compiled named_groups fast path and duck-typed fallback match main's start != -1 and end > start."""
+    console = _make_console(width=20)
+    text = Text("hello")
+
+    if path == "duck_no_groupindex":
+        duck: _UnmatchedSentinelDuckRegex = _UnmatchedSentinelDuckRegex(
+            {"red": raw_span}, whole_span=(0, 5)
+        )
+        count = text.highlight_regex(cast("re.Pattern[str]", duck), style_prefix="p.")
+    elif path == "duck_groupindex":
+        duck = _UnmatchedSentinelDuckRegexWithGroupindex(
+            {"red": raw_span}, whole_span=(0, 5)
+        )
+        count = text.highlight_regex(cast("re.Pattern[str]", duck), style_prefix="p.")
+    else:
+
+        class _ProxyReModule:
+            Pattern = _UnmatchedSentinelDuckRegexWithGroupindex
+            compile = staticmethod(re.compile)
+
+        duck = _UnmatchedSentinelDuckRegexWithGroupindex(
+            {"red": raw_span}, whole_span=(0, 5)
+        )
+        _compile_named_groups.cache_clear()
+        monkeypatch.setattr(rich_text, "re", _ProxyReModule)
+        try:
+            count = text.highlight_regex(
+                cast("re.Pattern[str]", duck), style_prefix="p."
+            )
+            assert _compile_named_groups.cache_info().currsize == 1
+        finally:
+            _compile_named_groups.cache_clear()
+
+    assert count == 1
+    expected_spans = (
+        [Span(raw_span[0], raw_span[1], "p.red")] if expected_emitted else []
+    )
+    assert text.spans == expected_spans
+    if not expected_emitted:
+        assert list(text.render(console)) == [Segment("hello")]
+
+
+@pytest.mark.parametrize("has_groupindex", [False, True])
+def test_highlight_regex_duck_typed_unmatched_sentinel_with_style_prefix_empty_and_multi_match(
+    has_groupindex: bool,
+) -> None:
+    """Unmatched (-1, end) groups work cleanly with style, callable style, style_prefix, empty text, and multi-match."""
+    cls: type[_UnmatchedSentinelDuckRegex] = (
+        _UnmatchedSentinelDuckRegexWithGroupindex
+        if has_groupindex
+        else _UnmatchedSentinelDuckRegex
+    )
+    console = _make_console(width=20)
+
+    # 1. Whole-match StyleType + style_prefix + unmatched (-1, 0) / (-1, 2) + valid group
+    duck = cls(
+        {"opt0": (-1, 0), "opt2": (-1, 2), "word": (1, 4)},
+        whole_span=(0, 5),
+    )
+    t_style = Text("hello")
+    assert (
+        t_style.highlight_regex(
+            cast("re.Pattern[str]", duck),
+            style="underline",
+            style_prefix="repr.",
+        )
+        == 1
+    )
+    assert t_style.spans == [Span(0, 5, "underline"), Span(1, 4, "repr.word")]
+
+    # 2. Callable style + style_prefix + unmatched (-1, 0) / (-1, 2)
+    seen: list[str] = []
+
+    def whole_style(matched: str) -> Style | None:
+        seen.append(matched)
+        return Style(color="green") if matched == "hello" else None
+
+    t_call = Text("hello")
+    assert (
+        t_call.highlight_regex(
+            cast("re.Pattern[str]", duck),
+            style=whole_style,
+            style_prefix="repr.",
+        )
+        == 1
+    )
+    assert seen == ["hello"]
+    assert t_call.spans == [Span(0, 5, Style(color="green")), Span(1, 4, "repr.word")]
+
+    # 3. Empty Text("") with duck match returning (-1, 0) and (-1, 2)
+    empty_duck = _MultiMatchDuckRegex(
+        (_UnmatchedSentinelDuckMatch({"a": (-1, 0), "b": (-1, 2)}, whole_span=(0, 0)),)
+    )
+    t_empty = Text("")
+    assert t_empty.highlight_regex(cast("re.Pattern[str]", empty_duck)) == 1
+    assert t_empty.spans == []
+    assert list(t_empty.render(console)) == [Segment("")]
+
+    # 4. Multi-match finditer: match 1 has only unmatched (-1, end), match 2 has valid span
+    multi_duck = _MultiMatchDuckRegex(
+        (
+            _UnmatchedSentinelDuckMatch(
+                {"a": (-1, 0), "b": (-1, 2)}, whole_span=(0, 2)
+            ),
+            _UnmatchedSentinelDuckMatch(
+                {"a": (-1, 2), "bold": (3, 5)}, whole_span=(3, 5)
+            ),
+        )
+    )
+    t_multi = Text("hello")
+    assert t_multi.highlight_regex(cast("re.Pattern[str]", multi_duck)) == 2
+    assert t_multi.spans == [Span(3, 5, "bold")]
+    assert list(t_multi.render(console)) == [
+        Segment("hel", Style.null()),
+        Segment("lo", Style(bold=True)),
     ]
 
 
