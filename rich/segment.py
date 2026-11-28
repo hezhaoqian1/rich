@@ -1,10 +1,10 @@
-import os
 from enum import IntEnum
 from functools import lru_cache
 from itertools import filterfalse
 from operator import attrgetter
 from typing import TYPE_CHECKING, Iterable, NamedTuple, Sequence
 
+from ._unicode_data import _resolve_version
 from .cells import (
     _is_single_cell_widths,
     _split_text,
@@ -115,7 +115,7 @@ class Segment(NamedTuple):
             return cls("", style), segment
         if control is not None:
             return segment, cls("", style)
-        unicode_version = os.environ.get("UNICODE_VERSION", "latest")
+        unicode_version = _resolve_version("auto")
         left, right = (
             _split_text_cached(text, cut, unicode_version)
             if len(text) < 512

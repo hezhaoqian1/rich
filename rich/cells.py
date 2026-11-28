@@ -2,9 +2,27 @@ from __future__ import annotations
 
 from functools import lru_cache
 from itertools import repeat
-from typing import Callable, NamedTuple, Sequence
+from typing import TYPE_CHECKING, Callable, NamedTuple, Sequence
 
-from rich._unicode_data import load as load_cell_table
+from rich._unicode_data import _load as _load_cell_table
+from rich._unicode_data import _resolve_version as _resolve_unicode_version
+
+if TYPE_CHECKING:
+    from functools import _CacheInfo, _CacheParameters
+    from typing import Protocol
+
+    class _CachedCharacterCellSize(Protocol):
+        def __call__(self, character: str, unicode_version: str = "auto") -> int: ...
+        def cache_info(self) -> _CacheInfo: ...
+        def cache_clear(self) -> None: ...
+        def cache_parameters(self) -> _CacheParameters: ...
+
+    class _CachedCellLen(Protocol):
+        def __call__(self, text: str, unicode_version: str = "auto") -> int: ...
+        def cache_info(self) -> _CacheInfo: ...
+        def cache_clear(self) -> None: ...
+        def cache_parameters(self) -> _CacheParameters: ...
+
 
 CellSpan = tuple[int, int, int]
 
@@ -80,20 +98,11 @@ class CellTable(NamedTuple):
 
 
 @lru_cache(maxsize=4096)
-def get_character_cell_size(character: str, unicode_version: str = "auto") -> int:
-    """Get the cell size of a character.
-
-    Args:
-        character (str): A single character.
-        unicode_version: Unicode version, `"auto"` to auto detect, `"latest"` for the latest unicode version.
-
-    Returns:
-        int: Number of cells (0, 1 or 2) occupied by that character.
-    """
+def _get_character_cell_size(character: str, unicode_version: str) -> int:
     codepoint = ord(character)
     if codepoint < 32 or 0x07F <= codepoint < 0x0A0:
         return 0
-    table = load_cell_table(unicode_version).widths
+    table = _load_cell_table(unicode_version).widths
 
     last_entry = table[-1]
     if codepoint > last_entry[1]:
@@ -114,7 +123,56 @@ def get_character_cell_size(character: str, unicode_version: str = "auto") -> in
     return 1
 
 
+if TYPE_CHECKING:
+
+    def _with_character_cell_size_cache(
+        fn: Callable[[str, str], int],
+    ) -> _CachedCharacterCellSize: ...
+
+else:
+
+    def _with_character_cell_size_cache(fn):
+        setattr(fn, "cache_info", _get_character_cell_size.cache_info)
+        setattr(fn, "cache_clear", _get_character_cell_size.cache_clear)
+        setattr(fn, "cache_parameters", _get_character_cell_size.cache_parameters)
+        return fn
+
+
+@_with_character_cell_size_cache
+def get_character_cell_size(character: str, unicode_version: str = "auto") -> int:
+    """Get the cell size of a character.
+
+    Args:
+        character (str): A single character.
+        unicode_version: Unicode version, `"auto"` to auto detect, `"latest"` for the latest unicode version.
+
+    Returns:
+        int: Number of cells (0, 1 or 2) occupied by that character.
+    """
+    return _get_character_cell_size(
+        character, _resolve_unicode_version(unicode_version)
+    )
+
+
 @lru_cache(4096)
+def _cached_cell_len(text: str, unicode_version: str) -> int:
+    return _cell_len(text, unicode_version)
+
+
+if TYPE_CHECKING:
+
+    def _with_cell_len_cache(fn: Callable[[str, str], int]) -> _CachedCellLen: ...
+
+else:
+
+    def _with_cell_len_cache(fn):
+        setattr(fn, "cache_info", _cached_cell_len.cache_info)
+        setattr(fn, "cache_clear", _cached_cell_len.cache_clear)
+        setattr(fn, "cache_parameters", _cached_cell_len.cache_parameters)
+        return fn
+
+
+@_with_cell_len_cache
 def cached_cell_len(text: str, unicode_version: str = "auto") -> int:
     """Get the number of cells required to display text.
 
@@ -128,7 +186,7 @@ def cached_cell_len(text: str, unicode_version: str = "auto") -> int:
     Returns:
         int: Get the number of cells required to display text.
     """
-    return _cell_len(text, unicode_version)
+    return _cached_cell_len(text, _resolve_unicode_version(unicode_version))
 
 
 def cell_len(text: str, unicode_version: str = "auto") -> int:
@@ -141,9 +199,14 @@ def cell_len(text: str, unicode_version: str = "auto") -> int:
     Returns:
         Length of string in terminal cells.
     """
+    if text.isascii() and text.isprintable():
+        return len(text)
+    if _is_single_cell_widths(text):
+        return len(text)
+    resolved_version = _resolve_unicode_version(unicode_version)
     if len(text) < 512:
-        return cached_cell_len(text, unicode_version)
-    return _cell_len(text, unicode_version)
+        return _cached_cell_len(text, resolved_version)
+    return _cell_len(text, resolved_version)
 
 
 def _cell_len(text: str, unicode_version: str) -> int:
@@ -175,13 +238,13 @@ def _cell_len(text: str, unicode_version: str) -> int:
         and "\U0001f3ff" not in text
     ):
         # Simplest case with no unicode stuff that changes the size
-        if unicode_version == "auto":
-            return sum(map(get_character_cell_size, text))
-        return sum(map(get_character_cell_size, text, repeat(unicode_version)))
+        resolved_version = _resolve_unicode_version(unicode_version)
+        return sum(map(_get_character_cell_size, text, repeat(resolved_version)))
 
-    cell_table = load_cell_table(unicode_version)
-    widen_skin_tone = cell_table.unicode_version not in _PRE_EMOJI_WIDE_VERSIONS
-    pair_regional_indicators = cell_table.unicode_version not in _PRE_RI_VERSIONS
+    resolved_version = _resolve_unicode_version(unicode_version)
+    cell_table = _load_cell_table(resolved_version)
+    widen_skin_tone = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
+    pair_regional_indicators = resolved_version not in _PRE_RI_VERSIONS
     total_width = 0
     last_measured_character: str | None = None
     last_character_width = 0
@@ -204,7 +267,7 @@ def _cell_len(text: str, unicode_version: str) -> int:
                 total_width += last_measured_character in cell_table.narrow_to_wide
                 last_measured_character = None
         else:
-            if character_width := get_character_cell_size(character, unicode_version):
+            if character_width := _get_character_cell_size(character, resolved_version):
                 last_measured_character = character
                 last_character_width = character_width
                 total_width += character_width
@@ -240,9 +303,10 @@ def split_graphemes(
             and CELL LENGTH is the cell length of the single grapheme.
     """
 
-    cell_table = load_cell_table(unicode_version)
-    widen_skin_tone = cell_table.unicode_version not in _PRE_EMOJI_WIDE_VERSIONS
-    pair_regional_indicators = cell_table.unicode_version not in _PRE_RI_VERSIONS
+    resolved_version = _resolve_unicode_version(unicode_version)
+    cell_table = _load_cell_table(resolved_version)
+    widen_skin_tone = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
+    pair_regional_indicators = resolved_version not in _PRE_RI_VERSIONS
     codepoint_count = len(text)
     index = 0
     last_measured_character: str | None = None
@@ -305,7 +369,7 @@ def split_graphemes(
             total_width += 2
             continue
 
-        if character_width := get_character_cell_size(character, unicode_version):
+        if character_width := _get_character_cell_size(character, resolved_version):
             last_measured_character = character
             last_character_width = character_width
             spans.append((index, index := index + 1, character_width))
@@ -350,11 +414,12 @@ def _split_text(
     if cell_position <= 0:
         return "", text
 
-    cell_table = load_cell_table(unicode_version)
+    resolved_version = _resolve_unicode_version(unicode_version)
+    cell_table = _load_cell_table(resolved_version)
     narrow_to_wide = cell_table.narrow_to_wide
-    widen_skin_tone = cell_table.unicode_version not in _PRE_EMOJI_WIDE_VERSIONS
-    pair_regional_indicators = cell_table.unicode_version not in _PRE_RI_VERSIONS
-    get_char_size = get_character_cell_size
+    widen_skin_tone = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
+    pair_regional_indicators = resolved_version not in _PRE_RI_VERSIONS
+    get_char_size = _get_character_cell_size
 
     codepoint_count = len(text)
     index = 0
@@ -415,7 +480,7 @@ def _split_text(
             last_measured_character = None
             continue
 
-        if character_width := get_char_size(character, unicode_version):
+        if character_width := get_char_size(character, resolved_version):
             if has_span:
                 if total_width == cell_position:
                     return text[:span_end], text[span_end:]
@@ -491,12 +556,13 @@ def set_cell_size(text: str, total: int, unicode_version: str = "auto") -> str:
         if size < total:
             return text + " " * (total - size)
         return text[:total]
-    cell_size = cell_len(text, unicode_version)
+    resolved_version = _resolve_unicode_version(unicode_version)
+    cell_size = cell_len(text, resolved_version)
     if cell_size == total:
         return text
     if cell_size < total:
         return text + " " * (total - cell_size)
-    text, _ = _split_text(text, total, unicode_version)
+    text, _ = _split_text(text, total, resolved_version)
     return text
 
 

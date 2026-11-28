@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import inspect
 import io
+import pickle
 import random
+import typing
 
 import pytest
 
 from rich import box
 from rich._unicode_data import load as load_unicode_data
 from rich.cells import (
+    CellTable,
     _cell_len,
     _split_text,
+    cached_cell_len,
     cell_len,
     chop_cells,
     get_character_cell_size,
@@ -664,3 +669,185 @@ def test_table_and_panel_render_zwj_flag_pair_uniformly_without_splitting_flags(
             inner = line.strip("│┌┐├┤└┘─ ")
             assert not inner.endswith(("\U0001f1fa", "\U0001f1ec"))
             assert not inner.startswith(("\U0001f1f8", "\U0001f1e7"))
+
+
+def test_runtime_unicode_version_env_flip_without_cache_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flipping UNICODE_VERSION at runtime resolves 'auto' live without cache_clear()."""
+    rocket = "🚀"
+    victory_skin = "\u270c\U0001f3fd"  # ✌🏽
+    zwj_flags = "🇺🇸\u200d🇬🇧"
+    long_rockets = rocket * 512  # Exercises uncached _cell_len (len >= 512)
+
+    # 1. Warm all "auto" caches under Unicode 17.0.0
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert load_unicode_data("auto").unicode_version == "17.0.0"
+    assert get_character_cell_size(rocket) == 2
+    assert cached_cell_len(rocket) == 2
+    assert cell_len(rocket) == 2
+    assert cell_len(long_rockets) == 1024
+    assert cell_len(victory_skin) == 2
+    assert cached_cell_len(victory_skin) == 2
+    assert split_graphemes(victory_skin) == ([(0, 2, 2)], 2)
+    assert set_cell_size(victory_skin, 1) == " "
+    assert cell_len(zwj_flags) == 4
+    assert cached_cell_len(zwj_flags) == 4
+    assert split_graphemes(zwj_flags) == ([(0, 3, 2), (3, 5, 2)], 4)
+
+    # 2. Switch to Unicode 8.0.0 WITHOUT cache_clear()
+    #    In Unicode 8.0.0: U+1F680 (🚀) is width 1 (emoji widened in 9.0.0),
+    #    U+1F3FD is width 0 without narrow-base skin-tone widening (✌🏽 -> width 1),
+    #    CJK (中) remains width 2, and RI pairs remain width 4.
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    assert load_unicode_data("auto").unicode_version == "8.0.0"
+    assert cell_len(victory_skin) == 1
+    assert cached_cell_len(victory_skin) == 1
+    assert get_character_cell_size(rocket) == 1
+    assert cell_len(rocket) == 1
+    assert cell_len(long_rockets) == 512
+    assert get_character_cell_size("中") == 2
+    assert split_graphemes(victory_skin) == ([(0, 2, 1)], 1)
+    assert set_cell_size(victory_skin, 1) == victory_skin
+    assert cell_len(zwj_flags) == 4
+
+    # 3. Switch to Unicode 5.2.0 WITHOUT cache_clear()
+    #    In Unicode 5.2.0: 🚀 is width 1 and pre-RI pairing makes 🇺🇸\u200d🇬🇧 width 3.
+    monkeypatch.setenv("UNICODE_VERSION", "5.2.0")
+    assert load_unicode_data("auto").unicode_version == "5.2.0"
+    assert cell_len(rocket) == 1
+    assert cached_cell_len(rocket) == 1
+    assert get_character_cell_size(rocket) == 1
+    assert cell_len(long_rockets) == 512
+    assert cell_len(zwj_flags) == 3
+    assert cached_cell_len(zwj_flags) == 3
+    assert split_graphemes(zwj_flags) == ([(0, 1, 1), (1, 4, 1), (4, 5, 1)], 3)
+    assert set_cell_size(rocket, 1) == rocket
+
+    # 4. Switch back to Unicode 17.0.0 WITHOUT cache_clear()
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert load_unicode_data("auto").unicode_version == "17.0.0"
+    assert cell_len(rocket) == 2
+    assert get_character_cell_size(rocket) == 2
+    assert cell_len(long_rockets) == 1024
+    assert cell_len(victory_skin) == 2
+    assert set_cell_size(victory_skin, 1) == " "
+    assert cell_len(zwj_flags) == 4
+    assert split_graphemes(zwj_flags) == ([(0, 3, 2), (3, 5, 2)], 4)
+
+    # 5. Flip to 5.2.0 then unset UNICODE_VERSION -> resolves live back to latest (17.0.0)
+    monkeypatch.setenv("UNICODE_VERSION", "5.2.0")
+    assert cell_len(zwj_flags) == 3
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    assert load_unicode_data("auto").unicode_version == "17.0.0"
+    assert cell_len(rocket) == 2
+    assert cell_len(zwj_flags) == 4
+
+
+def test_unicode_version_env_invalid_and_uncanonicalized_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Invalid/uncanonicalized UNICODE_VERSION env values resolve consistently across all APIs."""
+    rocket = "🚀"
+    victory_skin = "\u270c\U0001f3fd"
+    zwj_flags = "🇺🇸\u200d🇬🇧"
+
+    # Warm "auto" under 5.2.0 so stale caches cannot accidentally masquerade as 17.0.0
+    monkeypatch.setenv("UNICODE_VERSION", "5.2.0")
+    assert load_unicode_data("auto").unicode_version == "5.2.0"
+    assert get_character_cell_size(rocket) == 1
+    assert cell_len(rocket) == 1
+    assert cell_len(zwj_flags) == 3
+
+    # Invalid / meta env values must all fall back consistently to "latest" (17.0.0)
+    for bad_env in ("invalid-999", "", "auto", "latest"):
+        monkeypatch.setenv("UNICODE_VERSION", bad_env)
+        assert load_unicode_data("auto").unicode_version == "17.0.0"
+        assert get_character_cell_size(rocket) == 2
+        assert cell_len(rocket) == 2
+        assert cell_len(victory_skin) == 2
+        assert cell_len(zwj_flags) == 4
+        assert split_graphemes(zwj_flags) == ([(0, 3, 2), (3, 5, 2)], 4)
+        assert set_cell_size(victory_skin, 1) == " "
+        assert Segment(rocket).cell_length == 2
+        assert Segment(rocket).split_cells(1) == (Segment(" "), Segment(" "))
+        assert Segment(zwj_flags).cell_length == 4
+        assert Segment(zwj_flags).split_cells(2) == (
+            Segment("🇺🇸\u200d"),
+            Segment("🇬🇧"),
+        )
+
+    # Uncanonicalized valid version strings also resolve consistently without cache_clear()
+    monkeypatch.setenv("UNICODE_VERSION", "8.0")
+    assert load_unicode_data("auto").unicode_version == "8.0.0"
+    assert cell_len(victory_skin) == 1
+    assert Segment(victory_skin).cell_length == 1
+    assert Segment(victory_skin).split_cells(1) == (Segment(victory_skin), Segment(""))
+
+    monkeypatch.setenv("UNICODE_VERSION", "5.2")
+    assert load_unicode_data("auto").unicode_version == "5.2.0"
+    assert cell_len(zwj_flags) == 3
+    assert Segment(zwj_flags).cell_length == 3
+
+    monkeypatch.setenv("UNICODE_VERSION", "99.0.0")
+    assert load_unicode_data("auto").unicode_version == "17.0.0"
+    assert cell_len(rocket) == 2
+    assert Segment(rocket).cell_length == 2
+
+
+def test_unicode_width_caches_api_and_boundedness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """load, cached_cell_len, and get_character_cell_size preserve function identity, cache API, and bounds."""
+    cached_fns = (
+        (load_unicode_data, 64),
+        (get_character_cell_size, 4096),
+        (cached_cell_len, 4096),
+    )
+    for fn, expected_maxsize in cached_fns:
+        assert inspect.isfunction(fn)
+        assert fn.__doc__ is not None and "Args:" in fn.__doc__
+        assert pickle.loads(pickle.dumps(fn)) is fn
+        assert getattr(fn, "cache_info")().maxsize == expected_maxsize
+        assert getattr(fn, "cache_parameters")()["maxsize"] == expected_maxsize
+
+    assert (
+        len(typing.get_type_hints(load_unicode_data, localns={"CellTable": CellTable}))
+        > 0
+    )
+    assert len(typing.get_type_hints(get_character_cell_size)) > 0
+    assert len(typing.get_type_hints(cached_cell_len)) > 0
+
+    for fn, _ in cached_fns:
+        getattr(fn, "cache_clear")()
+        assert getattr(fn, "cache_info")().currsize == 0
+
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert load_unicode_data("auto").unicode_version == "17.0.0"
+    assert load_unicode_data("auto").unicode_version == "17.0.0"
+    assert cached_cell_len("🚀") == 2
+    assert cached_cell_len("🚀") == 2
+    assert get_character_cell_size("🚀") == 2
+    assert get_character_cell_size("🚀") == 2
+
+    load_info = getattr(load_unicode_data, "cache_info")()
+    cell_info = getattr(cached_cell_len, "cache_info")()
+    char_info = getattr(get_character_cell_size, "cache_info")()
+
+    assert 1 <= load_info.currsize <= 64 and load_info.hits >= 1
+    assert 1 <= cell_info.currsize <= 4096 and cell_info.hits >= 1
+    assert 1 <= char_info.currsize <= 4096 and char_info.hits >= 1
+
+    # Distinct invalid env values stay bounded and consistently resolve to latest (17.0.0)
+    for i in range(80):
+        monkeypatch.setenv("UNICODE_VERSION", f"invalid-{i}")
+        assert load_unicode_data("auto").unicode_version == "17.0.0"
+        assert cached_cell_len("🚀") == 2
+        assert get_character_cell_size("🚀") == 2
+
+    for fn, expected_maxsize in cached_fns:
+        info = getattr(fn, "cache_info")()
+        assert info.maxsize == expected_maxsize
+        assert info.currsize <= expected_maxsize
+        getattr(fn, "cache_clear")()
+        assert getattr(fn, "cache_info")().currsize == 0

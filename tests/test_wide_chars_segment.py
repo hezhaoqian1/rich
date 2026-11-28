@@ -7,7 +7,13 @@ from typing import Sequence
 import pytest
 
 from rich._unicode_data import load as load_cell_table
-from rich.cells import cached_cell_len, cell_len, get_character_cell_size
+from rich.cells import (
+    cached_cell_len,
+    cell_len,
+    get_character_cell_size,
+    set_cell_size,
+    split_graphemes,
+)
 from rich.control import Control
 from rich.segment import ControlCode, ControlType, Segment
 from rich.style import Style
@@ -303,3 +309,102 @@ def test_split_cells_preserves_subclass_across_all_branches() -> None:
     assert type(right_over) is _SubSegment
     assert left_over is seg_over
     assert right_over == _SubSegment("")
+
+
+def test_segment_cell_length_and_split_cells_live_unicode_version_flip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Segment.cell_length, split_cells, and divide stay in sync across live UNICODE_VERSION flips."""
+    rocket = "🚀"
+    victory_skin = "\u270c\U0001f3fd"  # ✌🏽
+    zwj_flags = "🇺🇸\u200d🇬🇧"
+
+    # 1. Warm "auto" caches under Unicode 17.0.0 (no cache_clear() anywhere in this test)
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert cell_len(rocket) == 2
+    assert cell_len(victory_skin) == 2
+    assert cell_len(zwj_flags) == 4
+    assert Segment(rocket).cell_length == 2
+    assert Segment(rocket).split_cells(1) == (Segment(" "), Segment(" "))
+    assert Segment(victory_skin).cell_length == 2
+    assert Segment(victory_skin).split_cells(1) == (Segment(" "), Segment(" "))
+    assert Segment(zwj_flags).cell_length == 4
+    assert Segment(zwj_flags).split_cells(2) == (Segment("🇺🇸\u200d"), Segment("🇬🇧"))
+
+    # 2. Flip to Unicode 8.0.0 WITHOUT cache_clear(): no split-brain on ✌🏽 or 🚀
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    seg_victory = Segment(victory_skin)
+    assert seg_victory.cell_length == 1
+    left_v, right_v = seg_victory.split_cells(1)
+    assert (left_v, right_v) == (Segment(victory_skin), Segment(""))
+    assert left_v.cell_length <= 1
+    assert left_v.cell_length + right_v.cell_length == seg_victory.cell_length == 1
+    assert set_cell_size(victory_skin, 1) == victory_skin
+
+    seg_rocket_8 = Segment(rocket)
+    assert get_character_cell_size(rocket) == 1
+    assert seg_rocket_8.cell_length == 1
+    assert seg_rocket_8.split_cells(1) == (Segment(rocket), Segment(""))
+
+    # 3. Flip to Unicode 5.2.0 WITHOUT cache_clear(): no split-brain on 🚀 or 🇺🇸\u200d🇬🇧
+    monkeypatch.setenv("UNICODE_VERSION", "5.2.0")
+    seg_rocket_5 = Segment(rocket)
+    assert cell_len(rocket) == 1
+    assert get_character_cell_size(rocket) == 1
+    assert seg_rocket_5.cell_length == 1
+    assert seg_rocket_5.split_cells(1) == (Segment(rocket), Segment(""))
+
+    seg_flags_5 = Segment(zwj_flags)
+    assert cell_len(zwj_flags) == 3
+    assert seg_flags_5.cell_length == 3
+    left_5, right_5 = seg_flags_5.split_cells(2)
+    assert left_5.cell_length <= 2
+    assert left_5.cell_length + right_5.cell_length == 3
+    assert (left_5, right_5) == (Segment("🇺🇸\u200d🇬"), Segment("🇧"))
+    assert list(Segment.divide([seg_flags_5], [2, 3])) == [[left_5], [right_5]]
+
+    # 4. Flip back to Unicode 17.0.0 WITHOUT cache_clear(): flags stay intact at cut=2
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert cell_len(rocket) == 2
+    assert cell_len(victory_skin) == 2
+    assert cell_len(zwj_flags) == 4
+    seg_flags_17 = Segment(zwj_flags)
+    assert seg_flags_17.cell_length == 4
+    left_17, right_17 = seg_flags_17.split_cells(2)
+    assert (left_17, right_17) == (Segment("🇺🇸\u200d"), Segment("🇬🇧"))
+    assert left_17.cell_length == 2
+    assert right_17.cell_length == 2
+    assert list(Segment.divide([seg_flags_17], [2, 4])) == [[left_17], [right_17]]
+
+
+def test_segment_split_cells_invalid_unicode_version_env_consistent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Invalid UNICODE_VERSION env value falls back consistently to latest (17.0.0) across Segment & cells."""
+    rocket = "🚀"
+    victory_skin = "\u270c\U0001f3fd"
+    zwj_flags = "🇺🇸\u200d🇬🇧"
+
+    # Warm "auto" under 5.2.0 first so stale caches cannot pass by accident
+    monkeypatch.setenv("UNICODE_VERSION", "5.2.0")
+    assert Segment(rocket).cell_length == 1
+    assert Segment(zwj_flags).cell_length == 3
+
+    monkeypatch.setenv("UNICODE_VERSION", "invalid-999")
+    assert load_cell_table("auto").unicode_version == "17.0.0"
+    assert get_character_cell_size(rocket) == 2
+    assert cell_len(rocket) == 2
+    assert split_graphemes(zwj_flags) == ([(0, 3, 2), (3, 5, 2)], 4)
+
+    assert Segment(rocket).cell_length == 2
+    assert Segment(rocket).split_cells(1) == (Segment(" "), Segment(" "))
+    assert Segment(victory_skin).cell_length == 2
+    assert Segment(victory_skin).split_cells(1) == (Segment(" "), Segment(" "))
+
+    seg_flags = Segment(zwj_flags)
+    assert seg_flags.cell_length == 4
+    left, right = seg_flags.split_cells(2)
+    assert (left, right) == (Segment("🇺🇸\u200d"), Segment("🇬🇧"))
+    assert left.cell_length == 2
+    assert right.cell_length == 2
+    assert list(Segment.divide([seg_flags], [2, 4])) == [[left], [right]]
