@@ -10,7 +10,7 @@ from .style import Style
 from .text import Span, Text
 
 RE_TAGS = re.compile(
-    r"""((\\*)\[([a-z#/@][^[]*?)])""",
+    r"""((?<!\\)(\\*)\[([a-z#/@][^[]*?)])""",
     re.VERBOSE,
 )
 
@@ -47,7 +47,7 @@ _EscapeSubMethod = Callable[[_ReSubCallable, str], str]  # Sub method of a compi
 
 def escape(
     markup: str,
-    _escape: _EscapeSubMethod = re.compile(r"(\\*)(\[[a-z#/@][^[]*?])").sub,
+    _escape: _EscapeSubMethod = re.compile(r"(?<!\\)(\\*)(\[[a-z#/@][^[]*?])").sub,
 ) -> str:
     """Escapes text so that it won't be interpreted as markup.
 
@@ -64,8 +64,9 @@ def escape(
         return f"{backslashes}{backslashes}\\{text}"
 
     markup = _escape(escape_backslashes, markup)
-    if markup.endswith("\\") and not markup.endswith("\\\\"):
-        return markup + "\\"
+    if markup.endswith("\\"):
+        if (len(markup) - len(markup.rstrip("\\"))) % 2:
+            return markup + "\\"
 
     return markup
 
