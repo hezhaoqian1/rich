@@ -851,3 +851,185 @@ def test_unicode_width_caches_api_and_boundedness(
         assert info.currsize <= expected_maxsize
         getattr(fn, "cache_clear")()
         assert getattr(fn, "cache_info")().currsize == 0
+
+
+def test_zwj_ellipsis_truncate_table_and_panel_render() -> None:
+    """ZWJ never swallows U+2026 ellipsis in Text.truncate, Table, or Panel borders."""
+    truncated = Text("🇺🇸\u200d🇬🇧")
+    truncated.truncate(3, overflow="ellipsis")
+    assert truncated.plain == "🇺🇸\u200d…"
+    assert cell_len(truncated.plain) == 3
+
+    def _render(renderable: Table | Panel, width: int = 20) -> list[str]:
+        con = Console(
+            file=io.StringIO(),
+            width=width,
+            height=25,
+            record=True,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            _environ={},
+        )
+        con.print(renderable)
+        return con.export_text(styles=False).splitlines()
+
+    # Borderless width=3 Table (default overflow="ellipsis"): zero extra padding space
+    table_bare = Table(
+        width=3, show_header=False, show_edge=False, pad_edge=False, padding=(0, 0)
+    )
+    table_bare.add_column()
+    table_bare.add_row("🇺🇸\u200d🇬🇧")
+    bare_lines = _render(table_bare)
+    assert bare_lines == ["🇺🇸\u200d…"]
+    assert cell_len(bare_lines[0]) == 3
+
+    # Fresh local ASCII box (upstream tests/test_table.py mutates global box.ASCII)
+    ascii_box = box.Box(
+        "+--+\n| ||\n|-+|\n| ||\n|-+|\n|-+|\n| ||\n+--+\n",
+        ascii=True,
+    )
+
+    # Boxed 3-cell column Tables (SQUARE and ASCII): zero extra padding space before border
+    for table_box, expected_lines in (
+        (box.SQUARE, ["┌───┐", "│🇺🇸\u200d…│", "└───┘"]),
+        (ascii_box, ["+---+", "|🇺🇸\u200d…|", "+---+"]),
+    ):
+        tbl = Table(box=table_box, padding=(0, 0), show_header=False)
+        tbl.add_column(width=3)
+        tbl.add_row("🇺🇸\u200d🇬🇧")
+        lines = _render(tbl)
+        assert lines == expected_lines
+        assert [cell_len(line) for line in lines] == [5, 5, 5]
+
+    # ASCII border adjacent to trailing ZWJ stays 4 cells wide
+    tbl_trailing_zwj = Table(box=ascii_box, padding=(0, 0), show_header=False)
+    tbl_trailing_zwj.add_column()
+    tbl_trailing_zwj.add_row("🇺🇸\u200d")
+    trailing_lines = _render(tbl_trailing_zwj)
+    assert trailing_lines == ["+--+", "|🇺🇸\u200d|", "+--+"]
+    assert [cell_len(line) for line in trailing_lines] == [4, 4, 4]
+
+    # Panel(width=8) truncates padded title " 🇺🇸\u200d🇬🇧 " to 4 cells " 🇺🇸\u200d…"
+    # wrapped by "╭─" + "─╮" -> exact 8 cells "╭─ 🇺🇸\u200d…─╮" (NOT 9-cell "╭─ 🇺🇸\u200d…──╮")
+    panel_8_lines = _render(
+        Panel("OK", title=Text("🇺🇸\u200d🇬🇧", overflow="ellipsis"), width=8)
+    )
+    assert panel_8_lines == ["╭─ 🇺🇸\u200d…─╮", "│ OK   │", "╰──────╯"]
+    assert [cell_len(line) for line in panel_8_lines] == [8, 8, 8]
+
+    # Panel(width=9) with full 3-cell title "🇺🇸\u200d…" -> exact 9 cells "╭─ 🇺🇸\u200d… ─╮"
+    panel_9_lines = _render(Panel("OK", title=Text("🇺🇸\u200d…"), width=9))
+    assert panel_9_lines == ["╭─ 🇺🇸\u200d… ─╮", "│ OK    │", "╰───────╯"]
+    assert [cell_len(line) for line in panel_9_lines] == [9, 9, 9]
+
+
+@pytest.mark.parametrize(
+    "text,expected_width",
+    [
+        # Ellipsis
+        ("🇺🇸\u200d…", 3),
+        # CJK / Kana / Hangul / Fullwidth punctuation
+        ("🇺🇸\u200d中", 4),
+        ("🇺🇸\u200dあ", 4),
+        ("🇺🇸\u200d한", 4),
+        ("🇺🇸\u200d，", 4),
+        ("🇺🇸\u200d！", 4),
+        # Unicode & ASCII whitespace
+        ("a\u200d\u3000", 3),
+        ("a\u200d\xa0", 2),
+        ("🇺🇸\u200d ", 3),
+        # Box drawing & block elements
+        ("🇺🇸\u200d│", 3),
+        ("🇺🇸\u200d─", 3),
+        ("🇺🇸\u200d▌", 3),
+        # ASCII borders & punctuation
+        ("|🇺🇸\u200d|", 4),
+        ("🇺🇸\u200d+", 3),
+        ("🇺🇸\u200d-", 3),
+        ("🇺🇸\u200d=", 3),
+        # ASCII & C1 controls (not swallowed by ZWJ; control breaks VS16 widening)
+        ("🇺🇸\u200d\t", 2),
+        ("🇺🇸\u200d\n", 2),
+        ("🇺🇸\u200d\x1b", 2),
+        ("🇺🇸\u200d\x85", 2),
+        ("\u2764\u200d\t\ufe0f", 1),
+        ("\u2764\u200d\x1b\ufe0f", 1),
+        ("\u2764\u200d\x85\ufe0f", 1),
+    ],
+)
+def test_zwj_non_joinable_chars_four_way_parity(text: str, expected_width: int) -> None:
+    """Non-joinable chars after ZWJ stay in strict parity across cell_len, split_graphemes, _split_text & set_cell_size."""
+    assert cell_len(text) == expected_width
+    assert _cell_len(text, "17.0.0") == expected_width
+
+    spans, total_width = split_graphemes(text)
+    assert total_width == expected_width
+    assert sum(w for _, _, w in spans) == expected_width
+    _assert_contiguous_spans(text, spans)
+
+    for cut in range(-1, expected_width + 2):
+        left, right = _split_text(text, cut)
+        assert (left, right) == _expected_split_from_graphemes(text, cut)
+        assert cell_len(left) == min(max(0, cut), expected_width)
+        assert cell_len(left) + cell_len(right) == expected_width
+
+    for target in range(0, expected_width + 3):
+        sized = set_cell_size(text, target)
+        assert cell_len(sized) == target
+
+
+RGI_ZWJ_EMOJI_SEQUENCES: tuple[str, ...] = (
+    "👩\u200d🔧",  # 👩‍🔧
+    "👨\u200d👩\u200d👧\u200d👦",  # 👨‍👩‍👧‍👦
+    "\u2764\ufe0f\u200d🔥",  # ❤️‍🔥
+    "\u26f9\ufe0f\u200d\u2640\ufe0f",  # ⛹️‍♀️
+    "🏋🏽\u200d\u2642\ufe0f",  # 🏋🏽‍♂️
+    "🏴\u200d☠\ufe0f",  # 🏴‍☠️
+    "🏳\ufe0f\u200d🌈",  # 🏳️‍🌈
+    "🏳\ufe0f\u200d⚧\ufe0f",  # 🏳️‍⚧️
+    "👁\ufe0f\u200d🗨\ufe0f",  # 👁️‍🗨️
+    "🐕\u200d🦺",  # 🐕‍🦺
+    "🐻\u200d❄\ufe0f",  # 🐻‍❄️
+    "🐦\u200d⬛",  # 🐦‍⬛
+    "🍋\u200d🟩",  # 🍋‍🟩
+    "🍄\u200d🟫",  # 🍄‍🟫
+    "🙂\u200d↔\ufe0f",  # 🙂‍↔️
+    "🙂\u200d↕\ufe0f",  # 🙂‍↕️
+    "🧑\u200d🧑\u200d🧒\u200d🧒",  # 🧑‍🧑‍🧒‍🧒
+    "👩\u200d\u2764\ufe0f\u200d💋\u200d👨",  # 👩‍❤️‍💋‍👨
+)
+
+
+@pytest.mark.parametrize(
+    "sequence,expected_width",
+    [(seq, 2) for seq in RGI_ZWJ_EMOJI_SEQUENCES]
+    + [
+        ("1\u200d2", 1),
+        ("👩\u200d\u200d🔧", 4),
+    ],
+)
+def test_rgi_zwj_emoji_and_locked_zwj_sequences_parity(
+    sequence: str, expected_width: int
+) -> None:
+    """All 18 RGI ZWJ emoji sequences plus locked '1\\u200d2' and double-ZWJ preserve exact widths and splits."""
+    assert cell_len(sequence) == expected_width
+    assert _cell_len(sequence, "17.0.0") == expected_width
+
+    spans, total_width = split_graphemes(sequence)
+    assert total_width == expected_width
+    assert sum(w for _, _, w in spans) == expected_width
+    _assert_contiguous_spans(sequence, spans)
+    if expected_width <= 2:
+        assert spans == [(0, len(sequence), expected_width)]
+    else:
+        assert spans == [(0, 3, 2), (3, 4, 2)]
+
+    for cut in range(-1, expected_width + 2):
+        left, right = _split_text(sequence, cut)
+        assert (left, right) == _expected_split_from_graphemes(sequence, cut)
+        assert cell_len(left) == min(max(0, cut), expected_width)
+        assert cell_len(left) + cell_len(right) == expected_width
+
+    if expected_width == 2:
+        assert _split_text(sequence, 1) == (" ", " ")

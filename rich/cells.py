@@ -209,6 +209,30 @@ def cell_len(text: str, unicode_version: str = "auto") -> int:
     return _cell_len(text, resolved_version)
 
 
+def _can_zwj_join(next_character: str, pair_regional_indicators: bool) -> bool:
+    """Return True if a zero width joiner can join with ``next_character``."""
+    codepoint = ord(next_character)
+    if codepoint < 0x80:
+        return next_character.isalnum()
+    if codepoint < 0xA0 or next_character.isspace():
+        return False
+    if codepoint == 0x2026:  # HORIZONTAL ELLIPSIS "…"
+        return False
+    if 0x2500 <= codepoint <= 0x259F:  # Box Drawing & Block Elements
+        return False
+    if (
+        0x2E80 <= codepoint <= 0x9FFF  # CJK Radicals/Symbols/Kana/Ideographs
+        or 0xAC00 <= codepoint <= 0xD7AF  # Hangul Syllables
+        or 0xF900 <= codepoint <= 0xFAFF  # CJK Compatibility Ideographs
+        or 0xFF00 <= codepoint <= 0xFFEF  # Halfwidth & Fullwidth Forms
+        or 0x20000 <= codepoint <= 0x3FFFF  # SIP/TIP CJK Ideographs
+    ):
+        return False
+    if pair_regional_indicators and 0x1F1E6 <= codepoint <= 0x1F1FF:
+        return False
+    return True
+
+
 def _cell_len(text: str, unicode_version: str) -> int:
     """Get the cell length of a string (length as it appears in the terminal).
 
@@ -256,11 +280,7 @@ def _cell_len(text: str, unicode_version: str) -> int:
         character = text[index]
         if character == "\u200d":
             if total_width and index + 1 < character_count:
-                next_character = text[index + 1]
-                if next_character != " " and not (
-                    pair_regional_indicators
-                    and "\U0001f1e6" <= next_character <= "\U0001f1ff"
-                ):
+                if _can_zwj_join(text[index + 1], pair_regional_indicators):
                     index += 1
         elif character == "\ufe0f":
             if last_measured_character:
@@ -327,11 +347,7 @@ def split_graphemes(
                 # Only join with the following character if preceded by a visible character.
                 # Also handles the case where a ZWJ is at the end of the string, and has nothing to join.
                 if total_width and index < (codepoint_count - 1):
-                    next_character = text[index + 1]
-                    if next_character != " " and not (
-                        pair_regional_indicators
-                        and "\U0001f1e6" <= next_character <= "\U0001f1ff"
-                    ):
+                    if _can_zwj_join(text[index + 1], pair_regional_indicators):
                         index += 2
                     else:
                         index += 1
@@ -441,11 +457,7 @@ def _split_text(
                 continue
             if character == "\u200d":
                 if total_width and index < (codepoint_count - 1):
-                    next_character = text[index + 1]
-                    if next_character != " " and not (
-                        pair_regional_indicators
-                        and "\U0001f1e6" <= next_character <= "\U0001f1ff"
-                    ):
+                    if _can_zwj_join(text[index + 1], pair_regional_indicators):
                         index += 2
                     else:
                         index += 1
