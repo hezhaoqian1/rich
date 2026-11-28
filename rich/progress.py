@@ -34,7 +34,10 @@ if TYPE_CHECKING:
     from typing_extensions import Self  # pragma: no cover
 
 from . import filesize, get_console
+from .cells import cell_len
 from .console import Console, Group, JustifyMethod, RenderableType
+from .control import strip_control_codes
+from .errors import MarkupError
 from .highlighter import Highlighter
 from .jupyter import JupyterMixin
 from .live import Live
@@ -556,6 +559,49 @@ class RenderableColumn(ProgressColumn):
         return self.renderable
 
 
+_COMPACT_SPINNER_MAX_WIDTH = 4
+
+
+def _measure_plain_cell_width(plain: str, tab_size: int = 8) -> int:
+    """Measure the maximum line width in terminal cells for sanitized plain text."""
+    lines = plain.split("\n") if "\n" in plain else [plain]
+    max_width = 0
+    for line in lines:
+        if "\t" in line:
+            if tab_size <= 0:
+                width = cell_len(line.replace("\t", ""))
+            else:
+                cell_position = 0
+                parts = line.split("\t")
+                for part in parts[:-1]:
+                    cell_position += cell_len(part) + 1
+                    tab_remainder = cell_position % tab_size
+                    if tab_remainder:
+                        cell_position += tab_size - tab_remainder
+                width = cell_position + cell_len(parts[-1])
+        else:
+            width = cell_len(line)
+        if width > max_width:
+            max_width = width
+    return max_width
+
+
+def _extract_plain_and_tab_size(
+    value: RenderableType, *, parse_markup: bool = False
+) -> tuple[str, int] | None:
+    """Return sanitized plain text and effective tab size for a str or Text renderable."""
+    if isinstance(value, Text):
+        return value.plain, (8 if value.tab_size is None else value.tab_size)
+    if isinstance(value, str):
+        if parse_markup:
+            try:
+                return Text.from_markup(value).plain, 8
+            except MarkupError:
+                pass
+        return strip_control_codes(value), 8
+    return None
+
+
 class SpinnerColumn(ProgressColumn):
     """A column with a 'spinner' animation.
 
@@ -581,6 +627,63 @@ class SpinnerColumn(ProgressColumn):
             else finished_text
         )
         super().__init__(table_column=table_column)
+
+    def get_table_column(self) -> Column:
+        """Get a table column, used to build tasks table."""
+        if self._table_column is not None:
+            return self._table_column
+
+        finished_info = _extract_plain_and_tab_size(
+            self.finished_text, parse_markup=True
+        )
+        if (
+            finished_info is None
+            or _measure_plain_cell_width(*finished_info) > _COMPACT_SPINNER_MAX_WIDTH
+        ):
+            return Column()
+
+        spinner_text = self.spinner.text
+        text_plain: str | None = None
+        if spinner_text:
+            spinner_text_info = _extract_plain_and_tab_size(
+                spinner_text, parse_markup=False
+            )
+            if spinner_text_info is None:
+                return Column()
+            text_plain = spinner_text_info[0]
+            if (
+                _measure_plain_cell_width(text_plain, tab_size=8)
+                > _COMPACT_SPINNER_MAX_WIDTH
+            ):
+                return Column()
+
+        if not self.spinner.frames:
+            if (
+                text_plain is not None
+                and _measure_plain_cell_width(f" {text_plain}", tab_size=8)
+                > _COMPACT_SPINNER_MAX_WIDTH
+            ):
+                return Column()
+            return Column(no_wrap=True)
+
+        for frame in self.spinner.frames:
+            frame_info = _extract_plain_and_tab_size(frame, parse_markup=False)
+            if frame_info is None:
+                return Column()
+            if text_plain is not None:
+                # Spinner.render() combines frame and text via Text.assemble(frame, " ", text),
+                # which always uses default tab_size=8.
+                rendered_plain = f"{frame_info[0]} {text_plain}"
+                tab_size = 8
+            else:
+                rendered_plain, tab_size = frame_info
+            if (
+                _measure_plain_cell_width(rendered_plain, tab_size=tab_size)
+                > _COMPACT_SPINNER_MAX_WIDTH
+            ):
+                return Column()
+
+        return Column(no_wrap=True)
 
     def set_spinner(
         self,
