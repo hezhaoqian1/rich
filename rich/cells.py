@@ -282,6 +282,7 @@ def _cell_len(text: str, unicode_version: str) -> int:
             if total_width and index + 1 < character_count:
                 if _can_zwj_join(text[index + 1], pair_regional_indicators):
                     index += 1
+            last_measured_character = None
         elif character == "\ufe0f":
             if last_measured_character:
                 total_width += last_measured_character in cell_table.narrow_to_wide
@@ -355,6 +356,7 @@ def split_graphemes(
                     index += 1
                 start, _end, cell_length = spans[-1]
                 spans[-1] = (start, index, cell_length)
+                last_measured_character = None
             else:
                 # variation selector 16
                 index += 1
@@ -464,6 +466,7 @@ def _split_text(
                 else:
                     index += 1
                 span_end = index
+                last_measured_character = None
             else:
                 index += 1
                 if last_measured_character:

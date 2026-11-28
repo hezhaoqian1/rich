@@ -1033,3 +1033,67 @@ def test_rgi_zwj_emoji_and_locked_zwj_sequences_parity(
 
     if expected_width == 2:
         assert _split_text(sequence, 1) == (" ", " ")
+
+
+@pytest.mark.parametrize(
+    "text,expected_end",
+    [
+        # Kill-on-revert retroactive-widening cases (width 2 before Fix #4 -> width 1)
+        ("\u270c\u200d\u200d\U0001f3fd", 4),  # ✌\u200d\u200d🏽
+        ("\u270c\u200d1\U0001f3fd", 4),  # ✌\u200d1🏽
+        ("\u2764\u200d1\ufe0f", 4),  # ❤\u200d1️
+        ("\u2764\u200d\u200d\ufe0f", 4),  # ❤\u200d\u200d️
+        ("\u2764\u200d\ufe0f\ufe0f", 4),  # ❤\u200d️️
+        # Sanity cases (direct modifier / VS16 right after ZWJ)
+        ("\u270c\u200d\U0001f3fd", 3),  # ✌\u200d🏽
+        ("\u2764\u200d\ufe0f", 3),  # ❤\u200d️
+    ],
+)
+def test_zwj_clears_last_measured_character_no_retroactive_widening(
+    text: str, expected_end: int
+) -> None:
+    """ZWJ clears last_measured_character so later VS16/skin-tone modifiers cannot retroactively widen."""
+    assert cell_len(text) == 1
+    assert _cell_len(text, "17.0.0") == 1
+    assert split_graphemes(text) == ([(0, expected_end, 1)], 1)
+
+    for cut in range(-1, 4):
+        left, right = _split_text(text, cut)
+        assert (left, right) == _expected_split_from_graphemes(text, cut)
+        assert cell_len(left) == min(max(0, cut), 1)
+        assert cell_len(left) + cell_len(right) == 1
+    assert _split_text(text, 1) == (text, "")
+
+    assert set_cell_size(text, 0) == ""
+    assert set_cell_size(text, 1) == text
+    assert set_cell_size(text, 2) == f"{text} "
+
+
+@pytest.mark.parametrize(
+    "sequence",
+    [
+        "\u2764\ufe0f\u200d🔥",  # ❤️‍🔥
+        "\u2764\ufe0f\u200d🩹",  # ❤️‍🩹
+        "\u26f9\ufe0f\u200d\u2640\ufe0f",  # ⛹️‍♀️
+        "\u26f9\U0001f3fd\u200d\u2640\ufe0f",  # ⛹🏽‍♀️
+        "\U0001f3cb\ufe0f\u200d\u2642\ufe0f",  # 🏋️‍♂️
+        "\U0001f3cb\U0001f3fd\u200d\u2642\ufe0f",  # 🏋🏽‍♂️
+        "\U0001f3f3\ufe0f\u200d🌈",  # 🏳️‍🌈
+        "\U0001f3f3\ufe0f\u200d\u26a7\ufe0f",  # 🏳️‍⚧️
+        "\U0001f441\ufe0f\u200d\U0001f5e8\ufe0f",  # 👁️‍🗨️
+        "\u26d3\ufe0f\u200d💥",  # ⛓️‍💥
+    ],
+)
+def test_narrow_base_rgi_zwj_emojis_remain_two_cells(sequence: str) -> None:
+    """Narrow-base RGI ZWJ emojis widened by VS16 or skin tone before ZWJ remain 2 cells."""
+    assert cell_len(sequence) == 2
+    assert _cell_len(sequence, "17.0.0") == 2
+    assert split_graphemes(sequence) == ([(0, len(sequence), 2)], 2)
+    assert _split_text(sequence, 1) == (" ", " ")
+    for cut in range(-1, 4):
+        left, right = _split_text(sequence, cut)
+        assert (left, right) == _expected_split_from_graphemes(sequence, cut)
+        assert cell_len(left) == min(max(0, cut), 2)
+        assert cell_len(left) + cell_len(right) == 2
+    assert set_cell_size(sequence, 1) == " "
+    assert set_cell_size(sequence, 2) == sequence
