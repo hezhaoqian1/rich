@@ -76,7 +76,7 @@ class Segment(NamedTuple):
             int: A number of cells.
         """
         text, _style, control = self
-        return 0 if control else cell_len(text)
+        return 0 if control is not None else cell_len(text)
 
     def __rich_repr__(self) -> Result:
         yield self.text
@@ -360,7 +360,7 @@ class Segment(NamedTuple):
             line_length = 0
             for segment in line:
                 segment_length = segment.cell_length
-                if line_length + segment_length < length or segment.control:
+                if line_length + segment_length < length or segment.control is not None:
                     append(segment)
                     line_length += segment_length
                 else:
@@ -383,7 +383,7 @@ class Segment(NamedTuple):
             int: The length of the line.
         """
         _cell_len = cell_len
-        return sum(_cell_len(text) for text, style, control in line if not control)
+        return sum(_cell_len(text) for text, style, control in line if control is None)
 
     @classmethod
     def get_shape(cls, lines: list[list["Segment"]]) -> tuple[int, int]:
@@ -636,7 +636,7 @@ class Segment(NamedTuple):
         for segment in segments:
             text, _style, control = segment
             while text:
-                end_pos = pos if control else pos + _cell_len(text)
+                end_pos = pos if control is not None else pos + _cell_len(text)
                 if end_pos < cut:
                     add_segment(segment)
                     pos = end_pos

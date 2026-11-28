@@ -408,3 +408,427 @@ def test_segment_split_cells_invalid_unicode_version_env_consistent(
     assert left.cell_length == 2
     assert right.cell_length == 2
     assert list(Segment.divide([seg_flags], [2, 4])) == [[left], [right]]
+
+
+_BELL_CONTROL: list[ControlCode] = [(ControlType.BELL,)]
+_EMPTY_CONTROL_TEXTS = ("hello", "你好世界", "🚀👩\u200d🔧", "\u2764\ufe0f")
+
+
+def _replace_control(
+    segments: list[Segment], replacement: Sequence[ControlCode]
+) -> list[Segment]:
+    return [
+        Segment(seg.text, seg.style, replacement) if seg.control is not None else seg
+        for seg in segments
+    ]
+
+
+@pytest.mark.parametrize("control", [[], ()])
+@pytest.mark.parametrize("text", (*_EMPTY_CONTROL_TEXTS, ""))
+def test_empty_sequence_control_cell_length_is_zero(
+    control: Sequence[ControlCode], text: str
+) -> None:
+    """Empty-sequence control segments report cell_length == 0 matching non-empty controls."""
+    style = Style(color="cyan")
+    seg = Segment(text, style, control)
+    oracle = Segment(text, style, _BELL_CONTROL)
+
+    assert seg.is_control is True
+    assert seg.control is control
+    assert seg.cell_length == 0
+    assert seg.cell_length == oracle.cell_length
+
+    unstyled = Segment(text, None, control)
+    assert unstyled.is_control is True
+    assert unstyled.cell_length == 0
+
+
+@pytest.mark.parametrize("control", [[], ()])
+@pytest.mark.parametrize("text", _EMPTY_CONTROL_TEXTS)
+def test_empty_sequence_control_get_line_length_and_get_shape(
+    control: Sequence[ControlCode], text: str
+) -> None:
+    """get_line_length and get_shape treat empty-sequence controls as zero-width."""
+    style = Style(bold=True)
+    ctrl_seg = Segment(text, style, control)
+    bell_seg = Segment(text, style, _BELL_CONTROL)
+
+    # Control-only line
+    assert Segment.get_line_length([ctrl_seg]) == 0
+    assert Segment.get_line_length([ctrl_seg]) == Segment.get_line_length([bell_seg])
+
+    # Mixed ASCII + CJK + emoji + empty-sequence control segments
+    mixed_line = [
+        ctrl_seg,
+        Segment("a"),
+        ctrl_seg,
+        Segment("你好"),
+        ctrl_seg,
+        Segment("🚀"),
+        ctrl_seg,
+    ]
+    mixed_oracle = [
+        bell_seg,
+        Segment("a"),
+        bell_seg,
+        Segment("你好"),
+        bell_seg,
+        Segment("🚀"),
+        bell_seg,
+    ]
+    assert Segment.get_line_length(mixed_line) == 7
+    assert Segment.get_line_length(mixed_line) == Segment.get_line_length(mixed_oracle)
+
+    # get_shape across control-only and mixed lines
+    assert Segment.get_shape([[ctrl_seg]]) == (0, 1)
+    assert Segment.get_shape([[ctrl_seg]]) == Segment.get_shape([[bell_seg]])
+
+    lines = [
+        [ctrl_seg],
+        [Segment("ab"), ctrl_seg],
+        [ctrl_seg, Segment("你好")],
+    ]
+    oracle_lines = [
+        [bell_seg],
+        [Segment("ab"), bell_seg],
+        [bell_seg, Segment("你好")],
+    ]
+    assert Segment.get_shape(lines) == (4, 3)
+    assert Segment.get_shape(lines) == Segment.get_shape(oracle_lines)
+
+
+@pytest.mark.parametrize("control", [[], ()])
+@pytest.mark.parametrize("text", _EMPTY_CONTROL_TEXTS)
+def test_empty_sequence_control_adjust_line_length(
+    control: Sequence[ControlCode], text: str
+) -> None:
+    """adjust_line_length preserves empty-sequence controls untouched across pad, crop, and length=0."""
+    ctrl_style = Style(color="magenta")
+    pad_style = Style(bgcolor="blue")
+    ctrl_seg = Segment(text, ctrl_style, control)
+    bell_seg = Segment(text, ctrl_style, _BELL_CONTROL)
+
+    # 1. Control-only line at length == 0 stays untouched
+    exact_zero = Segment.adjust_line_length([ctrl_seg], 0)
+    assert exact_zero == [ctrl_seg]
+    assert exact_zero[0] is ctrl_seg
+    assert exact_zero[0].control is control
+    assert Segment.get_line_length(exact_zero) == 0
+
+    # 2. Control-only line padded to length == 2 (and unpadded with pad=False)
+    padded = Segment.adjust_line_length([ctrl_seg], 2, style=pad_style, pad=True)
+    padded_oracle = Segment.adjust_line_length([bell_seg], 2, style=pad_style, pad=True)
+    assert padded == [ctrl_seg, Segment("  ", pad_style)]
+    assert padded == _replace_control(padded_oracle, control)
+    assert padded[0] is ctrl_seg
+    assert padded[0].control is control
+    assert Segment.get_line_length(padded) == 2
+
+    unpadded = Segment.adjust_line_length([ctrl_seg], 2, style=pad_style, pad=False)
+    assert unpadded == [ctrl_seg]
+    assert unpadded[0] is ctrl_seg
+    assert unpadded[0].control is control
+    assert Segment.get_line_length(unpadded) == 0
+
+    # 3. Mixed line cropped to length == 0 (kills revert of adjust_line_length control check)
+    leading_mixed = [ctrl_seg, Segment("world")]
+    leading_oracle = [bell_seg, Segment("world")]
+    cropped_zero = Segment.adjust_line_length(leading_mixed, 0)
+    cropped_zero_oracle = Segment.adjust_line_length(leading_oracle, 0)
+    assert cropped_zero == [ctrl_seg, Segment("")]
+    assert cropped_zero == _replace_control(cropped_zero_oracle, control)
+    assert cropped_zero[0] is ctrl_seg
+    assert cropped_zero[0].control is control
+    assert Segment.get_line_length(cropped_zero) == 0
+
+    # Multiple leading empty-sequence controls cropped to length == 0
+    second_ctrl = Segment("x", None, control)
+    multi_zero = Segment.adjust_line_length(
+        [ctrl_seg, second_ctrl, Segment("你好🚀")], 0
+    )
+    assert multi_zero == [ctrl_seg, second_ctrl, Segment("")]
+    assert multi_zero[0] is ctrl_seg
+    assert multi_zero[1] is second_ctrl
+    assert multi_zero[0].control is control
+    assert multi_zero[1].control is control
+    assert Segment.get_line_length(multi_zero) == 0
+
+    # 4. Mixed line cropping and padding across ASCII, CJK, and emoji text
+    mixed = [ctrl_seg, Segment("ab"), ctrl_seg, Segment("你好🚀")]
+    mixed_oracle = [bell_seg, Segment("ab"), bell_seg, Segment("你好🚀")]
+
+    for target_len in (0, 1, 2, 3, 4, 5, 6, 7, 8, 10):
+        adjusted = Segment.adjust_line_length(mixed, target_len, style=pad_style)
+        oracle_adjusted = Segment.adjust_line_length(
+            mixed_oracle, target_len, style=pad_style
+        )
+        assert adjusted == _replace_control(oracle_adjusted, control)
+        assert Segment.get_line_length(adjusted) == target_len
+        assert sum(seg.cell_length for seg in adjusted) == target_len
+        for seg in adjusted:
+            if seg.is_control:
+                assert seg is ctrl_seg
+                assert seg.control is control
+
+    # 5. set_shape delegates to adjust_line_length and preserves control untouched
+    shaped = Segment.set_shape([[ctrl_seg, Segment("你好")]], width=2)
+    assert shaped == [[ctrl_seg, Segment("你")]]
+    assert shaped[0][0] is ctrl_seg
+    assert shaped[0][0].control is control
+
+    # 6. Mixed line with pad=False preserves controls untouched without padding
+    unpadded_mixed = Segment.adjust_line_length(mixed, 10, style=pad_style, pad=False)
+    assert unpadded_mixed == mixed
+    assert unpadded_mixed is not mixed
+    assert unpadded_mixed[0] is ctrl_seg
+    assert unpadded_mixed[2] is ctrl_seg
+
+    # 7. Trailing empty-sequence control across exact width, padding, and cropping
+    trailing_mixed = [Segment("ab"), ctrl_seg]
+    trailing_oracle = [Segment("ab"), bell_seg]
+    exact_trailing = Segment.adjust_line_length(trailing_mixed, 2)
+    assert exact_trailing == [Segment("ab"), ctrl_seg]
+    assert exact_trailing[1] is ctrl_seg
+    assert exact_trailing[1].control is control
+    assert exact_trailing == _replace_control(
+        Segment.adjust_line_length(trailing_oracle, 2), control
+    )
+
+    padded_trailing = Segment.adjust_line_length(
+        trailing_mixed, 4, style=pad_style, pad=True
+    )
+    assert padded_trailing == [Segment("ab"), ctrl_seg, Segment("  ", pad_style)]
+    assert padded_trailing[1] is ctrl_seg
+    assert padded_trailing[1].control is control
+    assert padded_trailing == _replace_control(
+        Segment.adjust_line_length(trailing_oracle, 4, style=pad_style, pad=True),
+        control,
+    )
+
+    unpadded_trailing = Segment.adjust_line_length(
+        trailing_mixed, 4, style=pad_style, pad=False
+    )
+    assert unpadded_trailing == [Segment("ab"), ctrl_seg]
+    assert unpadded_trailing[1] is ctrl_seg
+
+    for crop_len in (0, 1):
+        cropped_trailing = Segment.adjust_line_length(trailing_mixed, crop_len)
+        assert cropped_trailing == _replace_control(
+            Segment.adjust_line_length(trailing_oracle, crop_len), control
+        )
+        assert Segment.get_line_length(cropped_trailing) == crop_len
+
+    # 8. Negative target lengths preserve empty-sequence controls identically to non-empty controls
+    for neg_len in (-1, -5):
+        neg_only = Segment.adjust_line_length([ctrl_seg], neg_len)
+        neg_only_oracle = Segment.adjust_line_length([bell_seg], neg_len)
+        assert neg_only == [ctrl_seg]
+        assert neg_only == _replace_control(neg_only_oracle, control)
+        assert neg_only[0] is ctrl_seg
+        assert neg_only[0].control is control
+
+        neg_mixed = Segment.adjust_line_length([ctrl_seg, Segment("world")], neg_len)
+        neg_mixed_oracle = Segment.adjust_line_length(
+            [bell_seg, Segment("world")], neg_len
+        )
+        assert neg_mixed == [ctrl_seg, Segment("")]
+        assert neg_mixed == _replace_control(neg_mixed_oracle, control)
+        assert neg_mixed[0] is ctrl_seg
+        assert neg_mixed[0].control is control
+
+
+@pytest.mark.parametrize("control", [[], ()])
+@pytest.mark.parametrize("ctrl_text", _EMPTY_CONTROL_TEXTS)
+@pytest.mark.parametrize(
+    "body_kind,cuts",
+    [
+        # Leading control with ASCII, CJK, emoji, and ZWJ/VS16 graphemes
+        pytest.param("leading_ascii", [2, 4], id="leading_ascii_partial"),
+        pytest.param("leading_ascii", [2, 5], id="leading_ascii_exact"),
+        pytest.param(
+            "leading_cjk_emoji", [1, 2, 3, 4, 5, 6], id="leading_cjk_emoji_every_col"
+        ),
+        pytest.param("leading_vs16", [1, 2, 3, 4], id="leading_vs16"),
+        # Interior control before, at, and after cuts (including duplicate cut on control)
+        pytest.param("interior_ascii", [2, 4, 6], id="interior_ascii_boundary"),
+        pytest.param("interior_ascii", [1, 3, 6], id="interior_ascii_mid_chunk"),
+        pytest.param("interior_ascii", [2, 2, 4], id="interior_ascii_dup_cut"),
+        pytest.param(
+            "interior_cjk_emoji",
+            [1, 2, 3, 4, 5, 6],
+            id="interior_cjk_emoji_every_col",
+        ),
+        pytest.param("interior_zwj_ascii", [1, 3, 7], id="interior_zwj_ascii"),
+        # Trailing control: exact width, duplicate cut on control, wider final cut, extra cut
+        pytest.param("trailing_ascii", [2, 5], id="trailing_ascii_exact"),
+        pytest.param("trailing_ascii", [2, 5, 5], id="trailing_ascii_dup_cut"),
+        pytest.param("trailing_ascii", [2, 8], id="trailing_ascii_wider"),
+        pytest.param("trailing_ascii", [2, 5, 8], id="trailing_ascii_extra_cut"),
+        pytest.param("trailing_cjk_emoji", [2, 4, 6], id="trailing_cjk_emoji_exact"),
+        pytest.param(
+            "trailing_cjk_emoji", [2, 4, 6, 6], id="trailing_cjk_emoji_dup_cut"
+        ),
+        pytest.param("trailing_cjk_emoji", [2, 4, 8], id="trailing_cjk_emoji_wider"),
+        pytest.param(
+            "trailing_cjk_emoji", [2, 4, 6, 8], id="trailing_cjk_emoji_extra_cut"
+        ),
+        # Control-only and multi-control mixed streams with leading 0 cut
+        pytest.param("control_only", [2], id="control_only"),
+        pytest.param("control_only", [0, 2], id="control_only_leading_zero"),
+        pytest.param("multi_mixed", [0, 1, 3, 6, 8], id="multi_mixed"),
+    ],
+)
+def test_empty_sequence_control_divide_matches_non_empty_control(
+    control: Sequence[ControlCode],
+    ctrl_text: str,
+    body_kind: str,
+    cuts: list[int],
+) -> None:
+    """Segment.divide handles empty-sequence controls identically to non-empty controls."""
+
+    def build_segments(ctrl: Sequence[ControlCode]) -> list[Segment]:
+        c = Segment(ctrl_text, None, ctrl)
+        c2 = Segment("ctrl", Style(dim=True), ctrl)
+        if body_kind == "leading_ascii":
+            return [c, Segment("world")]
+        if body_kind == "leading_cjk_emoji":
+            return [c, Segment("你好🚀")]
+        if body_kind == "leading_vs16":
+            return [c, Segment("a\u2764\ufe0fb")]
+        if body_kind == "interior_ascii":
+            return [Segment("ab"), c, Segment("cdef")]
+        if body_kind == "interior_cjk_emoji":
+            return [Segment("你"), c, Segment("好🚀")]
+        if body_kind == "interior_zwj_ascii":
+            return [Segment("👩\u200d🔧"), c, Segment("world")]
+        if body_kind == "trailing_ascii":
+            return [Segment("world"), c]
+        if body_kind == "trailing_cjk_emoji":
+            return [Segment("你好🚀"), c]
+        if body_kind == "control_only":
+            return [c]
+        if body_kind == "multi_mixed":
+            return [c, c2, Segment("ab"), c, Segment("你好"), c2]
+        raise AssertionError(f"Unknown body_kind: {body_kind}")
+
+    segments = build_segments(control)
+    oracle_segments = build_segments(_BELL_CONTROL)
+    orig_controls = [seg for seg in segments if seg.is_control]
+
+    chunks = list(Segment.divide(segments, cuts))
+    oracle_chunks = list(Segment.divide(oracle_segments, cuts))
+
+    assert chunks == [_replace_control(chunk, control) for chunk in oracle_chunks]
+    assert len(chunks) == len(cuts)
+
+    total_width = Segment.get_line_length(segments)
+    prev_cut = 0
+    for cut, chunk in zip(cuts, chunks):
+        expected_width = min(cut, total_width) - min(prev_cut, total_width)
+        assert Segment.get_line_length(chunk) == expected_width
+        assert sum(seg.cell_length for seg in chunk) == expected_width
+        for seg in chunk:
+            if seg.is_control:
+                assert any(seg is orig for orig in orig_controls)
+                assert seg.control is control
+        prev_cut = cut
+
+
+@pytest.mark.parametrize("control", [[], ()])
+@pytest.mark.parametrize("ctrl_text", _EMPTY_CONTROL_TEXTS)
+def test_empty_sequence_control_divide_explicit_chunks_and_edge_cuts(
+    control: Sequence[ControlCode], ctrl_text: str
+) -> None:
+    """Segment.divide yields exact expected chunks and preserves parity on edge cuts."""
+    c = Segment(ctrl_text, None, control)
+    b = Segment(ctrl_text, None, _BELL_CONTROL)
+
+    # Concrete literal expected chunks (guards against shared bugs hidden by oracle-only checks)
+    leading = list(Segment.divide([c, Segment("world")], [2, 4]))
+    assert leading == [[c, Segment("wo")], [Segment("rl")]]
+    assert leading[0][0] is c
+
+    leading_wide = list(Segment.divide([c, Segment("你好🚀")], [1, 3, 6]))
+    assert leading_wide == [[c, Segment(" ")], [Segment("  ")], [Segment(" 🚀")]]
+    assert leading_wide[0][0] is c
+
+    interior = list(Segment.divide([Segment("ab"), c, Segment("cdef")], [2, 4, 6]))
+    assert interior == [[Segment("ab")], [c, Segment("cd")], [Segment("ef")]]
+    assert interior[1][0] is c
+
+    interior_dup = list(Segment.divide([Segment("ab"), c, Segment("cdef")], [2, 2, 4]))
+    assert interior_dup == [[Segment("ab")], [c], [Segment("cd")]]
+    assert interior_dup[1][0] is c
+
+    trailing_wider = list(Segment.divide([Segment("world"), c], [2, 8]))
+    assert trailing_wider == [[Segment("wo")], [Segment("rld"), c]]
+    assert trailing_wider[1][1] is c
+
+    trailing_dup = list(Segment.divide([Segment("world"), c], [2, 5, 5]))
+    assert trailing_dup == [[Segment("wo")], [Segment("rld")], [c]]
+    assert trailing_dup[2][0] is c
+
+    # Edge cuts: empty, zero, negative, and non-monotonic cuts match non-empty control
+    for segs, oracle_segs in (
+        ([c, Segment("world")], [b, Segment("world")]),
+        ([Segment("ab"), c, Segment("cdef")], [Segment("ab"), b, Segment("cdef")]),
+    ):
+        for cuts in ([], [0], [-2], [-2, 2], [5, 2], [5, 2, 10]):
+            got = list(Segment.divide(segs, cuts))
+            expected = [
+                _replace_control(chunk, control)
+                for chunk in Segment.divide(oracle_segs, cuts)
+            ]
+            assert got == expected
+            for chunk in got:
+                for seg in chunk:
+                    if seg.is_control:
+                        assert seg is c
+                        assert seg.control is control
+
+
+@pytest.mark.parametrize("control", [[], ()])
+def test_empty_sequence_control_subclass_width_and_splitting(
+    control: Sequence[ControlCode],
+) -> None:
+    """Segment subclasses with empty-sequence controls keep zero width and subclass type."""
+    sub_ctrl = SubSegment("你好🚀", Style(color="green"), control)
+    assert sub_ctrl.is_control is True
+    assert sub_ctrl.cell_length == 0
+    assert SubSegment.get_line_length([sub_ctrl, SubSegment("ab")]) == 2
+    assert SubSegment.get_shape([[sub_ctrl, SubSegment("ab")]]) == (2, 1)
+
+    adj_zero = SubSegment.adjust_line_length([sub_ctrl, SubSegment("ab")], 0)
+    assert adj_zero == [sub_ctrl, SubSegment("")]
+    assert adj_zero[0] is sub_ctrl
+    assert type(adj_zero[1]) is SubSegment
+
+    divided = list(SubSegment.divide([sub_ctrl, SubSegment("world")], [2, 4]))
+    assert divided == [[sub_ctrl, SubSegment("wo")], [SubSegment("rl")]]
+    assert divided[0][0] is sub_ctrl
+    assert type(divided[0][1]) is SubSegment
+    assert type(divided[1][0]) is SubSegment
+
+
+@pytest.mark.parametrize("control", [[], ()])
+def test_empty_sequence_control_with_empty_text_parity(
+    control: Sequence[ControlCode],
+) -> None:
+    """Empty-text segments with empty-sequence control match non-empty control across Segment ops."""
+    seg = Segment("", None, control)
+    bell = Segment("", None, _BELL_CONTROL)
+
+    assert seg.is_control is True
+    assert seg.cell_length == 0
+    assert Segment.get_line_length([seg]) == 0
+    assert Segment.get_shape([[seg]]) == (0, 1)
+
+    adj_zero = Segment.adjust_line_length([seg, Segment("hi")], 0)
+    adj_zero_oracle = Segment.adjust_line_length([bell, Segment("hi")], 0)
+    assert adj_zero == _replace_control(adj_zero_oracle, control)
+    assert adj_zero[0] is seg
+    assert adj_zero[0].control is control
+
+    divided = list(Segment.divide([seg, Segment("hi")], [1, 2]))
+    divided_oracle = list(Segment.divide([bell, Segment("hi")], [1, 2]))
+    assert divided == [_replace_control(chunk, control) for chunk in divided_oracle]
