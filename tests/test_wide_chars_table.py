@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import io
 import random
+import re
 from collections.abc import Iterable
 
 import pytest
 
 from rich import box
+from rich.align import VerticalAlignMethod
 from rich.cells import cell_len, split_graphemes
+from rich.color import ColorSystem
 from rich.console import (
     Console,
     ConsoleOptions,
@@ -24,6 +27,7 @@ from rich.segment import Segment
 from rich.style import Style, StyleType
 from rich.table import Column, Table, _Cell
 from rich.text import Text
+from rich.theme import Theme
 
 DANGLING_PREFIXES = (
     "\ufe0f",
@@ -1054,4 +1058,848 @@ def test_table_whitespace_divider_style_subclass_row_and_border_hooks() -> None:
     assert segs_c == _render_segments(slow_both)
     assert _divider_between_a_and_b(segs_c) == Segment(
         " ", Style(color="cyan", bgcolor="yellow")
+    )
+
+
+_OSC8_LINK_ID_RE = re.compile(r"\x1b\]8;id=([^;]+);")
+
+
+def _canonicalize_osc8_ids(ansi: str) -> str:
+    """Replace OSC-8 link IDs with deterministic order-of-first-appearance tokens."""
+    seen: dict[str, str] = {}
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_id = match.group(1)
+        token = seen.get(raw_id)
+        if token is None:
+            token = f"L{len(seen)}"
+            seen[raw_id] = token
+        return f"\x1b]8;id={token};"
+
+    return _OSC8_LINK_ID_RE.sub(_replace, ansi)
+
+
+def _canonical_segment_link_ids(segments: list[Segment]) -> list[str | None]:
+    """Map segment Style._link_id values to deterministic order-of-first-appearance tokens."""
+    seen: dict[str, str] = {}
+    tokens: list[str | None] = []
+    for seg in segments:
+        style = seg.style
+        if style is None or not style.link:
+            tokens.append(None)
+            continue
+        raw_id = style._link_id
+        token = seen.get(raw_id)
+        if token is None:
+            token = f"L{len(seen)}"
+            seen[raw_id] = token
+        tokens.append(token)
+    return tokens
+
+
+def _assert_fast_matches_slow_segments_and_ansi(
+    fast: Table, slow: _SlowPathTable, width: int = 30
+) -> tuple[list[Segment], str]:
+    fast_console = _make_console(width)
+    slow_console = _make_console(width)
+    fast_segs = list(fast_console.render(fast))
+    slow_segs = list(slow_console.render(slow))
+
+    assert fast_segs == slow_segs
+    assert [type(seg.style) for seg in fast_segs] == [
+        type(seg.style) for seg in slow_segs
+    ]
+    assert _canonical_segment_link_ids(fast_segs) == _canonical_segment_link_ids(
+        slow_segs
+    )
+
+    fast_ansi = fast_console._render_buffer(fast_segs)
+    slow_ansi = slow_console._render_buffer(slow_segs)
+    assert _canonicalize_osc8_ids(fast_ansi) == _canonicalize_osc8_ids(slow_ansi)
+    return fast_segs, fast_ansi
+
+
+class _SelfLinkStyle(Style):
+    """Link-bearing Style subclass preserving itself through + without overriding copy()."""
+
+    def __init__(
+        self,
+        tag: str,
+        *,
+        color: str = "cyan",
+        link: str = "https://example.com/self",
+    ) -> None:
+        super().__init__(color=color, link=link)
+        self._tag = tag
+
+    def __add__(self, style: Style | None) -> Style:
+        return self
+
+    def __radd__(self, style: Style | None) -> Style:
+        return self
+
+    def render(
+        self,
+        text: str = "",
+        *,
+        color_system: ColorSystem | None = ColorSystem.TRUECOLOR,
+        legacy_windows: bool = False,
+    ) -> str:
+        inner = super().render(
+            text, color_system=color_system, legacy_windows=legacy_windows
+        )
+        return f"<{self._tag}:{inner}>"
+
+
+class _FreshAddLinkStyle(Style):
+    """Link-bearing Style subclass whose __add__/__radd__ returns a fresh subclass instance."""
+
+    def __init__(
+        self,
+        tag: str,
+        *,
+        color: str = "green",
+        link: str = "https://example.com/fresh",
+    ) -> None:
+        super().__init__(color=color, link=link)
+        self._tag = tag
+
+    def __add__(self, style: Style | None) -> Style:
+        return _FreshAddLinkStyle(
+            self._tag,
+            color="green",
+            link=self.link or "https://example.com/fresh",
+        )
+
+    def __radd__(self, style: Style | None) -> Style:
+        return _FreshAddLinkStyle(
+            self._tag,
+            color="green",
+            link=self.link or "https://example.com/fresh",
+        )
+
+    def render(
+        self,
+        text: str = "",
+        *,
+        color_system: ColorSystem | None = ColorSystem.TRUECOLOR,
+        legacy_windows: bool = False,
+    ) -> str:
+        inner = super().render(
+            text, color_system=color_system, legacy_windows=legacy_windows
+        )
+        return f"<{self._tag}:{inner}>"
+
+
+class _CopyPreservingLinkStyle(Style):
+    """Link-bearing Style subclass overriding copy() and render() (not __add__)."""
+
+    def copy(self) -> Style:
+        copied = super().copy()
+        clone = _CopyPreservingLinkStyle.__new__(_CopyPreservingLinkStyle)
+        for slot in Style.__slots__:
+            setattr(clone, slot, getattr(copied, slot))
+        return clone
+
+    def render(
+        self,
+        text: str = "",
+        *,
+        color_system: ColorSystem | None = ColorSystem.TRUECOLOR,
+        legacy_windows: bool = False,
+    ) -> str:
+        inner = super().render(
+            text, color_system=color_system, legacy_windows=legacy_windows
+        )
+        return f"<COPY:{inner}>"
+
+
+def _build_pair_for_style_slot(
+    style_slot: str,
+    style: Style,
+    *,
+    padding: tuple[int, int],
+    vertical: VerticalAlignMethod,
+    table_box: box.Box | None,
+) -> tuple[Table, _SlowPathTable]:
+    table_header_style: StyleType = (
+        style if style_slot == "table.header_style" else "bold"
+    )
+    table_footer_style: StyleType = (
+        style if style_slot == "table.footer_style" else "bold"
+    )
+    row_styles: list[StyleType] = [style] if style_slot == "table.row_styles" else []
+    col_style: StyleType = style if style_slot == "column.style" else ""
+    col_header_style: StyleType = style if style_slot == "column.header_style" else ""
+    col_footer_style: StyleType = style if style_slot == "column.footer_style" else ""
+    row_style: StyleType | None = style if style_slot == "row.style" else None
+
+    fast = Table(
+        box=table_box,
+        padding=padding,
+        show_header=True,
+        show_footer=True,
+        header_style=table_header_style,
+        footer_style=table_footer_style,
+        row_styles=row_styles,
+    )
+    slow = _SlowPathTable(
+        box=table_box,
+        padding=padding,
+        show_header=True,
+        show_footer=True,
+        header_style=table_header_style,
+        footer_style=table_footer_style,
+        row_styles=row_styles,
+    )
+    for tbl in (fast, slow):
+        tbl.add_column(
+            "H1",
+            footer="F1",
+            width=4,
+            justify="default",
+            style=col_style,
+            header_style=col_header_style,
+            footer_style=col_footer_style,
+            vertical=vertical,
+        )
+        tbl.add_column("H2a\nH2b", footer="F2a\nF2b")
+        tbl.add_row("D1", "D2a\nD2b\nD2c", style=row_style)
+    return fast, slow
+
+
+@pytest.mark.parametrize(
+    "style_slot",
+    [
+        "column.style",
+        "table.header_style",
+        "table.footer_style",
+        "column.header_style",
+        "column.footer_style",
+        "table.row_styles",
+        "row.style",
+    ],
+)
+@pytest.mark.parametrize("padding", [(0, 0), (0, 1)])
+@pytest.mark.parametrize("vertical", ["top", "middle", "bottom"])
+@pytest.mark.parametrize("table_box", [box.SQUARE, box.SIMPLE, box.MINIMAL, None])
+def test_table_vertical_align_link_style_subclass_preserves_type_and_render_hook(
+    style_slot: str,
+    padding: tuple[int, int],
+    vertical: VerticalAlignMethod,
+    table_box: box.Box | None,
+) -> None:
+    """Vertical-alignment fill lines preserve link-bearing Style subclasses and render() hooks."""
+    sub_style = _SelfLinkStyle("SUB")
+    fast, slow = _build_pair_for_style_slot(
+        style_slot,
+        sub_style,
+        padding=padding,
+        vertical=vertical,
+        table_box=table_box,
+    )
+    fast_segs, fast_ansi = _assert_fast_matches_slow_segments_and_ansi(fast, slow)
+
+    expected_width = 4 + 2 * padding[1]
+    expected_fill_count = 1 if "header" in style_slot or "footer" in style_slot else 2
+    fill_segs = [
+        seg
+        for seg in fast_segs
+        if seg.text == " " * expected_width
+        and seg.style is not None
+        and seg.style.link == "https://example.com/self"
+    ]
+    assert len(fill_segs) == expected_fill_count
+    assert all(type(seg.style) is _SelfLinkStyle for seg in fill_segs)
+    check_console = _make_console(30)
+    assert all(
+        check_console._render_buffer([seg]).startswith("<SUB:") for seg in fill_segs
+    )
+    assert "<SUB:" in fast_ansi
+
+
+@pytest.mark.parametrize("padding", [(0, 0), (0, 1)])
+@pytest.mark.parametrize("vertical", ["top", "middle", "bottom"])
+@pytest.mark.parametrize("table_box", [box.SQUARE, box.SIMPLE, box.MINIMAL, None])
+def test_table_vertical_align_link_style_fresh_add_and_copy_subclasses(
+    padding: tuple[int, int],
+    vertical: VerticalAlignMethod,
+    table_box: box.Box | None,
+) -> None:
+    """Subclasses creating fresh instances in __add__/__radd__ or copy() keep fresh link IDs on fill lines."""
+    check_console = _make_console(30)
+    expected_width = 4 + 2 * padding[1]
+
+    # Case 1: __add__/__radd__ returns fresh subclass instance (distinct _link_id per call)
+    for style_slot in (
+        "column.style",
+        "table.header_style",
+        "table.footer_style",
+        "column.header_style",
+        "column.footer_style",
+        "table.row_styles",
+        "row.style",
+    ):
+        fast, slow = _build_pair_for_style_slot(
+            style_slot,
+            _FreshAddLinkStyle("FRESH"),
+            padding=padding,
+            vertical=vertical,
+            table_box=table_box,
+        )
+        fast_segs, _ = _assert_fast_matches_slow_segments_and_ansi(fast, slow)
+        expected_fill_count = (
+            1 if "header" in style_slot or "footer" in style_slot else 2
+        )
+        fill_segs = [
+            seg
+            for seg in fast_segs
+            if seg.text == " " * expected_width
+            and seg.style is not None
+            and seg.style.link == "https://example.com/fresh"
+        ]
+        non_fill_segs = [
+            seg
+            for seg in fast_segs
+            if seg.text != " " * expected_width
+            and seg.style is not None
+            and seg.style.link == "https://example.com/fresh"
+        ]
+        assert len(fill_segs) == expected_fill_count
+        assert non_fill_segs
+        assert all(type(seg.style) is _FreshAddLinkStyle for seg in fill_segs)
+        assert all(
+            check_console._render_buffer([seg]).startswith("<FRESH:")
+            for seg in fill_segs
+        )
+        fill_ids = {seg.style._link_id for seg in fill_segs if seg.style is not None}
+        non_fill_ids = {
+            seg.style._link_id for seg in non_fill_segs if seg.style is not None
+        }
+        assert fill_ids.isdisjoint(non_fill_ids)
+
+    # Case 2: subclass overrides copy() (not __add__) with null base styles
+    copy_style = _CopyPreservingLinkStyle(
+        color="magenta", link="https://example.com/copy"
+    )
+    for slot in (
+        "column.style",
+        "table.header_style",
+        "table.footer_style",
+        "column.header_style",
+        "column.footer_style",
+        "table.row_styles",
+        "row.style",
+    ):
+        fast_copy = Table(
+            box=table_box,
+            padding=padding,
+            show_header=True,
+            show_footer=True,
+            header_style=copy_style if slot == "table.header_style" else "",
+            footer_style=copy_style if slot == "table.footer_style" else "",
+            row_styles=[copy_style] if slot == "table.row_styles" else [],
+        )
+        slow_copy = _SlowPathTable(
+            box=table_box,
+            padding=padding,
+            show_header=True,
+            show_footer=True,
+            header_style=copy_style if slot == "table.header_style" else "",
+            footer_style=copy_style if slot == "table.footer_style" else "",
+            row_styles=[copy_style] if slot == "table.row_styles" else [],
+        )
+        for tbl in (fast_copy, slow_copy):
+            tbl.add_column(
+                "H1",
+                footer="F1",
+                width=4,
+                justify="default",
+                style=copy_style if slot == "column.style" else "",
+                header_style=copy_style if slot == "column.header_style" else "",
+                footer_style=copy_style if slot == "column.footer_style" else "",
+                vertical=vertical,
+            )
+            tbl.add_column("H2a\nH2b", footer="F2a\nF2b")
+            tbl.add_row(
+                "D1",
+                "D2a\nD2b\nD2c",
+                style=copy_style if slot == "row.style" else None,
+            )
+        copy_segs, _ = _assert_fast_matches_slow_segments_and_ansi(fast_copy, slow_copy)
+        expected_fill_count = 1 if "header" in slot or "footer" in slot else 2
+        fill_segs = [
+            seg
+            for seg in copy_segs
+            if seg.text == " " * expected_width
+            and seg.style is not None
+            and seg.style.link == "https://example.com/copy"
+        ]
+        non_fill_segs = [
+            seg
+            for seg in copy_segs
+            if seg.text != " " * expected_width
+            and seg.style is not None
+            and seg.style.link == "https://example.com/copy"
+        ]
+        assert len(fill_segs) == expected_fill_count
+        assert non_fill_segs
+        assert all(type(seg.style) is _CopyPreservingLinkStyle for seg in fill_segs)
+        assert all(
+            check_console._render_buffer([seg]).startswith("<COPY:")
+            for seg in fill_segs
+        )
+        fill_ids = {seg.style._link_id for seg in fill_segs if seg.style is not None}
+        non_fill_ids = {
+            seg.style._link_id for seg in non_fill_segs if seg.style is not None
+        }
+        assert fill_ids.isdisjoint(non_fill_ids)
+
+
+@pytest.mark.parametrize("padding", [(0, 0), (0, 1)])
+def test_table_vertical_align_link_style_subclass_zero_line_and_null_row_radd(
+    padding: tuple[int, int],
+) -> None:
+    """Zero-line neighbor cells and null-like row.style __radd__ keep link-bearing Style subclasses."""
+
+    class _ZeroLine:
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            if False:
+                yield Segment("")
+
+        def __rich_measure__(
+            self, console: Console, options: ConsoleOptions
+        ) -> Measurement:
+            return Measurement(0, 0)
+
+    class _NullToLinkRaddStyle(Style):
+        def __init__(self, *, stage: int = 0) -> None:
+            super().__init__()
+            self._stage = stage
+
+        def __radd__(self, style: Style | None) -> Style:
+            if self._stage == 0:
+                return _NullToLinkRaddStyle(stage=1)
+            return _SelfLinkStyle("NULL_RADD")
+
+    assert bool(_NullToLinkRaddStyle()) is False
+    check_console = _make_console(30)
+
+    # Case 1: 0-line renderable in column with link-bearing Style subclass next to 2-line neighbor
+    fast_zero = Table(box=box.SQUARE, padding=padding, show_header=False)
+    slow_zero = _SlowPathTable(box=box.SQUARE, padding=padding, show_header=False)
+    for tbl in (fast_zero, slow_zero):
+        tbl.add_column(width=3, style=_SelfLinkStyle("ZERO"))
+        tbl.add_column()
+        tbl.add_row(_ZeroLine(), "L1\nL2")
+    zero_segs, _ = _assert_fast_matches_slow_segments_and_ansi(fast_zero, slow_zero)
+    zero_width = 3 + 2 * padding[1]
+    zero_fills = [
+        seg
+        for seg in zero_segs
+        if seg.text == " " * zero_width
+        and seg.style is not None
+        and seg.style.link == "https://example.com/self"
+    ]
+    assert len(zero_fills) == 2
+    assert all(type(seg.style) is _SelfLinkStyle for seg in zero_fills)
+    assert all(
+        check_console._render_buffer([seg]).startswith("<ZERO:") for seg in zero_fills
+    )
+
+    # Case 2: null-like row.style __radd__ stays null-like after get_row_style, emits link subclass per cell
+    fast_null = Table(box=box.SIMPLE, padding=padding, show_header=False)
+    slow_null = _SlowPathTable(box=box.SIMPLE, padding=padding, show_header=False)
+    for tbl in (fast_null, slow_null):
+        tbl.add_column()
+        tbl.add_column()
+        tbl.add_row("D1", "D2a\nD2b\nD2c", style=_NullToLinkRaddStyle())
+    null_segs, _ = _assert_fast_matches_slow_segments_and_ansi(fast_null, slow_null)
+    null_width = 2 + 2 * padding[1]
+    null_fills = [
+        seg
+        for seg in null_segs
+        if seg.text == " " * null_width
+        and seg.style is not None
+        and seg.style.link == "https://example.com/self"
+    ]
+    assert len(null_fills) == 2
+    assert all(type(seg.style) is _SelfLinkStyle for seg in null_fills)
+    assert all(
+        check_console._render_buffer([seg]).startswith("<NULL_RADD:")
+        for seg in null_fills
+    )
+
+
+@pytest.mark.parametrize(
+    "style_slot",
+    [
+        "column.style",
+        "table.header_style",
+        "table.footer_style",
+        "column.header_style",
+        "column.footer_style",
+        "table.row_styles",
+        "row.style",
+    ],
+)
+@pytest.mark.parametrize("padding", [(0, 0), (0, 1)])
+@pytest.mark.parametrize("vertical", ["top", "middle", "bottom"])
+@pytest.mark.parametrize("table_box", [box.SQUARE, box.SIMPLE, box.MINIMAL, None])
+def test_table_vertical_align_exact_linked_style_matches_slow_path_and_fresh_link_id(
+    style_slot: str,
+    padding: tuple[int, int],
+    vertical: VerticalAlignMethod,
+    table_box: box.Box | None,
+) -> None:
+    """Exact Style(link=...) vertical-alignment fill lines keep fresh _link_id matching slow path."""
+    exact_style = Style(color="cyan", link="https://example.com/exact")
+    fast, slow = _build_pair_for_style_slot(
+        style_slot,
+        exact_style,
+        padding=padding,
+        vertical=vertical,
+        table_box=table_box,
+    )
+    fast_segs, _ = _assert_fast_matches_slow_segments_and_ansi(fast, slow)
+
+    expected_width = 4 + 2 * padding[1]
+    expected_fill_count = 1 if "header" in style_slot or "footer" in style_slot else 2
+    fill_segs = [
+        seg
+        for seg in fast_segs
+        if seg.text == " " * expected_width
+        and seg.style is not None
+        and seg.style.link == "https://example.com/exact"
+    ]
+    non_fill_segs = [
+        seg
+        for seg in fast_segs
+        if seg.text != " " * expected_width
+        and seg.style is not None
+        and seg.style.link == "https://example.com/exact"
+    ]
+    assert len(fill_segs) == expected_fill_count
+    assert non_fill_segs
+    assert all(type(seg.style) is Style for seg in fill_segs)
+    fill_ids = {seg.style._link_id for seg in fill_segs if seg.style is not None}
+    non_fill_ids = {
+        seg.style._link_id for seg in non_fill_segs if seg.style is not None
+    }
+    assert all(fill_ids)
+    assert fill_ids.isdisjoint(non_fill_ids)
+
+
+def test_table_vertical_align_link_style_mixed_operands_and_overrides() -> None:
+    """Mixed exact/subclass operands, .vertical overrides, vertical padding, get_row_style, falsy & themed link subclasses."""
+
+    class _MergeLinkStyle(Style):
+        def __init__(
+            self,
+            tag: str = "MERGE",
+            *,
+            color: str = "yellow",
+            link: str | None = None,
+        ) -> None:
+            super().__init__(color=color, link=link)
+            self._tag = tag
+
+        def __add__(self, style: Style | None) -> Style:
+            merged_link = (style.link if style is not None else None) or self.link
+            return _MergeLinkStyle(self._tag, color="yellow", link=merged_link)
+
+        def __radd__(self, style: Style | None) -> Style:
+            merged_link = (style.link if style is not None else None) or self.link
+            return _MergeLinkStyle(self._tag, color="yellow", link=merged_link)
+
+        def render(
+            self,
+            text: str = "",
+            *,
+            color_system: ColorSystem | None = ColorSystem.TRUECOLOR,
+            legacy_windows: bool = False,
+        ) -> str:
+            inner = super().render(
+                text, color_system=color_system, legacy_windows=legacy_windows
+            )
+            return f"<{self._tag}:{inner}>"
+
+    class _VerticalOverrideRenderable:
+        def __init__(self, text: str, vertical: VerticalAlignMethod) -> None:
+            self._text = text
+            self.vertical = vertical
+
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            yield Segment(self._text)
+
+        def __rich_measure__(
+            self, console: Console, options: ConsoleOptions
+        ) -> Measurement:
+            return Measurement(len(self._text), len(self._text))
+
+    class _CustomRowStyleFast(Table):
+        def __init__(self, row_style: Style, **kwargs: object) -> None:
+            super().__init__(box=box.SQUARE, padding=(0, 1))
+            self._custom_row_style = row_style
+
+        def get_row_style(self, console: Console, index: int) -> StyleType:
+            return self._custom_row_style
+
+    class _CustomRowStyleSlow(_SlowPathTable):
+        def __init__(self, row_style: Style, **kwargs: object) -> None:
+            super().__init__(box=box.SQUARE, padding=(0, 1))
+            self._custom_row_style = row_style
+
+        def get_row_style(self, console: Console, index: int) -> StyleType:
+            return self._custom_row_style
+
+    class _FalsyLinkStyle(Style):
+        def __bool__(self) -> bool:
+            return False
+
+        def __add__(self, style: Style | None) -> Style:
+            return self
+
+        def __radd__(self, style: Style | None) -> Style:
+            return self
+
+        def render(
+            self,
+            text: str = "",
+            *,
+            color_system: ColorSystem | None = ColorSystem.TRUECOLOR,
+            legacy_windows: bool = False,
+        ) -> str:
+            inner = super().render(
+                text, color_system=color_system, legacy_windows=legacy_windows
+            )
+            return f"<FALSY:{inner}>"
+
+    class _PlainRenderOnlyStyle(Style):
+        def render(
+            self,
+            text: str = "",
+            *,
+            color_system: ColorSystem | None = ColorSystem.TRUECOLOR,
+            legacy_windows: bool = False,
+        ) -> str:
+            inner = super().render(
+                text, color_system=color_system, legacy_windows=legacy_windows
+            )
+            return f"<PLAIN:{inner}>"
+
+    exact_link = Style(color="cyan", link="https://example.com/mixed")
+    merge_no_link = _MergeLinkStyle("MIX", link=None)
+    check_console = _make_console(30)
+
+    # 1. Mixed operands: exact linked LHS + non-link subclass RHS, and non-link subclass LHS + exact linked RHS
+    for pad in ((0, 0), (0, 1), (1, 1)):
+        for lhs_is_exact in (True, False):
+            fast = Table(
+                box=box.SQUARE,
+                padding=pad,
+                show_header=True,
+                show_footer=True,
+                header_style=exact_link if lhs_is_exact else merge_no_link,
+                footer_style=exact_link if lhs_is_exact else merge_no_link,
+            )
+            slow = _SlowPathTable(
+                box=box.SQUARE,
+                padding=pad,
+                show_header=True,
+                show_footer=True,
+                header_style=exact_link if lhs_is_exact else merge_no_link,
+                footer_style=exact_link if lhs_is_exact else merge_no_link,
+            )
+            for tbl in (fast, slow):
+                tbl.add_column(
+                    "H1",
+                    footer="F1",
+                    style=exact_link if lhs_is_exact else merge_no_link,
+                    header_style=merge_no_link if lhs_is_exact else exact_link,
+                    footer_style=merge_no_link if lhs_is_exact else exact_link,
+                    vertical="middle",
+                )
+                tbl.add_column("H2a\nH2b", footer="F2a\nF2b")
+                tbl.add_row(
+                    "D1",
+                    "D2a\nD2b\nD2c",
+                    style=merge_no_link if lhs_is_exact else exact_link,
+                )
+            segs, ansi = _assert_fast_matches_slow_segments_and_ansi(fast, slow)
+            expected_width = 2 + 2 * pad[1]
+            fill_segs = [
+                seg
+                for seg in segs
+                if seg.text == " " * expected_width
+                and seg.style is not None
+                and seg.style.link == "https://example.com/mixed"
+            ]
+            assert len(fill_segs) >= 4
+            assert all(type(seg.style) is _MergeLinkStyle for seg in fill_segs)
+            assert all(
+                check_console._render_buffer([seg]).startswith("<MIX:")
+                for seg in fill_segs
+            )
+            assert "<MIX:" in ansi
+
+    # 2. Custom renderable .vertical override with link-bearing Style subclasses & exact linked Style
+    for vert in ("top", "middle", "bottom"):
+        for pad in ((0, 0), (0, 1), (1, 1)):
+            for st in (
+                _SelfLinkStyle("VERT"),
+                _FreshAddLinkStyle("VERT"),
+                _CopyPreservingLinkStyle(color="magenta", link="https://example.com/v"),
+                exact_link,
+            ):
+                fast_v = Table(box=box.SQUARE, padding=pad)
+                slow_v = _SlowPathTable(box=box.SQUARE, padding=pad)
+                for tbl in (fast_v, slow_v):
+                    tbl.add_column("H1", style=st, vertical="top")
+                    tbl.add_column("H2")
+                    tbl.add_row(_VerticalOverrideRenderable("X", vert), "A\nB\nC")
+                _assert_fast_matches_slow_segments_and_ansi(fast_v, slow_v)
+
+    # 3. Custom Table.get_row_style returning link-bearing Style subclasses & exact linked Style
+    for st in (
+        _SelfLinkStyle("GRS"),
+        _FreshAddLinkStyle("GRS"),
+        exact_link,
+    ):
+        fast_g = _CustomRowStyleFast(st)
+        slow_g = _CustomRowStyleSlow(st)
+        for tbl in (fast_g, slow_g):
+            tbl.add_column("H1", vertical="bottom")
+            tbl.add_column("H2")
+            tbl.add_row("D1", "A\nB\nC")
+        segs_g, _ = _assert_fast_matches_slow_segments_and_ansi(fast_g, slow_g)
+        fill_g = [
+            seg
+            for seg in segs_g
+            if seg.text == "    "
+            and seg.style is not None
+            and seg.style.link == st.link
+        ]
+        assert len(fill_g) == 2
+        assert all(type(seg.style) is type(st) for seg in fill_g)
+
+    # 4. Falsy link-bearing Style subclass & render-only subclasses (with and without link)
+    falsy_link = _FalsyLinkStyle(color="cyan", link="https://example.com/falsy")
+    assert bool(falsy_link) is False
+    fast_f = Table(
+        box=box.SIMPLE,
+        padding=(0, 1),
+        show_header=True,
+        show_footer=True,
+        row_styles=[falsy_link],
+    )
+    slow_f = _SlowPathTable(
+        box=box.SIMPLE,
+        padding=(0, 1),
+        show_header=True,
+        show_footer=True,
+        row_styles=[falsy_link],
+    )
+    for tbl in (fast_f, slow_f):
+        tbl.add_column(
+            "H1",
+            footer="F1",
+            header_style=falsy_link,
+            footer_style=falsy_link,
+            vertical="middle",
+        )
+        tbl.add_column("H2a\nH2b", footer="F2a\nF2b")
+        tbl.add_row("D1", "A\nB\nC")
+    segs_f, _ = _assert_fast_matches_slow_segments_and_ansi(fast_f, slow_f)
+    falsy_fills = [
+        seg
+        for seg in segs_f
+        if seg.text == "    "
+        and seg.style is not None
+        and type(seg.style) is _FalsyLinkStyle
+        and seg.style.link == "https://example.com/falsy"
+    ]
+    assert len(falsy_fills) == 2
+
+    for plain_st in (
+        _PlainRenderOnlyStyle(color="cyan", link="https://example.com/plain"),
+        _PlainRenderOnlyStyle(color="cyan"),
+    ):
+        fast_p = Table(box=box.SQUARE, padding=(0, 1), show_footer=True)
+        slow_p = _SlowPathTable(box=box.SQUARE, padding=(0, 1), show_footer=True)
+        for tbl in (fast_p, slow_p):
+            tbl.add_column("H1", footer="F1", style=plain_st)
+            tbl.add_column("H2a\nH2b", footer="F2a\nF2b")
+            tbl.add_row("D1", "A\nB\nC")
+        _assert_fast_matches_slow_segments_and_ansi(fast_p, slow_p)
+
+    # 5. Theme-resolved copy-preserving link Style subclass
+    theme = Theme(
+        {
+            "sublink": _CopyPreservingLinkStyle(
+                color="magenta", link="https://example.com/t"
+            )
+        }
+    )
+    fast_th = Table(
+        box=box.SQUARE,
+        padding=(0, 1),
+        show_header=True,
+        show_footer=True,
+        header_style="sublink",
+        footer_style="sublink",
+    )
+    slow_th = _SlowPathTable(
+        box=box.SQUARE,
+        padding=(0, 1),
+        show_header=True,
+        show_footer=True,
+        header_style="sublink",
+        footer_style="sublink",
+    )
+    for tbl in (fast_th, slow_th):
+        tbl.add_column("H1", footer="F1", style="sublink", vertical="middle")
+        tbl.add_column("H2a\nH2b", footer="F2a\nF2b")
+        tbl.add_row("D1", "A\nB\nC")
+    fc_th = Console(
+        file=io.StringIO(),
+        width=30,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        theme=theme,
+        _environ={},
+    )
+    sc_th = Console(
+        file=io.StringIO(),
+        width=30,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        theme=theme,
+        _environ={},
+    )
+    fast_th_segs = list(fc_th.render(fast_th))
+    slow_th_segs = list(sc_th.render(slow_th))
+    assert fast_th_segs == slow_th_segs
+    assert [type(seg.style) for seg in fast_th_segs] == [
+        type(seg.style) for seg in slow_th_segs
+    ]
+    assert _canonical_segment_link_ids(fast_th_segs) == _canonical_segment_link_ids(
+        slow_th_segs
+    )
+    assert _canonicalize_osc8_ids(
+        fc_th._render_buffer(fast_th_segs)
+    ) == _canonicalize_osc8_ids(sc_th._render_buffer(slow_th_segs))
+    assert any(
+        seg.text == "    " and type(seg.style) is _CopyPreservingLinkStyle
+        for seg in fast_th_segs
     )

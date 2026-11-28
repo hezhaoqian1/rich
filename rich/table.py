@@ -1265,8 +1265,10 @@ class Table(JupyterMixin):
                             spec = col_specs[col_index]
                             if header_row:
                                 vertical: VerticalAlignMethod = "bottom"
+                                align_base_style = spec.header_style
                             elif footer_row:
                                 vertical = "top"
+                                align_base_style = spec.footer_style
                             else:
                                 vertical = (
                                     getattr(
@@ -1274,9 +1276,16 @@ class Table(JupyterMixin):
                                     )
                                     or spec.column.vertical
                                 )
-                            align_style = cell_styles[col_index]
-                            if align_style.link:
-                                align_style = align_style.copy()
+                                align_base_style = spec.cell_style
+                            if (
+                                not row_style_exact
+                                or type(align_base_style) is not Style
+                            ):
+                                align_style = align_base_style + row_style
+                            else:
+                                align_style = cell_styles[col_index]
+                                if align_style.link:
+                                    align_style = align_style.copy()
                             if vertical == "top":
                                 cells[col_index] = align_top(
                                     cell, spec.width, row_height, align_style
