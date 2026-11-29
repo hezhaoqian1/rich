@@ -5,12 +5,12 @@ from __future__ import annotations
 import io
 import random
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import pytest
 
 from rich import box
-from rich.align import VerticalAlignMethod
+from rich.align import Align, VerticalAlignMethod
 from rich.cells import cell_len, split_graphemes
 from rich.color import ColorSystem
 from rich.console import (
@@ -19,15 +19,19 @@ from rich.console import (
     HighlighterType,
     JustifyMethod,
     OverflowMethod,
+    RenderableType,
     RenderResult,
 )
 from rich.measure import Measurement
-from rich.padding import PaddingDimensions
+from rich.padding import Padding, PaddingDimensions
+from rich.panel import Panel
+from rich.pretty import Pretty
 from rich.segment import Segment
 from rich.style import Style, StyleType
 from rich.table import Column, Table, _Cell
 from rich.text import Text
 from rich.theme import Theme
+from rich.tree import Tree
 
 DANGLING_PREFIXES = (
     "\ufe0f",
@@ -1903,3 +1907,433 @@ def test_table_vertical_align_link_style_mixed_operands_and_overrides() -> None:
         seg.text == "    " and type(seg.style) is _CopyPreservingLinkStyle
         for seg in fast_th_segs
     )
+
+
+def _assert_fast_matches_slow_measure_and_render(
+    fast: Table, slow: _SlowPathTable, width: int
+) -> tuple[Measurement, list[str]]:
+    """Assert fast Table and _SlowPathTable match on measure, direct column measure, and render."""
+    con = _make_console(width)
+    for fcol, scol in zip(fast.columns, slow.columns):
+        assert fast._measure_column(con, con.options, fcol) == slow._measure_column(
+            con, con.options, scol
+        )
+    fast_raw = fast.__rich_measure__(con, con.options)
+    slow_raw = slow.__rich_measure__(con, con.options)
+    assert fast_raw == slow_raw
+
+    fast_measured = Measurement.get(con, con.options, fast)
+    slow_measured = Measurement.get(con, con.options, slow)
+    assert fast_measured == slow_measured
+
+    if width >= 1:
+        _assert_fast_matches_slow_segments_and_ansi(fast, slow, width=width)
+        lines = _render_lines(fast, width)
+    else:
+        lines = []
+    return fast_measured, lines
+
+
+def test_table_measure_column_subtracts_padding_for_cjk_width_sensitive_renderables() -> (
+    None
+):
+    """Fast-path _measure_column subtracts padding_width and matches _SlowPathTable without bloat."""
+    data = {"键甲": "值甲", "键乙": "值乙"}  # single-line=32, wrapped=19
+    data_emoji = {
+        "状态 🚀": "正常 👍🏽",
+        "地区 🇺🇸": "東京",
+    }  # single-line=41, wrapped=25
+
+    # 1. Direct Pretty in Table at exact padding boundary (w=34, 35 wrap to 19+2+2=23; w=36 fits 32+2+2=36)
+    for width, expected_w in ((34, 23), (35, 23), (36, 36)):
+        fast = Table(box=box.SQUARE)
+        slow = _SlowPathTable(box=box.SQUARE)
+        for tbl in (fast, slow):
+            tbl.add_column("结构")
+            tbl.add_row(Pretty(data))
+        measured, lines = _assert_fast_matches_slow_measure_and_render(
+            fast, slow, width
+        )
+        assert measured == Measurement(expected_w, expected_w)
+        assert lines
+        assert all(cell_len(line) == expected_w for line in lines)
+
+    # 2. Emoji/skin-tone/flag Pretty at exact padding boundary (single-line=41 -> w=43,44 wrap to 25+4=29; w=45 fits)
+    for width, expected_w in ((43, 29), (44, 29), (45, 45)):
+        fast_e = Table(box=box.SQUARE)
+        slow_e = _SlowPathTable(box=box.SQUARE)
+        for tbl in (fast_e, slow_e):
+            tbl.add_column("节点 🚀")
+            tbl.add_row(Pretty(data_emoji))
+        measured_e, lines_e = _assert_fast_matches_slow_measure_and_render(
+            fast_e, slow_e, width
+        )
+        assert measured_e == Measurement(expected_w, expected_w)
+        assert all(cell_len(line) == expected_w for line in lines_e)
+        for line in lines_e:
+            assert not line.startswith(DANGLING_PREFIXES)
+
+    # 3. Padding.indent(Pretty), Align(Pretty), Panel.fit(Pretty), Tree(Pretty), Nested Table(Pretty)
+    def _make_tree() -> Tree:
+        tree = Tree("根节点 🚀")
+        tree.add(Pretty(data))
+        return tree
+
+    def _make_inner_table(slow_mode: bool) -> Table:
+        inner = _SlowPathTable(box=box.SQUARE) if slow_mode else Table(box=box.SQUARE)
+        inner.add_column("项")
+        inner.add_row(Pretty(data))
+        return inner
+
+    # Width chosen so full options.max_width fits single-line, but subtracting table padding (2) forces wrap
+    cases: list[
+        tuple[
+            Callable[[], RenderableType],
+            Callable[[], RenderableType],
+            int,
+            int,
+        ]
+    ] = [
+        # Padding.indent(Pretty, 4): single=36, wrapped=23; table borders+pad=4 -> w=39 wraps to 27, w=40 fits
+        (
+            lambda: Padding.indent(Pretty(data), 4),
+            lambda: Padding.indent(Pretty(data), 4),
+            39,
+            27,
+        ),
+        # Align.center(Pretty): single=32, wrapped=19; table borders+pad=4 -> w=35 wraps to 23
+        (
+            lambda: Align.center(Pretty(data)),
+            lambda: Align.center(Pretty(data)),
+            35,
+            23,
+        ),
+        # Panel.fit(Pretty): single=36, wrapped=23; table borders+pad=4 -> w=39 wraps to 27
+        (
+            lambda: Panel.fit(Pretty(data), box=box.SQUARE),
+            lambda: Panel.fit(Pretty(data), box=box.SQUARE),
+            39,
+            27,
+        ),
+        # Tree(Pretty): Tree measures child at inner width; w=35 -> inner=31<32 wraps to 19+4+4=27 (not 35)
+        (_make_tree, _make_tree, 35, 27),
+        # Nested Table(Pretty): inner single=36, wrapped=23; outer borders+pad=4 -> w=39 wraps to 27
+        (
+            lambda: _make_inner_table(False),
+            lambda: _make_inner_table(True),
+            39,
+            27,
+        ),
+    ]
+    for make_fast_cell, make_slow_cell, width, expected_w in cases:
+        fast_c = Table(box=box.SQUARE)
+        slow_c = _SlowPathTable(box=box.SQUARE)
+        fast_c.add_column("容器")
+        slow_c.add_column("容器")
+        fast_c.add_row(make_fast_cell())
+        slow_c.add_row(make_slow_cell())
+        measured_c, lines_c = _assert_fast_matches_slow_measure_and_render(
+            fast_c, slow_c, width
+        )
+        assert measured_c == Measurement(expected_w, expected_w)
+        assert all(cell_len(line) == expected_w for line in lines_c)
+
+
+def test_table_measure_column_respects_column_max_width_fast_and_slow() -> None:
+    """Both fast and slow _measure_column clamp measurement width to column.max_width without bloat."""
+    data_short = {"键甲": "值甲", "键乙": "值乙"}  # single-line=32, wrapped=19
+    data_long = {
+        "城市": "北京",
+        "状态": "运行中",
+        "版本": "v2.1",
+    }  # single-line=45, wrapped=21
+
+    # 1. Column(max_width=24) with Pretty: wraps inside 24 to 19 (+2 pad = 21), NOT clamped to 24+2=26
+    for payload, expected_col_w, expected_total in (
+        (data_short, 21, 32),  # 8 ("节点一"+2) + 21 + 3 borders = 32 (not 37)
+        (data_long, 23, 34),  # 8 + 23 + 3 borders = 34 (not 37)
+    ):
+        fast = Table(box=box.SQUARE)
+        slow = _SlowPathTable(box=box.SQUARE)
+        for tbl in (fast, slow):
+            tbl.add_column("名称")
+            tbl.add_column("配置", max_width=24)
+            tbl.add_row("节点一", Pretty(payload))
+        measured, lines = _assert_fast_matches_slow_measure_and_render(fast, slow, 80)
+        assert measured == Measurement(expected_total, expected_total)
+        assert all(cell_len(line) == expected_total for line in lines)
+        con = _make_console(80)
+        assert fast._measure_column(con, con.options, fast.columns[1]) == Measurement(
+            expected_col_w, expected_col_w
+        )
+        assert slow._measure_column(con, con.options, slow.columns[1]) == Measurement(
+            expected_col_w, expected_col_w
+        )
+
+    # 2. Column(max_width=28) with Padding/Align/Panel.fit/Tree/Nested Table
+    def _make_nested(is_slow: bool) -> Table:
+        inner = _SlowPathTable(box=box.SQUARE) if is_slow else Table(box=box.SQUARE)
+        inner.add_column("项")
+        inner.add_row(Pretty(data_short))
+        return inner
+
+    def _make_tree() -> Tree:
+        tree = Tree("根")
+        tree.add(Pretty(data_short))
+        return tree
+
+    wrapped_cases: list[
+        tuple[Callable[[], RenderableType], Callable[[], RenderableType], int]
+    ] = [
+        (
+            lambda: Padding.indent(Pretty(data_short), 4),
+            lambda: Padding.indent(Pretty(data_short), 4),
+            27,  # wrapped 19 + 4 indent + 2 pad + 2 borders = 27 (not 32)
+        ),
+        (
+            lambda: Align.right(Pretty(data_short)),
+            lambda: Align.right(Pretty(data_short)),
+            23,  # wrapped 19 + 2 pad + 2 borders = 23 (not 32)
+        ),
+        (
+            lambda: Panel.fit(Pretty(data_short), box=box.SQUARE),
+            lambda: Panel.fit(Pretty(data_short), box=box.SQUARE),
+            27,  # wrapped 19 + 4 panel + 2 pad + 2 borders = 27 (not 32)
+        ),
+        (_make_tree, _make_tree, 27),
+        (lambda: _make_nested(False), lambda: _make_nested(True), 27),
+    ]
+    for make_f, make_s, expected_w in wrapped_cases:
+        fast_w = Table(box=box.SQUARE)
+        slow_w = _SlowPathTable(box=box.SQUARE)
+        fast_w.add_column("内容", max_width=28)
+        slow_w.add_column("内容", max_width=28)
+        fast_w.add_row(make_f())
+        slow_w.add_row(make_s())
+        measured_w, lines_w = _assert_fast_matches_slow_measure_and_render(
+            fast_w, slow_w, 80
+        )
+        assert measured_w == Measurement(expected_w, expected_w)
+        assert all(cell_len(line) == expected_w for line in lines_w)
+
+    # 3. Edge constraints: max_width=0, min_width > max_width, fixed column.width, padding >= max_width
+    for padding in ((0, 1), (0, 0), (1, 0), (0, 2)):
+        for col_width, col_min_w, col_max_w in (
+            (None, None, 0),
+            (None, 15, 10),
+            (8, None, 4),
+        ):
+            for width in (0, 1, 2, 3, 4, 5, 20, 50):
+                fast_e = Table(box=box.SQUARE, padding=padding)
+                slow_e = _SlowPathTable(box=box.SQUARE, padding=padding)
+                for tbl in (fast_e, slow_e):
+                    tbl.add_column(
+                        "列",
+                        width=col_width,
+                        min_width=col_min_w,
+                        max_width=col_max_w,
+                    )
+                    tbl.add_row(Pretty(data_short))
+                _assert_fast_matches_slow_measure_and_render(fast_e, slow_e, width)
+
+
+def test_table_rich_measure_uses_per_column_widths_no_phantom_bloat() -> None:
+    """Table.__rich_measure__ re-measures each column with its own calculated width, not sum(widths)."""
+    data = {"键甲": "值甲", "键乙": "值乙"}  # single-line=32, wrapped=19
+
+    def _build_inner(slow_mode: bool = False) -> Table:
+        inner = _SlowPathTable(box=box.SQUARE) if slow_mode else Table(box=box.SQUARE)
+        inner.add_column("节点名称说明")
+        inner.add_column("配置详情")
+        inner.add_row(
+            "北京生产集群主力节点", Pretty(data)
+        )  # col0=22, col1=21 (wrapped) or 34
+        return inner
+
+    # 1. Panel.fit(2-col CJK + Pretty Table): w=54,56,58,60,62 stay snug at 50 (inner=46), w=63 fits 63 (inner=59)
+    for console_w, expected_inner_w, expected_panel_w in (
+        (50, 46, 50),
+        (54, 46, 50),
+        (56, 46, 50),
+        (58, 46, 50),
+        (60, 46, 50),
+        (62, 46, 50),
+        (63, 59, 63),
+    ):
+        inner = _build_inner(False)
+        inner_slow = _build_inner(True)
+        inner_con = _make_console(console_w - 4)
+        assert Measurement.get(inner_con, inner_con.options, inner) == Measurement(
+            expected_inner_w, expected_inner_w
+        )
+        assert Measurement.get(inner_con, inner_con.options, inner_slow) == Measurement(
+            expected_inner_w, expected_inner_w
+        )
+
+        panel = Panel.fit(inner, box=box.SQUARE)
+        panel_con = _make_console(console_w)
+        panel_m = Measurement.get(panel_con, panel_con.options, panel)
+        assert panel_m == Measurement(expected_panel_w, expected_panel_w)
+
+        panel_con.print(panel)
+        panel_lines = panel_con.export_text(styles=False).splitlines()
+        assert panel_lines
+        assert all(cell_len(line) == expected_panel_w for line in panel_lines)
+        # Inner table top border spans exact expected_inner_w with zero phantom blank columns
+        inner_top = next(line for line in panel_lines[1:-1] if "┌" in line)
+        assert inner_top == f"│ ┌{'─' * 22}┬{'─' * (expected_inner_w - 25)}┐ │"
+
+    # 2. Nested 2-col CJK + Pretty Table inside outer Table: snug width and fast-vs-slow parity
+    for outer_w, expected_outer_w in (
+        (58, 57),  # col0=6 ("华北"+2) + col1=(46+2=48) + 3 borders = 57
+        (64, 57),
+        (68, 57),
+        (72, 70),  # col0=6 + col1=(59+2=61) + 3 borders = 70
+    ):
+        outer_fast = Table(box=box.SQUARE)
+        outer_slow = _SlowPathTable(box=box.SQUARE)
+        outer_fast.add_column("分组")
+        outer_fast.add_column("子表")
+        outer_fast.add_row("华北", _build_inner(False))
+        outer_slow.add_column("分组")
+        outer_slow.add_column("子表")
+        outer_slow.add_row("华北", _build_inner(True))
+
+        measured_o, lines_o = _assert_fast_matches_slow_measure_and_render(
+            outer_fast, outer_slow, outer_w
+        )
+        assert measured_o == Measurement(expected_outer_w, expected_outer_w)
+        assert all(cell_len(line) == expected_outer_w for line in lines_o)
+
+    # 3. Table(min_width=...), Table(width=...), and Table(expand=True) contracts stay intact
+    for min_w, fixed_w, expand, width, expected_m, expected_render_w in (
+        (52, None, False, 58, Measurement(52, 52), 52),
+        (None, 52, False, 58, Measurement(46, 52), 52),
+        (None, None, True, 54, Measurement(46, 46), 54),
+    ):
+        fast_opt = Table(box=box.SQUARE, min_width=min_w, width=fixed_w, expand=expand)
+        slow_opt = _SlowPathTable(
+            box=box.SQUARE, min_width=min_w, width=fixed_w, expand=expand
+        )
+        for tbl in (fast_opt, slow_opt):
+            tbl.add_column("节点名称说明")
+            tbl.add_column("配置详情")
+            tbl.add_row("北京生产集群主力节点", Pretty(data))
+        measured_opt, lines_opt = _assert_fast_matches_slow_measure_and_render(
+            fast_opt, slow_opt, width
+        )
+        assert measured_opt == expected_m
+        assert all(cell_len(line) == expected_render_w for line in lines_opt)
+
+
+@pytest.mark.parametrize(
+    "padding", [(0, 0), (0, 1), (0, 2), (0, 3, 0, 1), (0, 1, 0, 3)]
+)
+@pytest.mark.parametrize("collapse_padding", [False, True])
+@pytest.mark.parametrize("pad_edge", [True, False])
+def test_table_fast_vs_slow_measure_and_render_parity_across_options(
+    padding: PaddingDimensions,
+    collapse_padding: bool,
+    pad_edge: bool,
+) -> None:
+    """Zero fast-vs-slow measurement or render diffs across renderables, options, and narrow widths."""
+    data = {"键甲": "值甲", "键乙": "值乙"}
+
+    class _NoMeasureRenderable:
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            yield Segment("x" * min(4, options.max_width))
+
+    class _OptionsSensitiveRenderable:
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            yield Segment("o" * min(3, options.max_width))
+
+        def __rich_measure__(
+            self, console: Console, options: ConsoleOptions
+        ) -> Measurement:
+            w = max(0, options.max_width)
+            return Measurement(min(w, options.min_width, 3), min(w, 6))
+
+    def _build_pair(
+        cell_factory: Callable[[bool], RenderableType],
+        *,
+        col_max_width: int | None = None,
+        col_width: int | None = None,
+    ) -> tuple[Table, _SlowPathTable]:
+        fast = Table(
+            box=box.SQUARE,
+            padding=padding,
+            collapse_padding=collapse_padding,
+            pad_edge=pad_edge,
+        )
+        slow = _SlowPathTable(
+            box=box.SQUARE,
+            padding=padding,
+            collapse_padding=collapse_padding,
+            pad_edge=pad_edge,
+        )
+        for is_slow, tbl in ((False, fast), (True, slow)):
+            tbl.add_column("键", width=col_width)
+            tbl.add_column("值", max_width=col_max_width)
+            tbl.add_row("中文", cell_factory(is_slow))
+        return fast, slow
+
+    def _make_nested(is_slow: bool) -> Table:
+        inner = _SlowPathTable(box=box.SQUARE) if is_slow else Table(box=box.SQUARE)
+        inner.add_column("子")
+        inner.add_row(Pretty(data))
+        return inner
+
+    def _make_tree(_is_slow: bool) -> Tree:
+        tree = Tree("根 🚀")
+        tree.add(Pretty(data))
+        return tree
+
+    factories: tuple[Callable[[bool], RenderableType], ...] = (
+        lambda _s: Pretty(data),
+        _make_nested,
+        lambda _s: Padding(Pretty(data), (0, 2), expand=False),
+        lambda _s: Align.center(Pretty(data)),
+        lambda _s: Panel.fit(Pretty(data), box=box.SQUARE),
+        _make_tree,
+        lambda _s: _NoMeasureRenderable(),
+        lambda _s: _OptionsSensitiveRenderable(),
+    )
+
+    for factory in factories:
+        for col_max_width, col_width in ((None, None), (24, None), (None, 6)):
+            for width in (1, 2, 3, 4, 12, 34, 42, 58):
+                fast, slow = _build_pair(
+                    factory, col_max_width=col_max_width, col_width=col_width
+                )
+                _assert_fast_matches_slow_measure_and_render(fast, slow, width)
+
+
+def test_table_ascii_measure_avoids_options_update_width_overhead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plain ASCII Table column measurement avoids ConsoleOptions.update_width allocations."""
+    console = _make_console(width=120)
+    table = Table(box=box.SQUARE)
+    table.add_column("ID", justify="right", no_wrap=True)
+    table.add_column("Service")
+    table.add_column("Message")
+    for idx in range(50):
+        table.add_row(str(idx), "auth-api", f"request={idx:04d} status=200 ok")
+
+    opts = console.options.update_width(120 - table._extra_width)
+    update_calls = 0
+    orig_update_width = ConsoleOptions.update_width
+
+    def _counted_update_width(self: ConsoleOptions, width: int) -> ConsoleOptions:
+        nonlocal update_calls
+        update_calls += 1
+        return orig_update_width(self, width)
+
+    monkeypatch.setattr(ConsoleOptions, "update_width", _counted_update_width)
+    widths = table._calculate_column_widths(console, opts)
+    assert widths == [4, 10, 28]
+    assert update_calls == 0

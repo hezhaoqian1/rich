@@ -340,16 +340,14 @@ class Table(JupyterMixin):
             return Measurement(0, 0)
 
         extra_width = self._extra_width
-        max_width = sum(
-            self._calculate_column_widths(
-                console, options.update_width(max_width - extra_width)
-            )
+        widths = self._calculate_column_widths(
+            console, options.update_width(max_width - extra_width)
         )
         _measure_column = self._measure_column
 
         measurements = [
-            _measure_column(console, options.update_width(max_width), column)
-            for column in self.columns
+            _measure_column(console, options.update_width(width), column)
+            for width, column in zip(widths, self.columns)
         ]
         minimum_width = (
             sum(measurement.minimum for measurement in measurements) + extra_width
@@ -765,18 +763,26 @@ class Table(JupyterMixin):
         clamp_max = (
             None if column.max_width is None else column.max_width + padding_width
         )
+        effective_max = max_width if clamp_max is None else min(max_width, clamp_max)
+        padding = self.padding
         if (
             padding_width < 0
+            or min(padding) < 0
             or type(self)._get_cells is not Table._get_cells
             or "_get_cells" in self.__dict__
             or type(column) is not Column
         ):
+            measure_options = (
+                options
+                if effective_max == max_width
+                else options.update_width(max(0, effective_max))
+            )
             min_widths: list[int] = []
             max_widths: list[int] = []
             append_min = min_widths.append
             append_max = max_widths.append
             for cell in self._get_cells(console, column._index, column):
-                _min, _max = get_render_width(console, options, cell.renderable)
+                _min, _max = get_render_width(console, measure_options, cell.renderable)
                 append_min(_min)
                 append_max(_max)
 
@@ -787,9 +793,9 @@ class Table(JupyterMixin):
             measurement = measurement.clamp(clamp_min, clamp_max)
             return measurement.with_maximum(max_width)
 
-        effective_max = max_width if clamp_max is None else min(max_width, clamp_max)
+        any_padding = any(padding)
         raw_effective_max = effective_max - padding_width
-        padding_overflows = any(self.padding) and max_width - padding_width < 1
+        padding_overflows = any_padding and raw_effective_max < 1
 
         cell_groups: list[Iterable["RenderableType"]] = []
         if self.show_header:
@@ -806,6 +812,7 @@ class Table(JupyterMixin):
         )
         markup_enabled = options.markup or (options.markup is None and console._markup)
         emoji_enabled = console._emoji
+        cell_options: "ConsoleOptions | None" = None
         min_width = 0
         max_width_found = 0
         has_cells = False
@@ -815,8 +822,8 @@ class Table(JupyterMixin):
                 if not has_cells:
                     has_cells = True
                     if padding_overflows:
-                        min_width = max_width
-                        max_width_found = max_width
+                        min_width = max(0, effective_max)
+                        max_width_found = min_width
                         break
                 if (
                     use_str_fast_path
@@ -837,7 +844,13 @@ class Table(JupyterMixin):
                         words = renderable.split()
                         _min = max(map(len, words)) if words else _max
                 else:
-                    _min, _max = get_render_width(console, options, renderable)
+                    if cell_options is None:
+                        cell_options = (
+                            options
+                            if raw_effective_max == max_width and not any_padding
+                            else options.update_width(max(0, raw_effective_max))
+                        )
+                    _min, _max = get_render_width(console, cell_options, renderable)
 
                 if _min > min_width:
                     min_width = _min
