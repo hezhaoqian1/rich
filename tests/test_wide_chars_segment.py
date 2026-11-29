@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Iterable, Sequence
+import io
+import sys
+import types
+from typing import IO, Iterable, Sequence, overload
 
 import pytest
 
+import rich.jupyter
 from rich._unicode_data import load as load_cell_table
 from rich.cells import (
     cached_cell_len,
@@ -14,8 +18,15 @@ from rich.cells import (
     set_cell_size,
     split_graphemes,
 )
+from rich.console import Console, ConsoleOptions, RenderResult
 from rich.control import Control
-from rich.segment import ControlCode, ControlType, Segment
+from rich.jupyter import (
+    JUPYTER_HTML_FORMAT,
+    JupyterMixin,
+    JupyterRenderable,
+    _render_segments,
+)
+from rich.segment import ControlCode, ControlType, Segment, Segments
 from rich.style import Style
 
 ENGLAND_FLAG = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
@@ -1160,3 +1171,469 @@ def test_control_alignment_strip_links(control: Sequence[ControlCode]) -> None:
     assert result[3].control is None
     assert result[4] is text_plain
     assert result[5].style is None
+
+
+class _FalsyControlSequence(Sequence[ControlCode]):
+    """Custom Sequence[ControlCode] whose __bool__ is always False."""
+
+    def __init__(self, codes: Sequence[ControlCode]) -> None:
+        self._codes: tuple[ControlCode, ...] = tuple(codes)
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __len__(self) -> int:
+        return len(self._codes)
+
+    @overload
+    def __getitem__(self, index: int) -> ControlCode: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[ControlCode]: ...
+
+    def __getitem__(self, index: int | slice) -> ControlCode | Sequence[ControlCode]:
+        return self._codes[index]
+
+
+_FALSY_EMPTY_CONTROL: Sequence[ControlCode] = _FalsyControlSequence(())
+_FALSY_HOME_CONTROL: Sequence[ControlCode] = _FalsyControlSequence(
+    [(ControlType.HOME,)]
+)
+
+
+if sys.platform == "win32":
+    import rich._win32_console
+    from rich._win32_console import LegacyWindowsTerm, WindowsCoordinates
+    from rich._windows_renderer import legacy_windows_render
+
+    class _StdoutStringIO(io.StringIO):
+        """StringIO reporting stdout fileno so Console._write_buffer uses legacy_windows_render."""
+
+        def fileno(self) -> int:
+            return 1
+
+    class _RecordingLegacyTerm(LegacyWindowsTerm):
+        """Strictly-typed LegacyWindowsTerm recorder with zero Win32 side effects."""
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[object, ...]] = []
+
+        def write_text(self, text: str) -> None:
+            self.calls.append(("write_text", text))
+
+        def write_styled(self, text: str, style: Style) -> None:
+            self.calls.append(("write_styled", text, style))
+
+        def move_cursor_to(self, new_position: WindowsCoordinates) -> None:
+            self.calls.append(("move_cursor_to", new_position))
+
+        def erase_line(self) -> None:
+            self.calls.append(("erase_line",))
+
+        def erase_end_of_line(self) -> None:
+            self.calls.append(("erase_end_of_line",))
+
+        def erase_start_of_line(self) -> None:
+            self.calls.append(("erase_start_of_line",))
+
+        def move_cursor_up(self) -> None:
+            self.calls.append(("move_cursor_up",))
+
+        def move_cursor_down(self) -> None:
+            self.calls.append(("move_cursor_down",))
+
+        def move_cursor_forward(self) -> None:
+            self.calls.append(("move_cursor_forward",))
+
+        def move_cursor_to_column(self, column: int) -> None:
+            self.calls.append(("move_cursor_to_column", column))
+
+        def move_cursor_backward(self) -> None:
+            self.calls.append(("move_cursor_backward",))
+
+        def hide_cursor(self) -> None:
+            self.calls.append(("hide_cursor",))
+
+        def show_cursor(self) -> None:
+            self.calls.append(("show_cursor",))
+
+        def set_title(self, title: str) -> None:
+            self.calls.append(("set_title", title))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="windows only")
+@pytest.mark.parametrize("control", (*_ALL_CONTROLS, _FALSY_EMPTY_CONTROL))
+@pytest.mark.parametrize("style", [None, Style.null(), Style(color="red", bold=True)])
+@pytest.mark.parametrize("text", ["SECRET", "你好🚀", ""])
+def test_legacy_windows_render_control_segments_do_not_leak_text(
+    control: Sequence[ControlCode], style: Style | None, text: str
+) -> None:
+    """legacy_windows_render never calls write_text or write_styled for empty-sequence controls."""
+    if sys.platform == "win32":
+        term = _RecordingLegacyTerm()
+        seg = Segment(text, style, control)
+        assert seg.is_control is True
+
+        legacy_windows_render([seg], term)
+        assert term.calls == []
+
+        # Single-use generator iterable also emits zero Win32 calls
+        legacy_windows_render((s for s in (seg,)), term)
+        assert term.calls == []
+
+        # Public Control() / Control.move(0, 0) empty-sequence controls are also silent no-ops
+        legacy_windows_render([Control().segment, Control.move(0, 0).segment], term)
+        assert term.calls == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="windows only")
+@pytest.mark.parametrize("control", [(), [], _FALSY_EMPTY_CONTROL])
+def test_legacy_windows_render_mixed_controls_and_normal_segments(
+    control: Sequence[ControlCode],
+) -> None:
+    """legacy_windows_render skips empty-sequence controls while executing ControlTypes and rendering text."""
+    if sys.platform == "win32":
+        cyan_bold = Style(color="cyan", bold=True)
+        red = Style(color="red")
+        term = _RecordingLegacyTerm()
+
+        buffer = [
+            Segment("SECRET_LEAD", None, control),
+            Segment("hello", None, None),
+            Segment("SECRET_STYLED", red, control),
+            Segment("你好🚀👩\u200d🔧", cyan_bold, None),
+            Segment("SECRET_FALSY_NONEMPTY", red, _FALSY_HOME_CONTROL),
+            Segment(
+                "SECRET_CTRL_TEXT",
+                red,
+                [
+                    (ControlType.HOME,),
+                    (ControlType.CURSOR_MOVE_TO, 5, 3),
+                    (ControlType.CURSOR_UP, 1),
+                    (ControlType.CURSOR_DOWN, 1),
+                    (ControlType.CURSOR_FORWARD, 1),
+                    (ControlType.CURSOR_BACKWARD, 1),
+                    (ControlType.CURSOR_MOVE_TO_COLUMN, 4),
+                    (ControlType.HIDE_CURSOR,),
+                    (ControlType.SHOW_CURSOR,),
+                    (ControlType.CARRIAGE_RETURN,),
+                    (ControlType.ERASE_IN_LINE, 0),
+                    (ControlType.ERASE_IN_LINE, 1),
+                    (ControlType.ERASE_IN_LINE, 2),
+                    (ControlType.SET_WINDOW_TITLE, "Rich Test"),
+                ],
+            ),
+            Segment("world", Style.null(), None),
+            Segment("SECRET_END", cyan_bold, control),
+        ]
+        legacy_windows_render(buffer, term)
+
+        assert term.calls == [
+            ("write_text", "hello"),
+            ("write_styled", "你好🚀👩\u200d🔧", cyan_bold),
+            ("move_cursor_to", WindowsCoordinates(row=0, col=0)),
+            ("move_cursor_to", WindowsCoordinates(row=0, col=0)),
+            ("move_cursor_to", WindowsCoordinates(row=2, col=4)),
+            ("move_cursor_up",),
+            ("move_cursor_down",),
+            ("move_cursor_forward",),
+            ("move_cursor_backward",),
+            ("move_cursor_to_column", 3),
+            ("hide_cursor",),
+            ("show_cursor",),
+            ("write_text", "\r"),
+            ("erase_end_of_line",),
+            ("erase_start_of_line",),
+            ("erase_line",),
+            ("set_title", "Rich Test"),
+            ("write_text", "world"),
+        ]
+
+        # Positive control: identical text with control=None IS rendered normally
+        positive_term = _RecordingLegacyTerm()
+        legacy_windows_render(
+            [Segment("SECRET", None, None), Segment("SECRET", red, None)], positive_term
+        )
+        assert positive_term.calls == [
+            ("write_text", "SECRET"),
+            ("write_styled", "SECRET", red),
+        ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="windows only")
+@pytest.mark.parametrize("no_color", [False, True])
+def test_legacy_windows_console_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, no_color: bool
+) -> None:
+    """Console(legacy_windows=True) never leaks empty-sequence controls through _write_buffer / remove_color."""
+    if sys.platform == "win32":
+        created_terms: list[_RecordingLegacyTerm] = []
+
+        def _make_term(file: IO[str]) -> _RecordingLegacyTerm:
+            del file
+            term = _RecordingLegacyTerm()
+            created_terms.append(term)
+            return term
+
+        monkeypatch.setattr(rich._win32_console, "LegacyWindowsTerm", _make_term)
+
+        stream = _StdoutStringIO()
+        console = Console(
+            file=stream,
+            width=40,
+            legacy_windows=True,
+            force_terminal=True,
+            force_jupyter=False,
+            color_system="windows",
+            no_color=no_color,
+            _environ={},
+        )
+        assert console.legacy_windows is True
+
+        red_bold = Style(color="red", bold=True)
+        console.print(
+            Segments(
+                [
+                    Segment("SECRET_TUPLE", None, ()),
+                    Segment("SECRET_LIST", red_bold, []),
+                    Segment("SECRET_FALSY", red_bold, _FALSY_EMPTY_CONTROL),
+                    Control().segment,
+                    Control.home().segment,
+                    Segment("visible 你好🚀", red_bold, None),
+                ]
+            ),
+            end="",
+        )
+        assert stream.getvalue() == ""
+        assert len(created_terms) == 1
+        expected_style = red_bold.without_color if no_color else red_bold
+        assert created_terms[0].calls == [
+            ("move_cursor_to", WindowsCoordinates(row=0, col=0)),
+            ("write_styled", "visible 你好🚀", expected_style),
+        ]
+
+        # Real production path: Console.control(Control()) (e.g. LiveRender.restore_cursor) is a silent no-op
+        console.control(Control())
+        assert stream.getvalue() == ""
+        assert len(created_terms) == 2
+        assert created_terms[1].calls == []
+
+
+@pytest.mark.parametrize(
+    "control", (*_ALL_CONTROLS, _FALSY_EMPTY_CONTROL, _FALSY_HOME_CONTROL)
+)
+@pytest.mark.parametrize(
+    "style",
+    [
+        None,
+        Style.null(),
+        Style(link="https://evil.example"),
+        Style(color="red", bold=True, link="https://evil.example"),
+    ],
+)
+@pytest.mark.parametrize("text", ["SECRET", "<script>SECRET</script>", "你好🚀", ""])
+def test_jupyter_render_segments_control_segments_do_not_leak(
+    control: Sequence[ControlCode], style: Style | None, text: str
+) -> None:
+    """rich.jupyter._render_segments skips empty-sequence and non-empty control segments."""
+    seg = Segment(text, style, control)
+    assert seg.is_control is True
+
+    html = _render_segments([seg])
+    assert html == JUPYTER_HTML_FORMAT.format(code="")
+    assert "SECRET" not in html
+    assert "https://evil.example" not in html
+
+    # Single-use generator iterable also produces empty HTML
+    assert _render_segments((s for s in (seg,))) == JUPYTER_HTML_FORMAT.format(code="")
+
+    # Public Control() / Control.move(0, 0) also produce empty HTML
+    assert _render_segments(
+        [Control().segment, Control.move(0, 0).segment]
+    ) == JUPYTER_HTML_FORMAT.format(code="")
+
+
+@pytest.mark.parametrize(
+    "control", (*_ALL_CONTROLS, _FALSY_EMPTY_CONTROL, _FALSY_HOME_CONTROL)
+)
+def test_jupyter_render_segments_mixed_controls_and_normal_segments(
+    control: Sequence[ControlCode],
+) -> None:
+    """_render_segments skips all control segments while rendering escaped, styled, CJK, emoji, and linked text."""
+    cyan_bold = Style(color="cyan", bold=True)
+    linked_green = Style(color="green", link="https://example.com")
+    evil_style = Style(color="red", link="https://evil.example")
+
+    normal_segments = [
+        Segment("a < b & c > d", None, None),
+        Segment("你好🚀👩\u200d🔧", cyan_bold, None),
+        Segment("click", linked_green, None),
+    ]
+    mixed_segments = [
+        Segment("SECRET_LEAD", None, control),
+        normal_segments[0],
+        Segment("SECRET_MID", evil_style, control),
+        normal_segments[1],
+        Segment("SECRET_CTRL", None, _CLEAR_CONTROL),
+        normal_segments[2],
+        Segment("SECRET_END", cyan_bold, control),
+    ]
+
+    baseline = _render_segments(normal_segments)
+    html = _render_segments(mixed_segments)
+    assert html == baseline
+    assert "SECRET_LEAD" not in html
+    assert "SECRET_MID" not in html
+    assert "SECRET_CTRL" not in html
+    assert "SECRET_END" not in html
+    assert "https://evil.example" not in html
+    assert "a &lt; b &amp; c &gt; d" in html
+    assert "你好🚀👩\u200d🔧" in html
+    assert 'href="https://example.com"' in html
+    assert "click" in html
+
+    # Consecutive controls and leading control before same-style plain text never merge or leak
+    red = Style(color="red")
+    consecutive = _render_segments(
+        [
+            Segment("SECRET_1", None, ()),
+            Segment("SECRET_2", None, []),
+            Segment("SECRET_3", red, control),
+            Segment("visible", None, None),
+        ]
+    )
+    assert consecutive == _render_segments([Segment("visible", None, None)])
+    assert "SECRET_" not in consecutive
+
+    # Adjacent same-style text around empty-sequence control matches non-empty control oracle
+    surrounded = _render_segments(
+        [Segment("foo", red), Segment("SECRET", red, control), Segment("bar", red)]
+    )
+    surrounded_oracle = _render_segments(
+        [
+            Segment("foo", red),
+            Segment("SECRET", red, _CLEAR_CONTROL),
+            Segment("bar", red),
+        ]
+    )
+    assert surrounded == surrounded_oracle
+    assert "SECRET" not in surrounded
+    assert "foo" in surrounded
+    assert "bar" in surrounded
+
+    # Positive control: control=None text IS rendered in Jupyter HTML
+    assert "SECRET" in _render_segments([Segment("SECRET", None, None)])
+
+
+def test_jupyter_mixin_and_console_force_jupyter_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """JupyterMixin._repr_mimebundle_ and Console(force_jupyter=True) never leak empty-sequence control text."""
+    green = Style(color="green")
+    red = Style(color="red")
+
+    class _MixedControlRenderable(JupyterMixin):
+        def __init__(self, segments: Sequence[Segment]) -> None:
+            self._segments = list(segments)
+
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            yield from self._segments
+
+    jupyter_console = Console(
+        file=io.StringIO(),
+        width=40,
+        force_jupyter=True,
+        _environ={},
+    )
+    assert jupyter_console.is_jupyter is True
+    assert jupyter_console.is_terminal is False
+    monkeypatch.setattr(rich.jupyter, "get_console", lambda: jupyter_console)
+
+    visible_seg = Segment("visible 你好🚀", green, None)
+    control_and_visible = [
+        Segment("SECRET_TUPLE", None, ()),
+        Segment("SECRET_LIST", None, []),
+        Segment("SECRET_FALSY", None, _FALSY_EMPTY_CONTROL),
+        Segment("SECRET_NULL_STYLE", Style.null(), ()),
+        Control().segment,
+        Segment("SECRET_CLEAR", None, _CLEAR_CONTROL),
+        visible_seg,
+    ]
+
+    # 1. JupyterMixin._repr_mimebundle_ end-to-end (HTML, plain text, and include/exclude filters)
+    renderable = _MixedControlRenderable(control_and_visible)
+    bundle = renderable._repr_mimebundle_(include=[], exclude=[])
+    baseline_bundle = _MixedControlRenderable([visible_seg])._repr_mimebundle_(
+        include=[], exclude=[]
+    )
+    assert bundle["text/html"] == baseline_bundle["text/html"]
+    assert bundle["text/plain"] == baseline_bundle["text/plain"]
+    assert renderable._repr_mimebundle_(include=["text/html"], exclude=[]) == {
+        "text/html": baseline_bundle["text/html"]
+    }
+    for secret in (
+        "SECRET_TUPLE",
+        "SECRET_LIST",
+        "SECRET_FALSY",
+        "SECRET_NULL_STYLE",
+        "SECRET_CLEAR",
+    ):
+        assert secret not in bundle["text/html"]
+        assert secret not in bundle["text/plain"]
+    assert "visible 你好🚀" in bundle["text/html"]
+    assert "visible 你好🚀" in bundle["text/plain"]
+
+    # Styled empty-sequence control also never leaks into text/html and matches non-empty control in text/plain
+    styled_ctrl_bundle = _MixedControlRenderable(
+        [Segment("SECRET_STYLED", red, ()), visible_seg]
+    )._repr_mimebundle_(include=[], exclude=[])
+    styled_oracle_bundle = _MixedControlRenderable(
+        [Segment("SECRET_STYLED", red, _CLEAR_CONTROL), visible_seg]
+    )._repr_mimebundle_(include=[], exclude=[])
+    assert styled_ctrl_bundle["text/html"] == baseline_bundle["text/html"]
+    assert "SECRET_STYLED" not in styled_ctrl_bundle["text/html"]
+    assert styled_ctrl_bundle["text/plain"] == styled_oracle_bundle["text/plain"]
+
+    # 2. Console(force_jupyter=True).print(...) and .control(Control()) end-to-end through rich.jupyter.display
+    captured: list[JupyterRenderable] = []
+
+    def _capture_display(renderable: JupyterRenderable) -> None:
+        captured.append(renderable)
+
+    fake_ipython = types.ModuleType("IPython")
+    fake_display = types.ModuleType("IPython.display")
+    setattr(fake_display, "display", _capture_display)
+    setattr(fake_ipython, "display", fake_display)
+    monkeypatch.setitem(sys.modules, "IPython", fake_ipython)
+    monkeypatch.setitem(sys.modules, "IPython.display", fake_display)
+
+    jupyter_console.print(Segments(control_and_visible), end="")
+    jupyter_console.print(Segments([visible_seg]), end="")
+    jupyter_console.print(
+        Segments([Segment("SECRET_STYLED", red, []), visible_seg]), end=""
+    )
+    jupyter_console.control(Control())
+
+    assert len(captured) == 4
+    got_controls, got_baseline, got_styled_ctrl, got_empty_control = captured
+    assert got_controls.html == got_baseline.html
+    assert got_controls.text == got_baseline.text
+    assert got_controls._repr_mimebundle_(include=["text/html"], exclude=[]) == {
+        "text/html": got_baseline.html
+    }
+    for secret in (
+        "SECRET_TUPLE",
+        "SECRET_LIST",
+        "SECRET_FALSY",
+        "SECRET_NULL_STYLE",
+        "SECRET_CLEAR",
+    ):
+        assert secret not in got_controls.html
+        assert secret not in got_controls.text
+    assert "visible 你好🚀" in got_controls.html
+    assert got_styled_ctrl.html == got_baseline.html
+    assert "SECRET_STYLED" not in got_styled_ctrl.html
+    assert got_empty_control.html == JUPYTER_HTML_FORMAT.format(code="")
+    assert got_empty_control.text == ""

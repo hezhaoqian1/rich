@@ -12,7 +12,7 @@ def legacy_windows_render(buffer: Iterable[Segment], term: LegacyWindowsTerm) ->
         term (LegacyWindowsTerm): Used to call the Windows Console API.
     """
     for text, style, control in buffer:
-        if not control:
+        if control is None:
             if style:
                 term.write_styled(text, style)
             else:

@@ -65,7 +65,7 @@ def _render_segments(segments: Iterable[Segment]) -> str:
     append_fragment = fragments.append
     theme = DEFAULT_TERMINAL_THEME
     for text, style, control in Segment.simplify(segments):
-        if control:
+        if control is not None:
             continue
         text = escape(text)
         if style:
