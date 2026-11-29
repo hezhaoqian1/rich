@@ -86,7 +86,7 @@ class ReprHighlighter(RegexHighlighter):
     # their base characters (0-9, #, *, U+2139).
     highlights: ClassVar[Sequence[str]] = [
         r"(?P<tag_start><)(?P<tag_name>[-\w.:|]*)(?![\ufe0e\ufe0f\u20e3])(?P<tag_contents>[\w\W]*)(?P<tag_end>>)(?![\ufe0e\ufe0f\u20e3])",
-        r'(?P<attrib_name>[\w_]{1,50})=(?P<attrib_value>(?:"[\w_]+"|[\w_]+)(?![\ufe0e\ufe0f\u20e3]))?',
+        r'(?P<attrib_name>[\w_]{1,50})=(?P<attrib_value>"?[\w_]+"?(?![\ufe0e\ufe0f\u20e3]))?',
         r"(?P<brace>[][{}()])",
         _combine_regex(
             r"(?P<ipv4>[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})(?![\ufe0e\ufe0f\u20e3])",

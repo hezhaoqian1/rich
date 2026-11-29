@@ -22,6 +22,7 @@ from rich.highlighter import (
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Span, Text
+from rich.theme import Theme
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -37,10 +38,13 @@ DIGIT_KEYCAPS: tuple[str, ...] = tuple(
 INFO_VARIANTS: tuple[str, ...] = ("\u2139\ufe0f", "\u2139\ufe0e")
 
 
-def _render_raw_lines(renderable: object, width: int = 80) -> list[str]:
+def _render_raw_lines(
+    renderable: object, width: int = 80, theme: Theme | None = None
+) -> list[str]:
     buffer = io.StringIO()
     console = Console(
         file=buffer,
+        theme=theme,
         width=width,
         height=40,
         force_terminal=True,
@@ -274,8 +278,12 @@ def test_hex_number_does_not_backtrack_to_bare_0x_before_keycap(sample: str) -> 
         # repr.attrib_value (quoted & unquoted)
         'step="1\ufe0f\u20e3"',
         'step="1\u20e3"',
+        'step="12\ufe0f\u20e3"',
         'step="a1\ufe0f\u20e3"',
+        'step="1\ufe0f\u20e3 foo"',
+        'foo="1\ufe0f\u20e3"',
         "step=1\ufe0f\u20e3",
+        'step=1\ufe0f\u20e3"',
         "step=1\u20e3",
         "step=a1\ufe0f\u20e3",
         "step=123\ufe0f\u20e3",
@@ -332,6 +340,267 @@ def test_repr_attrib_value_quoted_keycap_stays_balanced() -> None:
         Span(5, len(sample), "repr.str"),
     ]
     _assert_no_mid_grapheme_spans(text)
+
+
+@pytest.mark.parametrize(
+    "sample, expected_spans",
+    [
+        (
+            'foo="bar baz"',
+            [
+                Span(0, 3, "repr.attrib_name"),
+                Span(4, 8, "repr.attrib_value"),
+                Span(4, 13, "repr.str"),
+            ],
+        ),
+        (
+            '<div class="foo bar">',
+            [
+                Span(0, 1, "repr.tag_start"),
+                Span(1, 4, "repr.tag_name"),
+                Span(4, 20, "repr.tag_contents"),
+                Span(20, 21, "repr.tag_end"),
+                Span(5, 10, "repr.attrib_name"),
+                Span(11, 15, "repr.attrib_value"),
+                Span(11, 20, "repr.str"),
+            ],
+        ),
+        (
+            'a="1.5"',
+            [
+                Span(0, 1, "repr.attrib_name"),
+                Span(2, 4, "repr.attrib_value"),
+                Span(2, 7, "repr.str"),
+            ],
+        ),
+        (
+            'a="hello-world"',
+            [
+                Span(0, 1, "repr.attrib_name"),
+                Span(2, 8, "repr.attrib_value"),
+                Span(2, 15, "repr.str"),
+            ],
+        ),
+        (
+            'foo=bar"',
+            [
+                Span(0, 3, "repr.attrib_name"),
+                Span(4, 8, "repr.attrib_value"),
+            ],
+        ),
+        (
+            'step="1a"',
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 9, "repr.attrib_value"),
+                Span(5, 9, "repr.str"),
+            ],
+        ),
+    ],
+)
+def test_repr_attrib_value_pure_ascii_matches_upstream_main(
+    sample: str, expected_spans: list[Span]
+) -> None:
+    """Pure-ASCII repr.attrib_value spans match upstream main 100%."""
+    text = ReprHighlighter()(sample)
+    assert text.spans == expected_spans
+
+
+@pytest.mark.parametrize(
+    "sample, expected_default_ansi, expected_custom_ansi",
+    [
+        (
+            'foo="bar baz"',
+            '\x1b[33mfoo\x1b[0m=\x1b[32m"bar\x1b[0m\x1b[32m baz"\x1b[0m',
+            '\x1b[33mfoo\x1b[0m=\x1b[1;32;43m"bar\x1b[0m\x1b[32m baz"\x1b[0m',
+        ),
+        (
+            '<div class="foo bar">',
+            '\x1b[1m<\x1b[0m\x1b[1;95mdiv\x1b[0m\x1b[39m \x1b[0m\x1b[33mclass\x1b[0m\x1b[39m=\x1b[0m\x1b[32m"foo\x1b[0m\x1b[32m bar"\x1b[0m\x1b[1m>\x1b[0m',
+            '\x1b[1m<\x1b[0m\x1b[1;95mdiv\x1b[0m\x1b[39m \x1b[0m\x1b[33mclass\x1b[0m\x1b[39m=\x1b[0m\x1b[1;32;43m"foo\x1b[0m\x1b[32m bar"\x1b[0m\x1b[1m>\x1b[0m',
+        ),
+        (
+            'a="1.5"',
+            '\x1b[33ma\x1b[0m=\x1b[32m"1\x1b[0m\x1b[32m.5"\x1b[0m',
+            '\x1b[33ma\x1b[0m=\x1b[1;32;43m"1\x1b[0m\x1b[32m.5"\x1b[0m',
+        ),
+        (
+            'a="hello-world"',
+            '\x1b[33ma\x1b[0m=\x1b[32m"hello\x1b[0m\x1b[32m-world"\x1b[0m',
+            '\x1b[33ma\x1b[0m=\x1b[1;32;43m"hello\x1b[0m\x1b[32m-world"\x1b[0m',
+        ),
+        (
+            'foo=bar"',
+            '\x1b[33mfoo\x1b[0m=\x1b[35mbar"\x1b[0m',
+            '\x1b[33mfoo\x1b[0m=\x1b[1;35;43mbar"\x1b[0m',
+        ),
+    ],
+)
+def test_repr_attrib_value_pure_ascii_ansi_custom_and_default_theme(
+    sample: str, expected_default_ansi: str, expected_custom_ansi: str
+) -> None:
+    """Default and custom theme ANSI output for pure-ASCII attributes matches upstream main."""
+    default_buf = io.StringIO()
+    default_console = Console(
+        file=default_buf,
+        width=80,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    default_console.print(ReprHighlighter()(sample), end="")
+    assert default_buf.getvalue() == expected_default_ansi
+
+    custom_theme = Theme(
+        {"repr.attrib_value": "bold magenta on yellow", "repr.str": "green"}
+    )
+    custom_buf = io.StringIO()
+    custom_console = Console(
+        file=custom_buf,
+        theme=custom_theme,
+        width=80,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    custom_console.print(ReprHighlighter()(sample), end="")
+    assert custom_buf.getvalue() == expected_custom_ansi
+
+
+@pytest.mark.parametrize(
+    "sample, expected_spans",
+    [
+        (
+            'step="12\ufe0f\u20e3"',
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 7, "repr.attrib_value"),
+                Span(5, 11, "repr.str"),
+            ],
+        ),
+        (
+            'step="12\u20e3"',
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 7, "repr.attrib_value"),
+                Span(5, 10, "repr.str"),
+            ],
+        ),
+        (
+            'step="abc1\ufe0f\u20e3"',
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 9, "repr.attrib_value"),
+                Span(5, 13, "repr.str"),
+            ],
+        ),
+        (
+            'step="1\u20e3"',
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 9, "repr.str"),
+            ],
+        ),
+        (
+            'step=1\ufe0f\u20e3"',
+            [
+                Span(0, 4, "repr.attrib_name"),
+            ],
+        ),
+        (
+            'step=12\ufe0f\u20e3"',
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 6, "repr.attrib_value"),
+            ],
+        ),
+        (
+            'step="1\ufe0f\u20e3 foo"',
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 14, "repr.str"),
+            ],
+        ),
+        (
+            "step=1\ufe0f\u20e3",
+            [
+                Span(0, 4, "repr.attrib_name"),
+            ],
+        ),
+        (
+            'foo="1\ufe0f\u20e3"',
+            [
+                Span(0, 3, "repr.attrib_name"),
+                Span(4, 9, "repr.str"),
+            ],
+        ),
+        (
+            'step="1\ufe0f"',
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 9, "repr.str"),
+            ],
+        ),
+        (
+            'step="1\ufe0e"',
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 9, "repr.str"),
+            ],
+        ),
+        (
+            'step="\u2139\ufe0f"',
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 9, "repr.str"),
+            ],
+        ),
+        (
+            'step="\u2139\ufe0e"',
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 9, "repr.str"),
+            ],
+        ),
+    ],
+)
+def test_repr_attrib_value_keycap_edge_cases_never_split_graphemes(
+    sample: str, expected_spans: list[Span]
+) -> None:
+    """Keycap and VS15/VS16 attrib_value edge cases produce 0 mid-grapheme span or ANSI splits."""
+    text = ReprHighlighter()(sample)
+    assert text.spans == expected_spans
+    _assert_no_mid_grapheme_spans(text)
+    custom_theme = Theme(
+        {"repr.attrib_value": "bold magenta on yellow", "repr.str": "green"}
+    )
+    for theme in (None, custom_theme):
+        for raw_line in _render_raw_lines(text, width=80, theme=theme):
+            _assert_no_mid_grapheme_ansi(raw_line)
+
+
+def test_panel_custom_theme_attrib_value_with_keycap_keeps_aligned_borders() -> None:
+    """Custom repr.attrib_value styling next to a keycap keeps Panel borders aligned with 0 splits."""
+    custom_theme = Theme(
+        {"repr.attrib_value": "bold magenta on yellow", "repr.str": "green"}
+    )
+    panel = Panel(
+        'step="12\ufe0f\u20e3" foo="bar baz"',
+        highlight=True,
+        width=36,
+        box=box.SQUARE,
+    )
+    raw_lines = _render_raw_lines(panel, width=80, theme=custom_theme)
+    plain_lines = [ANSI_ESCAPE_RE.sub("", line) for line in raw_lines]
+
+    assert len(raw_lines) == 3
+    assert [cell_len(line) for line in plain_lines] == [36, 36, 36]
+    assert plain_lines[1].startswith("│") and plain_lines[1].endswith("│")
+    for raw_line in raw_lines:
+        _assert_no_mid_grapheme_ansi(raw_line)
+    assert "2\ufe0f\u20e3" in raw_lines[1]
 
 
 def test_repr_tag_and_url_and_path_expected_spans_with_keycap() -> None:
@@ -403,7 +672,10 @@ def test_all_3608_emoji_entries_have_zero_mid_grapheme_splits() -> None:
         (" ", " "),
         ("<", ">"),
         ("step=", ""),
+        ("step=", '"'),
         ('step="', '"'),
+        ('step="', ' foo"'),
+        ('step="1', '"'),
         ("0x", ""),
         ("1.2.3.", ""),
         ("fe80::", ""),
@@ -469,7 +741,9 @@ def test_normal_highlighting_preserved_alongside_keycaps() -> None:
         "0x" + "f" * 5000,
         "0x" + "f" * 5000 + "1\ufe0f\u20e3",
         'step="' + "a" * 5000,
+        'step="' + "a" * 5000 + "1\ufe0f\u20e3",
         'step="' + "a" * 5000 + '1\ufe0f\u20e3"',
+        'step="12\ufe0f\u20e3" ' * 500,
         "step=" + "a" * 5000 + "1\ufe0f\u20e3",
         "<" + "a" * 5000 + "1\ufe0f\u20e3>",
         "https://example.com/" + "a" * 5000 + "1\ufe0f\u20e3",
