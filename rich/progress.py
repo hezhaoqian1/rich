@@ -5,7 +5,7 @@ import typing
 import warnings
 from abc import ABC, abstractmethod
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from io import RawIOBase, UnsupportedOperation
 from math import ceil
@@ -25,6 +25,7 @@ from typing import (
     Literal,
     NamedTuple,
     NewType,
+    Sequence,
     TextIO,
     TypeVar,
 )
@@ -34,10 +35,17 @@ if TYPE_CHECKING:
     from typing_extensions import Self  # pragma: no cover
 
 from . import filesize, get_console
-from .cells import cell_len
-from .console import Console, Group, JustifyMethod, RenderableType
+from ._unicode_data import _resolve_version as _resolve_unicode_version
+from .cells import _is_single_cell_widths, split_graphemes
+from .console import (
+    Console,
+    ConsoleOptions,
+    Group,
+    JustifyMethod,
+    RenderableType,
+    RenderResult,
+)
 from .control import strip_control_codes
-from .errors import MarkupError
 from .highlighter import Highlighter
 from .jupyter import JupyterMixin
 from .live import Live
@@ -560,46 +568,325 @@ class RenderableColumn(ProgressColumn):
 
 
 _COMPACT_SPINNER_MAX_WIDTH = 4
+_SpinnerFramesCacheKey = str | list[str] | tuple[str, ...]
+_SpinnerCompactCache = tuple[
+    str,
+    _SpinnerFramesCacheKey,
+    str | None,
+    bool,
+    int | None,
+    str,
+    bool,
+    int | None,
+    bool,
+]
 
 
-def _measure_plain_cell_width(plain: str, tab_size: int = 8) -> int:
-    """Measure the maximum line width in terminal cells for sanitized plain text."""
+def _measure_segment_width_and_wide(
+    text: str, unicode_version: str
+) -> tuple[int, bool]:
+    """Return (cell_width, has_wide_grapheme) for a single-line, tab-free plain string."""
+    if not text:
+        return 0, False
+    if (text.isascii() and text.isprintable()) or _is_single_cell_widths(text):
+        return len(text), False
+    spans, width = split_graphemes(text, unicode_version)
+    has_wide = any(span_width > 1 for _, _, span_width in spans)
+    return width, has_wide
+
+
+def _measure_plain_width_and_wide(
+    plain: str,
+    tab_size: int | None,
+    unicode_version: str,
+) -> tuple[int, bool] | None:
+    """Return (max_line_width, has_wide_grapheme) for sanitized plain text, or None if tab width depends on console."""
+    if "\t" in plain and tab_size is None:
+        return None
     lines = plain.split("\n") if "\n" in plain else [plain]
     max_width = 0
+    has_wide = False
     for line in lines:
         if "\t" in line:
+            assert tab_size is not None
             if tab_size <= 0:
-                width = cell_len(line.replace("\t", ""))
+                width, line_wide = _measure_segment_width_and_wide(
+                    line.replace("\t", ""), unicode_version
+                )
             else:
                 cell_position = 0
+                line_wide = False
                 parts = line.split("\t")
                 for part in parts[:-1]:
-                    cell_position += cell_len(part) + 1
+                    part_width, part_wide = _measure_segment_width_and_wide(
+                        part, unicode_version
+                    )
+                    if part_wide:
+                        line_wide = True
+                    cell_position += part_width + 1
                     tab_remainder = cell_position % tab_size
                     if tab_remainder:
                         cell_position += tab_size - tab_remainder
-                width = cell_position + cell_len(parts[-1])
+                tail_width, tail_wide = _measure_segment_width_and_wide(
+                    parts[-1], unicode_version
+                )
+                if tail_wide:
+                    line_wide = True
+                width = cell_position + tail_width
         else:
-            width = cell_len(line)
+            width, line_wide = _measure_segment_width_and_wide(line, unicode_version)
+        if line_wide:
+            has_wide = True
         if width > max_width:
             max_width = width
-    return max_width
+    return max_width, has_wide
 
 
 def _extract_plain_and_tab_size(
-    value: RenderableType, *, parse_markup: bool = False
-) -> tuple[str, int] | None:
-    """Return sanitized plain text and effective tab size for a str or Text renderable."""
+    value: RenderableType,
+) -> tuple[str, int | None] | None:
+    """Return sanitized plain text and explicit tab size (or None if console-dependent) for a str or Text renderable."""
     if isinstance(value, Text):
-        return value.plain, (8 if value.tab_size is None else value.tab_size)
+        return value.plain, value.tab_size
     if isinstance(value, str):
-        if parse_markup:
-            try:
-                return Text.from_markup(value).plain, 8
-            except MarkupError:
-                pass
-        return strip_control_codes(value), 8
+        return strip_control_codes(value), None
     return None
+
+
+def _compute_compact_wide(
+    frames: Sequence[RenderableType],
+    spinner_text: RenderableType,
+    finished_text: RenderableType,
+    unicode_version: str,
+) -> bool:
+    """Return True if all rendered spinner states fit within 4 cells and contain at least one wide glyph."""
+    finished_info = _extract_plain_and_tab_size(finished_text)
+    if finished_info is None:
+        return False
+    finished_measured = _measure_plain_width_and_wide(
+        finished_info[0], finished_info[1], unicode_version
+    )
+    if finished_measured is None or finished_measured[0] > _COMPACT_SPINNER_MAX_WIDTH:
+        return False
+    has_wide = finished_measured[1]
+
+    text_plain: str | None = None
+    if spinner_text:
+        spinner_text_info = _extract_plain_and_tab_size(spinner_text)
+        if spinner_text_info is None:
+            return False
+        text_plain = spinner_text_info[0]
+        text_measured = _measure_plain_width_and_wide(text_plain, 8, unicode_version)
+        if text_measured is None or text_measured[0] > _COMPACT_SPINNER_MAX_WIDTH:
+            return False
+        if text_measured[1]:
+            has_wide = True
+
+    if not frames:
+        if text_plain is not None:
+            assembled_measured = _measure_plain_width_and_wide(
+                f" {text_plain}", 8, unicode_version
+            )
+            if (
+                assembled_measured is None
+                or assembled_measured[0] > _COMPACT_SPINNER_MAX_WIDTH
+            ):
+                return False
+            if assembled_measured[1]:
+                has_wide = True
+        return has_wide
+
+    if (
+        isinstance(frames, str)
+        and type(frames) is str
+        and _is_single_cell_widths(frames)
+    ):
+        if text_plain is not None:
+            assembled_measured = _measure_plain_width_and_wide(
+                f"x {text_plain}", 8, unicode_version
+            )
+            if (
+                assembled_measured is None
+                or assembled_measured[0] > _COMPACT_SPINNER_MAX_WIDTH
+            ):
+                return False
+            if assembled_measured[1]:
+                has_wide = True
+        return has_wide
+
+    for frame in frames:
+        frame_info = _extract_plain_and_tab_size(frame)
+        if frame_info is None:
+            return False
+        if text_plain is not None:
+            # Spinner.render() combines frame and text via Text.assemble(frame, " ", text),
+            # which always uses default tab_size=8.
+            rendered_plain = f"{frame_info[0]} {text_plain}"
+            tab_size: int | None = 8
+        else:
+            rendered_plain, tab_size = frame_info
+        frame_measured = _measure_plain_width_and_wide(
+            rendered_plain, tab_size, unicode_version
+        )
+        if frame_measured is None or frame_measured[0] > _COMPACT_SPINNER_MAX_WIDTH:
+            return False
+        if frame_measured[1]:
+            has_wide = True
+
+    return has_wide
+
+
+class _ProgressTable(Table):
+    """Tasks table that softens auto-protected SpinnerColumn no_wrap when fixed columns overflow."""
+
+    _soft_no_wrap_columns: tuple[int, ...] = ()
+
+    def _make_softened_table(self, active_soft: frozenset[int]) -> Table:
+        """Return a shallow Table copy with active soft-protected columns set to no_wrap=False."""
+        softened = object.__new__(Table)
+        softened.__dict__.update(self.__dict__)
+        softened.__dict__.pop("_soft_no_wrap_columns", None)
+        softened.columns = [
+            replace(column, no_wrap=False) if index in active_soft else column
+            for index, column in enumerate(self.columns)
+        ]
+        return softened
+
+    def _resolve_softened_table(
+        self,
+        console: Console,
+        options: ConsoleOptions,
+        widths: list[int],
+    ) -> Table | None:
+        """Return a softened Table if fixed columns overflow options.max_width, else None."""
+        soft_columns = self._soft_no_wrap_columns
+        if not soft_columns or options.max_width < 1:
+            return None
+
+        columns = self.columns
+        active_soft = [
+            index
+            for index in soft_columns
+            if index < len(columns)
+            and columns[index].width is None
+            and columns[index].no_wrap
+        ]
+        if not active_soft:
+            return None
+
+        # Table._collapse_widths shrinks every wrappable column to 0 before Table's
+        # last-resort ratio_reduce can fire on non-wrappable columns.
+        if any(
+            widths[index] > 0
+            for index, column in enumerate(columns)
+            if column.width is None and not column.no_wrap
+        ):
+            return None
+
+        default_get_cells = (
+            type(self)._get_cells is Table._get_cells
+            and "_get_cells" not in self.__dict__
+        )
+
+        # When every fixed column holds width-independent str/Text cells and has positive
+        # final width, last-resort ratio_reduce cannot leave sum(widths) < options.max_width.
+        if (
+            sum(widths) < options.max_width
+            and not self.show_header
+            and not self.show_footer
+            and default_get_cells
+            and type(console).render_str is Console.render_str
+            and "render_str" not in console.__dict__
+            and all(
+                type(column) is Column
+                and widths[index] > 0
+                and not (self.expand and (column.ratio or 0) > 0)
+                and all(
+                    type(cell) is str or type(cell) is Text for cell in column._cells
+                )
+                for index, column in enumerate(columns)
+                if column.width is not None or column.no_wrap
+            )
+        ):
+            return None
+
+        non_wrap_width = 0
+        has_flexible = self.expand and any((col.ratio or 0) > 0 for col in columns)
+        probe_options: ConsoleOptions | None = None
+        for column in columns:
+            if column.width is not None or column.no_wrap:
+                if has_flexible and (column.ratio or 0) > 0:
+                    non_wrap_width += (column.width or 1) + self._get_padding_width(
+                        column._index
+                    )
+                else:
+                    # Probe with max_width + 1 so a sole fixed column is not clamped to
+                    # options.max_width; skip probing empty columns (which return max_width).
+                    if column.width is not None:
+                        should_probe = True
+                    elif default_get_cells and type(column) is Column:
+                        should_probe = (
+                            bool(column._cells) or self.show_header or self.show_footer
+                        )
+                    else:
+                        should_probe = (
+                            next(
+                                iter(self._get_cells(console, column._index, column)),
+                                None,
+                            )
+                            is not None
+                        )
+                    if should_probe:
+                        if probe_options is None:
+                            probe_options = options.update_width(options.max_width + 1)
+                        measure_options = probe_options
+                    else:
+                        measure_options = options
+                    non_wrap_width += (
+                        self._measure_column(console, measure_options, column).maximum
+                        or 1
+                    )
+
+        if non_wrap_width <= options.max_width:
+            return None
+
+        return self._make_softened_table(frozenset(active_soft))
+
+    def _calculate_column_widths(
+        self, console: Console, options: ConsoleOptions
+    ) -> list[int]:
+        widths = super()._calculate_column_widths(console, options)
+        softened = self._resolve_softened_table(console, options, widths)
+        if softened is not None:
+            return softened._calculate_column_widths(console, options)
+        return widths
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        if not self.columns or not self._soft_no_wrap_columns:
+            yield from super().__rich_console__(console, options)
+            return
+
+        max_width = options.max_width if self.width is None else self.width
+        extra_width = self._extra_width
+        calc_options = options.update_width(max_width - extra_width)
+        widths = super()._calculate_column_widths(console, calc_options)
+        softened = self._resolve_softened_table(console, calc_options, widths)
+        if softened is not None:
+            yield from softened.__rich_console__(console, options)
+            return
+
+        if self.title or self.caption:
+            plain = self._make_softened_table(frozenset())
+            yield from plain.__rich_console__(console, options)
+            return
+
+        table_width = sum(widths) + extra_width
+        render_options = options.update(
+            width=table_width, highlight=self.highlight, height=None
+        )
+        yield from self._render(console, render_options, widths)
 
 
 class SpinnerColumn(ProgressColumn):
@@ -611,6 +898,8 @@ class SpinnerColumn(ProgressColumn):
         speed (float, optional): Speed factor of spinner. Defaults to 1.0.
         finished_text (TextType, optional): Text used when task is finished. Defaults to " ".
     """
+
+    _compact_wide_cache: _SpinnerCompactCache | None = None
 
     def __init__(
         self,
@@ -626,64 +915,119 @@ class SpinnerColumn(ProgressColumn):
             if isinstance(finished_text, str)
             else finished_text
         )
+        self._compact_wide_cache = None
         super().__init__(table_column=table_column)
+
+    def _should_use_compact_no_wrap(self) -> bool:
+        """Return cached decision on whether default Column should use no_wrap=True."""
+        finished_text: RenderableType = self.finished_text
+        spinner = self.spinner
+        spinner_text = spinner.text
+        frames: Sequence[RenderableType] = spinner.frames
+        unicode_version = _resolve_unicode_version("auto")
+
+        cached = self._compact_wide_cache
+        if cached is not None and cached[0] == unicode_version:
+            if (
+                cached[6]
+                and type(finished_text) is Text
+                and finished_text.plain == cached[5]
+                and finished_text.tab_size == cached[7]
+            ) or (
+                not cached[6]
+                and type(finished_text) is str
+                and finished_text == cached[5]
+            ):
+                cached_text_plain = cached[2]
+                if (cached_text_plain is None and not spinner_text) or (
+                    cached_text_plain is not None
+                    and (
+                        (
+                            cached[3]
+                            and type(spinner_text) is Text
+                            and spinner_text.plain == cached_text_plain
+                            and spinner_text.tab_size == cached[4]
+                        )
+                        or (
+                            not cached[3]
+                            and type(spinner_text) is str
+                            and spinner_text == cached_text_plain
+                        )
+                    )
+                ):
+                    cached_frames = cached[1]
+                    if (
+                        (type(frames) is str and frames is cached_frames)
+                        or (type(frames) is tuple and frames is cached_frames)
+                        or (type(frames) is list and frames == cached_frames)
+                    ):
+                        return cached[8]
+
+        finished_plain: str | None = None
+        finished_is_text = False
+        finished_tab_size: int | None = None
+        if type(finished_text) is Text:
+            finished_plain = finished_text.plain
+            finished_is_text = True
+            finished_tab_size = finished_text.tab_size
+        elif type(finished_text) is str:
+            finished_plain = finished_text
+        elif not isinstance(finished_text, (str, Text)):
+            return False
+
+        text_plain: str | None = None
+        text_is_text = False
+        text_tab_size: int | None = None
+        text_cacheable = True
+        if not spinner_text:
+            pass
+        elif type(spinner_text) is Text:
+            text_plain = spinner_text.plain
+            text_is_text = True
+            text_tab_size = spinner_text.tab_size
+        elif type(spinner_text) is str:
+            text_plain = spinner_text
+        elif isinstance(spinner_text, (str, Text)):
+            text_cacheable = False
+        else:
+            return False
+
+        result = _compute_compact_wide(
+            frames, spinner_text, finished_text, unicode_version
+        )
+
+        if finished_plain is not None and text_cacheable:
+            frames_snapshot: _SpinnerFramesCacheKey | None = None
+            if type(frames) is str:
+                frames_snapshot = frames
+            elif type(frames) is tuple and all(type(frame) is str for frame in frames):
+                frames_snapshot = frames
+            elif type(frames) is list and all(type(frame) is str for frame in frames):
+                frames_snapshot = frames.copy()
+            if frames_snapshot is not None:
+                self._compact_wide_cache = (
+                    unicode_version,
+                    frames_snapshot,
+                    text_plain,
+                    text_is_text,
+                    text_tab_size,
+                    finished_plain,
+                    finished_is_text,
+                    finished_tab_size,
+                    result,
+                )
+            else:
+                self._compact_wide_cache = None
+
+        return result
 
     def get_table_column(self) -> Column:
         """Get a table column, used to build tasks table."""
         if self._table_column is not None:
             return self._table_column
-
-        finished_info = _extract_plain_and_tab_size(
-            self.finished_text, parse_markup=True
-        )
-        if (
-            finished_info is None
-            or _measure_plain_cell_width(*finished_info) > _COMPACT_SPINNER_MAX_WIDTH
-        ):
-            return Column()
-
-        spinner_text = self.spinner.text
-        text_plain: str | None = None
-        if spinner_text:
-            spinner_text_info = _extract_plain_and_tab_size(
-                spinner_text, parse_markup=False
-            )
-            if spinner_text_info is None:
-                return Column()
-            text_plain = spinner_text_info[0]
-            if (
-                _measure_plain_cell_width(text_plain, tab_size=8)
-                > _COMPACT_SPINNER_MAX_WIDTH
-            ):
-                return Column()
-
-        if not self.spinner.frames:
-            if (
-                text_plain is not None
-                and _measure_plain_cell_width(f" {text_plain}", tab_size=8)
-                > _COMPACT_SPINNER_MAX_WIDTH
-            ):
-                return Column()
+        if self._should_use_compact_no_wrap():
             return Column(no_wrap=True)
-
-        for frame in self.spinner.frames:
-            frame_info = _extract_plain_and_tab_size(frame, parse_markup=False)
-            if frame_info is None:
-                return Column()
-            if text_plain is not None:
-                # Spinner.render() combines frame and text via Text.assemble(frame, " ", text),
-                # which always uses default tab_size=8.
-                rendered_plain = f"{frame_info[0]} {text_plain}"
-                tab_size = 8
-            else:
-                rendered_plain, tab_size = frame_info
-            if (
-                _measure_plain_cell_width(rendered_plain, tab_size=tab_size)
-                > _COMPACT_SPINNER_MAX_WIDTH
-            ):
-                return Column()
-
-        return Column(no_wrap=True)
+        return Column()
 
     def set_spinner(
         self,
@@ -707,6 +1051,9 @@ class SpinnerColumn(ProgressColumn):
             else self.spinner.render(task.get_time())
         )
         return text
+
+
+_DEFAULT_SPINNER_GET_TABLE_COLUMN = SpinnerColumn.get_table_column
 
 
 class TextColumn(ProgressColumn):
@@ -1664,15 +2011,45 @@ class Progress(JupyterMixin):
         Returns:
             Table: A table instance.
         """
-        table_columns = (
-            (
-                Column(no_wrap=True)
-                if isinstance(_column, str)
-                else _column.get_table_column().copy()
+        table_columns: list[Column] = []
+        soft_no_wrap_columns: list[int] | None = None
+        for index, _column in enumerate(self.columns):
+            if isinstance(_column, str):
+                table_columns.append(Column(no_wrap=True))
+            elif (
+                isinstance(_column, SpinnerColumn)
+                and _column._table_column is None
+                and type(_column).get_table_column is _DEFAULT_SPINNER_GET_TABLE_COLUMN
+                and "get_table_column" not in _column.__dict__
+            ):
+                if _column._should_use_compact_no_wrap():
+                    table_columns.append(Column(no_wrap=True))
+                    if soft_no_wrap_columns is None:
+                        soft_no_wrap_columns = [index]
+                    else:
+                        soft_no_wrap_columns.append(index)
+                else:
+                    table_columns.append(Column())
+            else:
+                table_columns.append(_column.get_table_column().copy())
+
+        table: Table
+        if soft_no_wrap_columns is not None:
+            progress_table = _ProgressTable(
+                *table_columns,
+                box=None,
+                padding=(0, 1),
+                collapse_padding=True,
+                show_header=False,
+                show_footer=False,
+                show_edge=False,
+                pad_edge=False,
+                expand=self.expand,
             )
-            for _column in self.columns
-        )
-        table = Table.grid(*table_columns, padding=(0, 1), expand=self.expand)
+            progress_table._soft_no_wrap_columns = tuple(soft_no_wrap_columns)
+            table = progress_table
+        else:
+            table = Table.grid(*table_columns, padding=(0, 1), expand=self.expand)
 
         for task in tasks:
             if task.visible:

@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import io
+import os
 
 import pytest
 
 from rich._spinners import SPINNERS
-from rich.cells import cell_len
-from rich.console import Console
+from rich.cells import cell_len, split_graphemes
+from rich.console import Console, ConsoleOptions
+from rich.measure import Measurement
 from rich.panel import Panel
-from rich.progress import Progress, SpinnerColumn
+from rich.progress import (
+    BarColumn,
+    Progress,
+    ProgressColumn,
+    SpinnerColumn,
+    TaskProgressColumn,
+    TextColumn,
+    TimeRemainingColumn,
+)
+from rich.spinner import Spinner
 from rich.table import Column
 from rich.text import Text
 
@@ -55,7 +66,7 @@ def _render_progress(
         (60, "正在处理超长中文任务描述数据集下载与模型校验"),
         (60, "正在处理超长中文任务描述数据集下载与模型校验阶段"),
         (40, "正在处理中文任务描述下载"),
-        (40, "正在处理中文任务描述数据集下载"),
+        (40, "正在处理中文任务描述数据下载"),
     ],
 )
 @pytest.mark.parametrize(
@@ -84,8 +95,41 @@ def test_compact_emoji_and_cjk_spinner_columns_do_not_collapse(
 
     output = _render_progress(column, description, width=width, finished=finished)
     assert output.startswith(expected_glyph)
+    assert ("100%" if finished else "50%") in output
     assert not output.startswith(" …")
     assert not output.startswith("…")
+
+
+def test_width_40_cjk_exact_fit_vs_one_cell_overflow() -> None:
+    """At width=40 with a 30-cell CJK description, fitting compact spinners stay intact while 41-cell overflow softens cleanly."""
+    description = "正在处理中文任务描述数据集下载"  # 30 cells + 1 pad = 31
+
+    # 31 + 5 (50%/100%) = 36, leaving 4 cells: earth/moon (4), christmas/✅ (3) fit intact.
+    for spinner_name, finished_text, finished, expected_glyph in [
+        ("earth", " ", False, "🌍"),
+        ("moon", " ", False, "🌑"),
+        ("christmas", " ", False, "🌲"),
+        ("dots", "✅", True, "✅"),
+        ("dots", "[green]✅[/green]", True, "✅"),
+    ]:
+        col = SpinnerColumn(spinner_name, finished_text=finished_text)
+        out = _render_progress(col, description, width=40, finished=finished)
+        assert out.startswith(expected_glyph)
+        assert ("100%" if finished else "50%") in out
+
+    # '完成' needs 4 + 1 = 5 cells -> 5 + 31 + 5 = 41 > 40: softens like main so description and 100% stay intact.
+    for finished_text in ("完成", "[bold green]完成[/bold green]"):
+        col_overflow = SpinnerColumn("dots", finished_text=finished_text)
+        out_40 = _render_progress(col_overflow, description, width=40, finished=True)
+        assert description in out_40
+        assert "100%" in out_40
+        assert "10…" not in out_40
+
+        # At width=41 (exact fit: 5 + 31 + 5 = 41), '完成', description, and 100% all render intact.
+        out_41 = _render_progress(col_overflow, description, width=41, finished=True)
+        assert out_41.startswith("完成 ")
+        assert description in out_41
+        assert "100%" in out_41
 
 
 def test_mixed_active_and_finished_cjk_tasks_render_intact() -> None:
@@ -155,12 +199,53 @@ def test_material_spinner_shrinks_under_narrow_console_with_long_cjk_description
     assert "█▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁" not in output
 
 
-def test_all_builtin_spinners_match_compact_width_threshold() -> None:
-    """Every built-in spinner gets no_wrap=True iff all frames are at most 4 cells wide."""
+def _has_wide_grapheme(text: str) -> bool:
+    """Return True if text contains at least one wide (cell width > 1) grapheme."""
+    spans, _ = split_graphemes(text)
+    return any(span_width > 1 for _, _, span_width in spans)
+
+
+def test_all_builtin_spinners_match_compact_wide_glyph_threshold() -> None:
+    """Every built-in spinner gets no_wrap=True iff all frames are <= 4 cells and at least one has a wide glyph."""
+    narrow_spinners = {
+        "dots",
+        "dots2",
+        "dots12",
+        "dots8Bit",
+        "arc",
+        "line",
+        "pipe",
+        "star",
+        "grenade",
+    }
+    wide_compact_spinners = {
+        "hamburger",
+        "toggle10",
+        "arrow2",
+        "smiley",
+        "monkey",
+        "hearts",
+        "clock",
+        "earth",
+        "moon",
+        "runner",
+        "weather",
+        "christmas",
+    }
+    actual_no_wrap: set[str] = set()
     for name in SPINNERS:
         column = SpinnerColumn(name)
-        max_frame_width = max(cell_len(frame) for frame in column.spinner.frames)
-        assert column.get_table_column().no_wrap is (max_frame_width <= 4), name
+        frames = column.spinner.frames
+        max_frame_width = max(cell_len(frame) for frame in frames)
+        has_wide = any(_has_wide_grapheme(frame) for frame in frames)
+        expected = max_frame_width <= 4 and has_wide
+        no_wrap = column.get_table_column().no_wrap
+        assert no_wrap is expected, name
+        if no_wrap:
+            actual_no_wrap.add(name)
+
+    assert actual_no_wrap == wide_compact_spinners
+    assert narrow_spinners.isdisjoint(actual_no_wrap)
 
 
 def test_explicit_table_column_is_respected_verbatim_and_copied_by_progress() -> None:
@@ -211,81 +296,119 @@ def test_explicit_table_column_is_respected_verbatim_and_copied_by_progress() ->
 
 
 @pytest.mark.parametrize(
-    "finished_text,expected_no_wrap",
+    "spinner_name,finished_text,expected_no_wrap",
     [
-        ("[green]✅[/green]", True),
-        ("[bold green]:white_check_mark:[/bold green]", True),
-        ("[bold green]完成[/bold green]", True),
-        ("[link=https://example.com/very/long/url]✅[/link]", True),
-        (r"\[x]", True),
-        (Text("✅", style="green"), True),
-        (Text("完成", style="green"), True),
-        (Text("[green]✅[/green]"), False),
-        (Text.from_ansi("\x1b[32m✅\x1b[0m"), True),
-        (Text.from_ansi("\x1b[32m完成\x1b[0m"), True),
-        (Text.from_ansi("\x1b[32mCompleted!\x1b[0m"), False),
-        ("👨‍👩‍👧‍👦", True),
-        ("🇨🇳", True),
-        ("👍🏽", True),
-        ("✔️", True),
-        ("", True),
-        (" ", True),
-        ("[green]Completed[/green]", False),
-        ("Completed!", False),
-        ("已完成", False),
-        ("任务已完成", False),
-        (Text("Completed!", style="green"), False),
-        (r"\[bold]", False),
-        ("✅\n完成", True),
-        ("abc\r\ndef", True),
-        ("abc\rdef", False),
-        ("12345\n6", False),
-        (Text("abc\u2028def"), False),
-        ("\t", False),
-        (Text("\t", tab_size=0), True),
-        (Text("\t", tab_size=2), True),
-        (Text("\t", tab_size=4), True),
-        (Text("\t", tab_size=5), False),
-        (Text("a\tb", tab_size=2), True),
+        # Narrow spinner + compact wide-glyph finished_text -> protected (no_wrap=True).
+        ("dots", "[green]✅[/green]", True),
+        ("dots", "[bold green]:white_check_mark:[/bold green]", True),
+        ("dots", "[bold green]完成[/bold green]", True),
+        ("dots", "[link=https://example.com/very/long/url]✅[/link]", True),
+        ("dots", Text("✅", style="green"), True),
+        ("dots", Text("完成", style="green"), True),
+        ("dots", Text.from_ansi("\x1b[32m✅\x1b[0m"), True),
+        ("dots", Text.from_ansi("\x1b[32m完成\x1b[0m"), True),
+        ("dots", "👨‍👩‍👧‍👦", True),
+        ("dots", "🇨🇳", True),
+        ("dots", "👍🏽", True),
+        ("dots", "✔️", True),
+        ("dots", "✅\n完成", True),
+        # Narrow spinner + narrow-only finished_text -> keeps main default (no_wrap=False).
+        ("dots", r"\[x]", False),
+        ("dots", "", False),
+        ("dots", " ", False),
+        ("dots", "abc\r\ndef", False),
+        ("dots", Text("\t", tab_size=0), False),
+        ("dots", Text("\t", tab_size=2), False),
+        # Narrow spinner + oversized finished_text -> no_wrap=False.
+        ("dots", Text("[green]✅[/green]"), False),
+        ("dots", Text.from_ansi("\x1b[32mCompleted!\x1b[0m"), False),
+        ("dots", "[green]Completed[/green]", False),
+        ("dots", "Completed!", False),
+        ("dots", "已完成", False),
+        ("dots", "任务已完成", False),
+        ("dots", Text("Completed!", style="green"), False),
+        ("dots", r"\[bold]", False),
+        ("dots", "abc\rdef", False),
+        ("dots", "12345\n6", False),
+        ("dots", Text("abc\u2028def"), False),
+        ("dots", "\t", False),
+        ("dots", Text("\t", tab_size=5), False),
+        # Compact wide-glyph spinner + compact narrow finished_text -> no_wrap=True.
+        ("earth", r"\[x]", True),
+        ("earth", "", True),
+        ("earth", " ", True),
+        ("earth", "abc\r\ndef", True),
+        ("earth", Text("\t", tab_size=0), True),
+        ("earth", Text("\t", tab_size=2), True),
+        ("earth", Text("\t", tab_size=4), True),
+        ("earth", Text("a\tb", tab_size=2), True),
+        ("earth", Text("🌍\t", tab_size=4), True),
+        # Compact wide-glyph spinner + oversized or console-tab-dependent finished_text -> no_wrap=False.
+        ("earth", "abc\rdef", False),
+        ("earth", "12345\n6", False),
+        ("earth", Text("abc\u2028def"), False),
+        ("earth", "\t", False),
+        ("earth", Text("\t", tab_size=None), False),
+        ("earth", Text("🌍\t", tab_size=None), False),
+        ("earth", Text("\t", tab_size=5), False),
+        ("earth", Text("🌍\t", tab_size=5), False),
+        ("earth", "已完成", False),
     ],
 )
 def test_finished_text_measured_by_rendered_cell_width(
-    finished_text: str | Text, expected_no_wrap: bool
+    spinner_name: str, finished_text: str | Text, expected_no_wrap: bool
 ) -> None:
-    """Markup tags, emoji shortcodes, ZWJ/flag clusters, and Text objects use rendered cell width."""
-    column = SpinnerColumn("dots", finished_text=finished_text)
+    """Markup tags, emoji shortcodes, ZWJ/flag clusters, tabs, and Text objects use rendered cell width."""
+    column = SpinnerColumn(spinner_name, finished_text=finished_text)
     assert column.get_table_column().no_wrap is expected_no_wrap
 
 
-def test_mutated_finished_text_raw_markup_invalid_markup_and_renderables() -> None:
-    """Post-init mutation of finished_text handles markup str, MarkupError, control codes, and non-Text renderables."""
+def test_mutated_finished_text_raw_str_and_renderables() -> None:
+    """Post-init raw str finished_text uses literal width (respecting markup=False/emoji=False) without raising."""
     column = SpinnerColumn("dots")
-    assert column.get_table_column().no_wrap is True
+    assert column.get_table_column().no_wrap is False
 
-    # Raw markup str with 17 raw chars but 2 rendered cells must stay compact.
+    # Post-init raw str with markup/emoji is NOT parsed (Console may have markup=False or emoji=False).
     setattr(column, "finished_text", "[green]✅[/green]")
-    assert column.get_table_column().no_wrap is True
+    assert column.get_table_column().no_wrap is False
+
+    setattr(column, "finished_text", "[bold green]OK[/bold green]")
+    assert column.get_table_column().no_wrap is False
+
+    setattr(column, "finished_text", ":white_check_mark:")
+    assert column.get_table_column().no_wrap is False
 
     setattr(column, "finished_text", "[bold green]Completed![/bold green]")
     assert column.get_table_column().no_wrap is False
 
-    # Actual MarkupError cases fall back to control-stripped literal width without raising.
-    setattr(column, "finished_text", "[/invalid]")
-    assert column.get_table_column().no_wrap is False
-
-    setattr(column, "finished_text", "[/x]")
+    # Direct raw wide-glyph str (<= 4 literal cells) or parsed Text enables protection.
+    setattr(column, "finished_text", "✅")
     assert column.get_table_column().no_wrap is True
 
-    # Control code (\r) is stripped by Text; must not be treated as a line break.
-    setattr(column, "finished_text", "abc\r[/d]")
-    assert column.get_table_column().no_wrap is False
+    setattr(column, "finished_text", "完成")
+    assert column.get_table_column().no_wrap is True
 
-    setattr(column, "finished_text", "[red]ok[/blue]")
-    assert column.get_table_column().no_wrap is False
+    setattr(column, "finished_text", Text.from_markup("[green]✅[/green]"))
+    assert column.get_table_column().no_wrap is True
+
+    # Invalid-markup-like strings never raise and use control-stripped literal width.
+    earth_col = SpinnerColumn("earth")
+    setattr(earth_col, "finished_text", "[/invalid]")
+    assert earth_col.get_table_column().no_wrap is False
+
+    setattr(earth_col, "finished_text", "[/x]")
+    assert earth_col.get_table_column().no_wrap is True
+
+    # Control code (\r) is stripped by Text; must not be treated as a line break.
+    setattr(earth_col, "finished_text", "abc\r[/d]")
+    assert earth_col.get_table_column().no_wrap is False
+
+    setattr(earth_col, "finished_text", "[red]ok[/blue]")
+    assert earth_col.get_table_column().no_wrap is False
 
     # Non-TextType renderable falls back safely to default Column() without raising.
-    setattr(column, "finished_text", Panel("hi"))
-    assert column.get_table_column().no_wrap is False
+    setattr(earth_col, "finished_text", Panel("hi"))
+    assert earth_col.get_table_column().no_wrap is False
 
 
 def test_set_spinner_switches_between_compact_and_wide() -> None:
@@ -331,74 +454,99 @@ def test_spinner_frames_and_spinner_text_edge_cases() -> None:
     """Empty frames, control codes, tabs, multiline assembly, and spinner.text edge cases match Spinner.render()."""
     column = SpinnerColumn("dots")
     column.spinner.frames = []
-    assert column.get_table_column().no_wrap is True
-
-    # Empty frames with wide spinner.text must not be misclassified as compact.
-    column.spinner.update(text="Loading data...")
     assert column.get_table_column().no_wrap is False
-    column.spinner.update(text="1234")
+
+    # Empty frames with compact wide finished_text stays protected; oversized spinner.text disables it.
+    wide_finished = SpinnerColumn("dots", finished_text="✅")
+    wide_finished.spinner.frames = []
+    assert wide_finished.get_table_column().no_wrap is True
+    wide_finished.spinner.update(text="Loading data...")
+    assert wide_finished.get_table_column().no_wrap is False
+    wide_finished.spinner.update(text="1234")
+    assert wide_finished.get_table_column().no_wrap is False
+    wide_finished.spinner.update(text="ok")
+    assert wide_finished.get_table_column().no_wrap is True
+
+    # Empty frames with compact wide spinner.text -> protected; narrow spinner.text -> not protected.
+    column.spinner.update(text="✅")
+    assert column.get_table_column().no_wrap is True
+    column.spinner.update(text="完成")
     assert column.get_table_column().no_wrap is False
     column.spinner.update(text="ok")
-    assert column.get_table_column().no_wrap is True
-
-    # Spinner.render() wraps frames with Text(frame) (no markup parsing), so literal brackets count.
-    column.set_spinner("dots")
-    column.spinner.frames = ["⠋", "[green]✓[/green]"]
     assert column.get_table_column().no_wrap is False
 
-    column.spinner.frames = ["⠋", "WIDE!"]
+    # Spinner.render() wraps frames with Text(frame) (no markup parsing), so literal brackets count.
+    column.set_spinner("earth")
+    column.spinner.frames = ["🌍", "[green]✅[/green]"]
+    assert column.get_table_column().no_wrap is False
+
+    column.spinner.frames = ["🌍", "WIDE!"]
     assert column.get_table_column().no_wrap is False
 
     # Control codes stripped by Text(...) must not split lines or under-report width.
     for frame_with_control in [
-        "abc\rdef",
-        "abc\x0bdef\nx",
-        "abc\x0cdef\nx",
-        "abc\rdef\nx",
+        "🌍bc\rdef",
+        "🌍bc\x0bdef\nx",
+        "🌍bc\x0cdef\nx",
+        "🌍bc\rdef\nx",
     ]:
-        column.set_spinner("dots")
+        column.set_spinner("earth")
         column.spinner.frames = [frame_with_control]
         assert column.get_table_column().no_wrap is False, repr(frame_with_control)
 
-    column.set_spinner("dots")
-    column.spinner.frames = ["abc\r\ndef"]
+    column.set_spinner("earth")
+    column.spinner.frames = ["🌍a\r\ndef"]
     assert column.get_table_column().no_wrap is True
+
+    # Frame with tab depends on console.tab_size (Text tab_size=None) -> never forces no_wrap.
+    column.set_spinner("earth")
+    column.spinner.frames = ["\t"]
+    assert column.get_table_column().no_wrap is False
+
+    column.set_spinner("earth")
+    column.spinner.frames = ["🌍\t"]
+    assert column.get_table_column().no_wrap is False
 
     # Spinner.update(text=...) adds " " + text via Text.assemble(..., tab_size=8).
     column.set_spinner("dots")
-    column.spinner.update(text="[green]✓[/green]")
+    column.spinner.update(text="[green]✅[/green]")
     assert column.get_table_column().no_wrap is True
 
+    column.set_spinner("dots")
+    column.spinner.update(text="[green]✓[/green]")
+    assert column.get_table_column().no_wrap is False
+
+    column.set_spinner("earth")
     column.spinner.update(text="Loading data...")
     assert column.get_table_column().no_wrap is False
 
     # Text.assemble resets tab_size to 8 even if spinner.text had a smaller tab_size.
-    column.set_spinner("dots")
+    column.set_spinner("earth")
     column.spinner.update(text=Text("\t", tab_size=0))
     assert column.get_table_column().no_wrap is False
 
-    column.set_spinner("dots")
+    column.set_spinner("earth")
     column.spinner.update(text=Text("\t", tab_size=2))
     assert column.get_table_column().no_wrap is False
 
     # Multiline frame + spinner.text is measured on the actual assembled lines.
     column.set_spinner("dots")
     column.spinner.frames = ["abc\nd"]
-    column.spinner.update(text="ef")
+    column.spinner.update(text="✅")
     assert column.get_table_column().no_wrap is True
 
     column.set_spinner("dots")
     column.spinner.frames = ["a"]
-    column.spinner.update(text="b\ncdef")
+    column.spinner.update(text="b\n完成")
     assert column.get_table_column().no_wrap is True
 
     column.set_spinner("dots")
     column.spinner.frames = ["a"]
-    column.spinner.update(text="bcde\nf")
+    column.spinner.update(text="bcde\n✅")
     assert column.get_table_column().no_wrap is False
 
     # Falsy spinner.text (such as None) is ignored by Spinner.render(), rendering only the frame.
-    column.set_spinner("dots")
+    column.set_spinner("earth")
     setattr(column.spinner, "text", None)
     assert column.get_table_column().no_wrap is True
 
@@ -408,7 +556,7 @@ def test_spinner_frames_and_spinner_text_edge_cases() -> None:
     column.spinner.text = "\r"
     assert column.get_table_column().no_wrap is False
 
-    column.set_spinner("dots")
+    column.set_spinner("earth")
     column.spinner.update(text=Panel("x"))
     assert column.get_table_column().no_wrap is False
 
@@ -510,3 +658,1204 @@ def test_default_get_table_column_returns_fresh_column_each_call() -> None:
     assert second is not first
     assert second.no_wrap is True
     assert second.width is None
+
+
+@pytest.mark.parametrize(
+    "spinner_name,expected_output",
+    [
+        # Repro 3a: at width=50, desc(43) + 50%(5) = 48 leaves only 2 cells;
+        # forcing no_wrap on earth/christmas/grenade breaks 50% -> 5… (and earth still collapses).
+        ("earth", " Downloading ubuntu-24.04-desktop-amd64.iso  50% …\n"),
+        ("christmas", " Downloading ubuntu-24.04-desktop-amd64.iso   50% \n"),
+        ("grenade", " Downloading ubuntu-24.04-desktop-amd64.iso   50% \n"),
+        ("dots", " Downloading ubuntu-24.04-desktop-amd64.iso  50% …\n"),
+    ],
+)
+def test_narrow_five_column_tight_overflow_preserves_percentage_like_main(
+    spinner_name: str, expected_output: str
+) -> None:
+    """Tight 5-col layouts that cannot fit spinner + description + percentage match main and keep 50% intact."""
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        width=50,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    progress = Progress(
+        SpinnerColumn(spinner_name),
+        *Progress.get_default_columns(),
+        console=console,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    progress.add_task(
+        "Downloading ubuntu-24.04-desktop-amd64.iso", total=100, completed=50
+    )
+    console.print(progress.get_renderable())
+    assert buffer.getvalue() == expected_output
+
+    # When width=52 (just enough for earth(4) + desc(43) + 50%(5)), earth stays intact too.
+    if spinner_name == "earth":
+        buf_fit = io.StringIO()
+        console_fit = Console(
+            file=buf_fit,
+            width=52,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        progress_fit = Progress(
+            SpinnerColumn("earth"),
+            *Progress.get_default_columns(),
+            console=console_fit,
+            get_time=lambda: 1.0,
+            auto_refresh=False,
+        )
+        progress_fit.add_task(
+            "Downloading ubuntu-24.04-desktop-amd64.iso", total=100, completed=50
+        )
+        console_fit.print(progress_fit.get_renderable())
+        fit_out = buf_fit.getvalue()
+        assert fit_out.startswith("🌍 ")
+        assert "50%" in fit_out
+
+
+@pytest.mark.parametrize(
+    "spinner_name",
+    ["dots", "arc", "dots8Bit", "dots12", "line", "grenade", "earth", "christmas"],
+)
+def test_narrow_two_column_spinners_match_main_without_leading_space_waste(
+    spinner_name: str,
+) -> None:
+    """Repro 3b: narrow 2-column Progress matches main without wasting leading space or breaking description."""
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        width=20,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    progress = Progress(
+        SpinnerColumn(spinner_name),
+        TextColumn("{task.description}"),
+        console=console,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    progress.add_task("A very long task description here", total=100, completed=50)
+    console.print(progress.get_renderable())
+    assert buffer.getvalue() == "A very long task de…\n"
+
+
+def test_mutated_raw_str_finished_text_respects_console_markup_and_emoji_false() -> (
+    None
+):
+    """Repro 3c: raw mutated str finished_text does not crush sibling columns when markup=False or emoji=False."""
+    # markup=False (width=24)
+    buf_markup = io.StringIO()
+    console_markup = Console(
+        file=buf_markup,
+        width=24,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+    )
+    sc_markup = SpinnerColumn("dots")
+    setattr(sc_markup, "finished_text", "[bold green]OK[/bold green]")
+    p_markup = Progress(
+        sc_markup,
+        TextColumn("{task.description}"),
+        console=console_markup,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    tid = p_markup.add_task("Task", total=100)
+    p_markup.update(tid, completed=100)
+    console_markup.print(p_markup.get_renderable())
+    markup_out = buf_markup.getvalue()
+    assert "Task" in markup_out
+    assert "T…" not in markup_out
+
+    # emoji=False (width=20)
+    buf_emoji = io.StringIO()
+    console_emoji = Console(
+        file=buf_emoji,
+        width=20,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        emoji=False,
+        _environ={},
+    )
+    sc_emoji = SpinnerColumn("dots")
+    setattr(sc_emoji, "finished_text", ":white_check_mark:")
+    p_emoji = Progress(
+        sc_emoji,
+        TextColumn("{task.description}"),
+        console=console_emoji,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    tid2 = p_emoji.add_task("Task", total=100)
+    p_emoji.update(tid2, completed=100)
+    console_emoji.print(p_emoji.get_renderable())
+    assert buf_emoji.getvalue() == ":white_check_m… Task\n"
+
+
+def test_unicode_version_change_invalidates_spinner_column_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switching UNICODE_VERSION at runtime must immediately invalidate SpinnerColumn's cached decision."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+
+    # Wide-glyph flip: '🌍 ' is 2+1 cells (wide) in 17.0.0, 1+1 cells (narrow) in 4.1.0.
+    earth_col = SpinnerColumn("earth")
+    assert earth_col.get_table_column().no_wrap is True
+
+    monkeypatch.setenv("UNICODE_VERSION", "4.1.0")
+    assert earth_col.get_table_column().no_wrap is False
+
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert earth_col.get_table_column().no_wrap is True
+
+    # Width-threshold flip: '完🥳🥳' is 2+2+2=6 (>4) in 17.0.0, 2+1+1=4 (<=4, wide '完') in 4.1.0.
+    threshold_col = SpinnerColumn("dots", finished_text="完🥳🥳")
+    assert threshold_col.get_table_column().no_wrap is False
+
+    monkeypatch.setenv("UNICODE_VERSION", "4.1.0")
+    assert threshold_col.get_table_column().no_wrap is True
+
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert threshold_col.get_table_column().no_wrap is False
+
+    # Deleting UNICODE_VERSION (None) also invalidates cleanly back to latest.
+    monkeypatch.setenv("UNICODE_VERSION", "4.1.0")
+    assert earth_col.get_table_column().no_wrap is False
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    assert earth_col.get_table_column().no_wrap is True
+
+    # Replacing os.environ wholesale must neither serve stale hits nor poison fresh instances.
+    pre_cached = SpinnerColumn("earth")
+    assert pre_cached.get_table_column().no_wrap is True
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "environ", {"UNICODE_VERSION": "4.1.0"})
+        assert pre_cached.get_table_column().no_wrap is False
+        fresh_in_patch = SpinnerColumn("earth")
+        assert fresh_in_patch.get_table_column().no_wrap is False
+    assert pre_cached.get_table_column().no_wrap is True
+    assert fresh_in_patch.get_table_column().no_wrap is True
+
+
+def test_inplace_mutations_invalidate_spinner_column_cache() -> None:
+    """In-place mutations to frames, spinner.text, finished_text, Text.plain, and Text.tab_size invalidate cache."""
+    # 1. In-place list mutations on spinner.frames (append, pop, item assignment).
+    col = SpinnerColumn("earth")
+    assert col.get_table_column().no_wrap is True
+
+    col.spinner.frames.append("WIDE!")
+    assert col.get_table_column().no_wrap is False
+
+    col.spinner.frames.pop()
+    assert col.get_table_column().no_wrap is True
+
+    original_frame = col.spinner.frames[0]
+    col.spinner.frames[0] = "TOO_WIDE"
+    assert col.get_table_column().no_wrap is False
+
+    col.spinner.frames[0] = original_frame
+    assert col.get_table_column().no_wrap is True
+
+    # Replacing str frames on a string-backed spinner (e.g., dots8Bit / dots).
+    str_col = SpinnerColumn("dots8Bit")
+    assert str_col.get_table_column().no_wrap is False
+    str_col.spinner.frames = ["🌍"]
+    assert str_col.get_table_column().no_wrap is True
+    str_col.spinner.frames[0] = "⠋"
+    assert str_col.get_table_column().no_wrap is False
+
+    # 2. In-place Text mutation on spinner.text.
+    text_col = SpinnerColumn("dots")
+    assert text_col.get_table_column().no_wrap is False
+    spinner_text = Text("✅")
+    text_col.spinner.text = spinner_text
+    assert text_col.get_table_column().no_wrap is True
+    spinner_text.append("WIDE!")
+    assert text_col.get_table_column().no_wrap is False
+
+    # 3. In-place Text mutation and tab_size mutation on finished_text.
+    fin_text = Text("🌍\t", tab_size=4)
+    fin_col = SpinnerColumn("dots", finished_text=fin_text)
+    assert fin_col.get_table_column().no_wrap is True
+    fin_text.tab_size = 5
+    assert fin_col.get_table_column().no_wrap is False
+    fin_text.tab_size = 2
+    assert fin_col.get_table_column().no_wrap is True
+    fin_text.tab_size = None
+    assert fin_col.get_table_column().no_wrap is False
+
+    fin_plain = Text("✅")
+    fin_col2 = SpinnerColumn("dots", finished_text=fin_plain)
+    assert fin_col2.get_table_column().no_wrap is True
+    fin_plain.append("123")
+    assert fin_col2.get_table_column().no_wrap is False
+
+    # 4. set_spinner invalidates cached decision.
+    col.set_spinner("dots")
+    assert col.get_table_column().no_wrap is False
+    col.set_spinner("christmas")
+    assert col.get_table_column().no_wrap is True
+
+    # 5. Tuple frames and raw str/Text/renderable transitions on finished_text invalidate cleanly.
+    tuple_col = SpinnerColumn("dots")
+    setattr(tuple_col.spinner, "frames", ("🌍", "🌎"))
+    assert tuple_col.get_table_column().no_wrap is True
+    setattr(tuple_col.spinner, "frames", ("⠋", "⠙"))
+    assert tuple_col.get_table_column().no_wrap is False
+    setattr(tuple_col, "finished_text", "完成")
+    assert tuple_col.get_table_column().no_wrap is True
+    setattr(tuple_col, "finished_text", Panel("x"))
+    assert tuple_col.get_table_column().no_wrap is False
+    setattr(tuple_col, "finished_text", Text("✅"))
+    assert tuple_col.get_table_column().no_wrap is True
+
+
+def test_progress_table_adapts_to_runtime_render_width_and_preserves_explicit_no_wrap() -> (
+    None
+):
+    """Progress table adapts dynamically to console.print(..., width=...) while preserving explicit Column(no_wrap=True)."""
+    # Created with width=80, rendered into width=50 (tight overflow) vs width=60 (earth fits).
+    buf_50 = io.StringIO()
+    console_80 = Console(
+        file=buf_50,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    progress = Progress(
+        SpinnerColumn("earth"),
+        *Progress.get_default_columns(),
+        console=console_80,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    progress.add_task(
+        "Downloading ubuntu-24.04-desktop-amd64.iso", total=100, completed=50
+    )
+    console_80.print(progress.get_renderable(), width=50)
+    assert buf_50.getvalue() == " Downloading ubuntu-24.04-desktop-amd64.iso  50% …\n"
+
+    buf_60 = io.StringIO()
+    console_60 = Console(
+        file=buf_60,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    console_60.print(progress.get_renderable(), width=60)
+    out_60 = buf_60.getvalue()
+    assert out_60.startswith("🌍 ")
+    assert "50%" in out_60
+
+    # Explicit table_column=Column(no_wrap=True) is NOT soft-collapsed even at width=50.
+    buf_explicit = io.StringIO()
+    console_explicit = Console(
+        file=buf_explicit,
+        width=50,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    explicit_progress = Progress(
+        SpinnerColumn("earth", table_column=Column(no_wrap=True)),
+        *Progress.get_default_columns(),
+        console=console_explicit,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    explicit_progress.add_task(
+        "Downloading ubuntu-24.04-desktop-amd64.iso", total=100, completed=50
+    )
+    console_explicit.print(explicit_progress.get_renderable())
+    assert (
+        buf_explicit.getvalue()
+        == " … Downloading ubuntu-24.04-desktop-amd64.iso  5… \n"
+    )
+
+
+@pytest.mark.parametrize(
+    "width,spinner_name,finished_text,finished,expected_output",
+    [
+        # Softened render must also render with no_wrap=False so '☀️ ' wraps to '☀️'
+        # instead of truncating to ' …' under no_wrap=True split-brain.
+        (13, "weather", " ", False, "☀️ Short desc\n"),
+        (12, "dots", "a 完", True, "a Short desc\n…           \n"),
+        (13, "dots", "a 完", True, "a  Short desc\n完           \n"),
+        (14, "dots", "a 完", True, "a   Short desc\n完            \n"),
+        (13, "dots", "完 a", True, " … Short desc\na            \n"),
+        (14, "dots", "完 a", True, "完  Short desc\na             \n"),
+    ],
+)
+def test_softened_overflow_render_matches_main_without_no_wrap_split_brain(
+    width: int,
+    spinner_name: str,
+    finished_text: str,
+    finished: bool,
+    expected_output: str,
+) -> None:
+    """When fixed columns overflow and SpinnerColumn softens, rendering also uses no_wrap=False like main."""
+    outputs: list[str] = []
+    for table_column in (Column(no_wrap=False), None):
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=width,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        progress = Progress(
+            SpinnerColumn(
+                spinner_name, finished_text=finished_text, table_column=table_column
+            ),
+            TextColumn("{task.description}"),
+            console=console,
+            get_time=lambda: 1.0,
+            auto_refresh=False,
+        )
+        task_id = progress.add_task("Short desc", total=100)
+        progress.update(task_id, completed=100 if finished else 50)
+        console.print(progress.get_renderable())
+        outputs.append(buf.getvalue())
+
+    assert outputs[1] == outputs[0] == expected_output
+
+
+def test_progress_table_reuse_immutability_measurement_and_metadata_preservation() -> (
+    None
+):
+    """Reusing one Progress table across overflow and fit widths never mutates columns and preserves Table metadata."""
+    base_console = Console(
+        file=io.StringIO(),
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    progress = Progress(
+        SpinnerColumn("earth"),
+        *Progress.get_default_columns(),
+        console=base_console,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    progress.add_task(
+        "Downloading ubuntu-24.04-desktop-amd64.iso", total=100, completed=50
+    )
+    table = progress.make_tasks_table(progress.tasks)
+    assert table.columns[0].no_wrap is True
+
+    # Render overflowing (width=50) -> fitting (width=60) -> overflowing (width=50) on the SAME table.
+    buf1 = io.StringIO()
+    c1 = Console(
+        file=buf1,
+        width=50,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    c1.print(table)
+    assert buf1.getvalue() == " Downloading ubuntu-24.04-desktop-amd64.iso  50% …\n"
+    assert table.columns[0].no_wrap is True
+
+    buf2 = io.StringIO()
+    c2 = Console(
+        file=buf2,
+        width=60,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    c2.print(table)
+    assert buf2.getvalue().startswith("🌍 ")
+    assert "50%" in buf2.getvalue()
+    assert table.columns[0].no_wrap is True
+
+    buf3 = io.StringIO()
+    c3 = Console(
+        file=buf3,
+        width=50,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    c3.print(table)
+    assert buf3.getvalue() == buf1.getvalue()
+
+    # Measurement matches explicit no_wrap=False table under overflow.
+    plain_progress = Progress(
+        SpinnerColumn("earth", table_column=Column(no_wrap=False)),
+        *Progress.get_default_columns(),
+        console=base_console,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    plain_progress.add_task(
+        "Downloading ubuntu-24.04-desktop-amd64.iso", total=100, completed=50
+    )
+    plain_table = plain_progress.make_tasks_table(plain_progress.tasks)
+    assert Measurement.get(c1, c1.options.update_width(50), table) == Measurement.get(
+        c1, c1.options.update_width(50), plain_table
+    )
+
+    # Caller-added title and caption are preserved in both fitting and overflowing renders.
+    table.title = "Jobs"
+    table.caption = "Done"
+    for width in (50, 60):
+        buf_meta = io.StringIO()
+        c_meta = Console(
+            file=buf_meta,
+            width=width,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        c_meta.print(table)
+        meta_out = buf_meta.getvalue()
+        assert "Jobs" in meta_out
+        assert "Done" in meta_out
+
+
+def test_spinner_column_subclass_and_patched_get_table_column_not_softened() -> None:
+    """Custom SpinnerColumn.get_table_column overrides are respected verbatim and not soft-collapsed."""
+
+    class ExplicitNoWrapSpinner(SpinnerColumn):
+        def get_table_column(self) -> Column:
+            return Column(no_wrap=True)
+
+    class InheritedSpinner(SpinnerColumn):
+        pass
+
+    description = "Downloading ubuntu-24.04-desktop-amd64.iso"
+
+    # Subclass overriding get_table_column -> NOT softened at width=50.
+    buf_sub = io.StringIO()
+    c_sub = Console(
+        file=buf_sub,
+        width=50,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    p_sub = Progress(
+        ExplicitNoWrapSpinner("earth"),
+        *Progress.get_default_columns(),
+        console=c_sub,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    p_sub.add_task(description, total=100, completed=50)
+    c_sub.print(p_sub.get_renderable())
+    assert buf_sub.getvalue() == " … Downloading ubuntu-24.04-desktop-amd64.iso  5… \n"
+
+    # Instance-patched get_table_column -> NOT softened at width=50.
+    buf_patch = io.StringIO()
+    c_patch = Console(
+        file=buf_patch,
+        width=50,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    patched = SpinnerColumn("earth")
+    setattr(patched, "get_table_column", lambda: Column(no_wrap=True))
+    p_patch = Progress(
+        patched,
+        *Progress.get_default_columns(),
+        console=c_patch,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    p_patch.add_task(description, total=100, completed=50)
+    c_patch.print(p_patch.get_renderable())
+    assert (
+        buf_patch.getvalue() == " … Downloading ubuntu-24.04-desktop-amd64.iso  5… \n"
+    )
+
+    # Subclass inheriting SpinnerColumn.get_table_column -> protected when fitting, softened on overflow.
+    buf_inh_50 = io.StringIO()
+    c_inh_50 = Console(
+        file=buf_inh_50,
+        width=50,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    p_inh = Progress(
+        InheritedSpinner("earth"),
+        *Progress.get_default_columns(),
+        console=c_inh_50,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    p_inh.add_task(description, total=100, completed=50)
+    c_inh_50.print(p_inh.get_renderable())
+    assert (
+        buf_inh_50.getvalue() == " Downloading ubuntu-24.04-desktop-amd64.iso  50% …\n"
+    )
+
+    buf_inh_60 = io.StringIO()
+    c_inh_60 = Console(
+        file=buf_inh_60,
+        width=60,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    c_inh_60.print(p_inh.get_renderable())
+    assert buf_inh_60.getvalue().startswith("🌍 ")
+    assert "50%" in buf_inh_60.getvalue()
+
+
+def test_expand_progress_with_flexible_bar_column_fitting_and_overflow() -> None:
+    """expand=True with flexible BarColumn(bar_width=None) protects compact wide spinner when fitting and softens on overflow."""
+    description = "Downloading ubuntu-24.04-desktop-amd64.iso"
+
+    for width, expect_earth in ((52, True), (50, False)):
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=width,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        progress = Progress(
+            SpinnerColumn("earth"),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(bar_width=None),
+            TaskProgressColumn(),
+            TimeRemainingColumn(),
+            console=console,
+            get_time=lambda: 1.0,
+            auto_refresh=False,
+            expand=True,
+        )
+        progress.add_task(description, total=100, completed=50)
+        console.print(progress.get_renderable())
+        out = buf.getvalue()
+        assert "50%" in out
+        if expect_earth:
+            assert out.startswith("🌍 ")
+        else:
+            assert "5…" not in out
+
+
+@pytest.mark.parametrize(
+    "width,spinner_name,finished_text,finished,expected_output",
+    [
+        # Sole fixed SpinnerColumn (1col) overflowing at ultra-narrow widths softens to match main.
+        (2, "weather", " ", False, "☀️\n"),
+        (1, "dots", "a 完", True, "a\n…\n"),
+        (2, "dots", "a 完", True, "a \n完\n"),
+        (3, "dots", "a 完", True, "a  \n完 \n"),
+    ],
+)
+def test_sole_fixed_single_column_spinner_softens_at_narrow_widths(
+    width: int,
+    spinner_name: str,
+    finished_text: str,
+    finished: bool,
+    expected_output: str,
+) -> None:
+    """Blocker #1 reproducer 1: 1-column Progress softens when its sole SpinnerColumn overflows."""
+    outputs: list[str] = []
+    measurements: list[Measurement] = []
+    for table_column in (Column(no_wrap=False), None):
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=width,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        progress = Progress(
+            SpinnerColumn(
+                spinner_name, finished_text=finished_text, table_column=table_column
+            ),
+            console=console,
+            get_time=lambda: 1.0,
+            auto_refresh=False,
+        )
+        task_id = progress.add_task("task", total=100)
+        progress.update(task_id, completed=100 if finished else 50)
+        table = progress.make_tasks_table(progress.tasks)
+        measurements.append(Measurement.get(console, console.options, table))
+        console.print(table)
+        outputs.append(buf.getvalue())
+
+    assert measurements[1] == measurements[0]
+    assert outputs[1] == outputs[0] == expected_output
+
+    # At exact natural width (3 for '☀️ ', 4 for 'a 完'), 1col stays intact without truncation.
+    fit_width = 3 if spinner_name == "weather" else 4
+    fit_buf = io.StringIO()
+    fit_console = Console(
+        file=fit_buf,
+        width=fit_width,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    fit_progress = Progress(
+        SpinnerColumn(spinner_name, finished_text=finished_text),
+        console=fit_console,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    fit_tid = fit_progress.add_task("task", total=100)
+    fit_progress.update(fit_tid, completed=100 if finished else 50)
+    fit_console.print(fit_progress.make_tasks_table(fit_progress.tasks))
+    assert fit_buf.getvalue() == ("☀️ \n" if spinner_name == "weather" else "a 完\n")
+
+
+@pytest.mark.parametrize(
+    "width,spinner_name,finished_text,finished",
+    [
+        # Panel.fit borders+padding take 4 cells, leaving inner widths 1, 2, 3.
+        (5, "weather", " ", False),
+        (6, "weather", " ", False),
+        (5, "dots", "a 完", True),
+        (6, "dots", "a 完", True),
+        (7, "dots", "a 完", True),
+    ],
+)
+def test_panel_fit_single_column_spinner_softens_at_narrow_widths(
+    width: int,
+    spinner_name: str,
+    finished_text: str,
+    finished: bool,
+) -> None:
+    """Blocker #1 reproducer 2: Panel.fit(1col) matches main in both Measurement and render."""
+    outputs: list[str] = []
+    measurements: list[Measurement] = []
+    for table_column in (Column(no_wrap=False), None):
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=width,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        progress = Progress(
+            SpinnerColumn(
+                spinner_name, finished_text=finished_text, table_column=table_column
+            ),
+            console=console,
+            get_time=lambda: 1.0,
+            auto_refresh=False,
+        )
+        task_id = progress.add_task("task", total=100)
+        progress.update(task_id, completed=100 if finished else 50)
+        panel = Panel.fit(progress.make_tasks_table(progress.tasks))
+        measurements.append(Measurement.get(console, console.options, panel))
+        console.print(panel)
+        outputs.append(buf.getvalue())
+
+    assert measurements[1] == measurements[0]
+    assert outputs[1] == outputs[0]
+    if width == 6 and spinner_name == "weather":
+        assert "│ ☀️ │" in outputs[1]
+        assert "│  … │" not in outputs[1]
+
+
+@pytest.mark.parametrize("bar_mode", ["default", "none", "ratio"])
+@pytest.mark.parametrize("expand", [False, True])
+@pytest.mark.parametrize(
+    "spinner_name,finished_text,finished,overflow_widths,fit_width,expected_fit",
+    [
+        # Natural width including 1-cell inter-column right padding: weather/earth=4, 'a 完'=5.
+        ("weather", " ", False, (1, 2, 3), 4, "☀️  \n"),
+        ("earth", " ", False, (1, 2, 3), 4, "🌍  \n"),
+        ("dots", "a 完", True, (1, 2, 3, 4), 5, "a 完 \n"),
+    ],
+)
+def test_sole_fixed_spinner_with_bar_column_softens_on_overflow_and_fits_intact(
+    bar_mode: str,
+    expand: bool,
+    spinner_name: str,
+    finished_text: str,
+    finished: bool,
+    overflow_widths: tuple[int, ...],
+    fit_width: int,
+    expected_fit: str,
+) -> None:
+    """Blocker #1 reproducers 3 & 4: SpinnerColumn + BarColumn() / BarColumn(bar_width=None) (with/without ratio=1, expand=False/True)."""
+
+    def _make_bar() -> BarColumn:
+        if bar_mode == "default":
+            return BarColumn()
+        if bar_mode == "none":
+            return BarColumn(bar_width=None)
+        return BarColumn(bar_width=None, table_column=Column(ratio=1))
+
+    for width in overflow_widths:
+        outputs: list[str] = []
+        measurements: list[Measurement] = []
+        for table_column in (Column(no_wrap=False), None):
+            buf = io.StringIO()
+            console = Console(
+                file=buf,
+                width=width,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+            progress = Progress(
+                SpinnerColumn(
+                    spinner_name, finished_text=finished_text, table_column=table_column
+                ),
+                _make_bar(),
+                console=console,
+                get_time=lambda: 1.0,
+                auto_refresh=False,
+                expand=expand,
+            )
+            task_id = progress.add_task("task", total=100)
+            progress.update(task_id, completed=100 if finished else 50)
+            table = progress.make_tasks_table(progress.tasks)
+            measurements.append(Measurement.get(console, console.options, table))
+            console.print(table)
+            outputs.append(buf.getvalue())
+
+        assert measurements[1] == measurements[0], (bar_mode, expand, width)
+        assert outputs[1] == outputs[0], (bar_mode, expand, width)
+
+    # At fit_width, the sole fixed SpinnerColumn fits intact without truncation.
+    fit_buf = io.StringIO()
+    fit_console = Console(
+        file=fit_buf,
+        width=fit_width,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    fit_progress = Progress(
+        SpinnerColumn(spinner_name, finished_text=finished_text),
+        _make_bar(),
+        console=fit_console,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+        expand=expand,
+    )
+    fit_tid = fit_progress.add_task("task", total=100)
+    fit_progress.update(fit_tid, completed=100 if finished else 50)
+    fit_console.print(fit_progress.make_tasks_table(fit_progress.tasks))
+    assert fit_buf.getvalue() == expected_fit
+
+
+def test_zero_row_empty_progress_table_does_not_falsely_soften() -> None:
+    """0-row Progress tables must not probe empty columns with max_width+1 and falsely trigger softening."""
+    for columns in (
+        (SpinnerColumn("earth"),),
+        (SpinnerColumn("earth"), BarColumn()),
+    ):
+        for width in (2, 80):
+            buf = io.StringIO()
+            console = Console(
+                file=buf,
+                width=width,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+            progress = Progress(
+                *columns,
+                console=console,
+                get_time=lambda: 1.0,
+                auto_refresh=False,
+            )
+            table = progress.make_tasks_table([])
+
+            soften_calls = 0
+            orig_make_softened = getattr(table, "_make_softened_table")
+
+            def _spy_make_softened(active_soft: frozenset[int]) -> object:
+                nonlocal soften_calls
+                soften_calls += 1
+                return orig_make_softened(active_soft)
+
+            setattr(table, "_make_softened_table", _spy_make_softened)
+            measurement = Measurement.get(console, console.options, table)
+            console.print(table)
+
+            assert soften_calls == 0
+            assert measurement == Measurement(1, width)
+            assert buf.getvalue() == ""
+
+    # A 0-row table with show_header=True or show_footer=True HAS cells and softens only on overflow.
+    for attr, field in (("show_header", "header"), ("show_footer", "footer")):
+        for width, expect_soften in ((2, True), (10, False)):
+            buf_hdr = io.StringIO()
+            c_hdr = Console(
+                file=buf_hdr,
+                width=width,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+            p_hdr = Progress(
+                SpinnerColumn("weather"),
+                console=c_hdr,
+                get_time=lambda: 1.0,
+                auto_refresh=False,
+            )
+            t_hdr = p_hdr.make_tasks_table([])
+            setattr(t_hdr, attr, True)
+            setattr(t_hdr.columns[0], field, "☀️ ")
+            c_hdr.print(t_hdr)
+            if expect_soften:
+                assert buf_hdr.getvalue() == "☀️\n"
+            else:
+                assert buf_hdr.getvalue() == "☀️ \n"
+
+    # A fixed column with explicit Column(width=...) probes overflow even when another column is fixed.
+    for width, expect_fit in ((9, True), (8, False)):
+        outputs_fixed: list[str] = []
+        for table_column in (Column(no_wrap=False), None):
+            buf_f = io.StringIO()
+            c_f = Console(
+                file=buf_f,
+                width=width,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+            p_f = Progress(
+                SpinnerColumn("earth", table_column=table_column),
+                TextColumn("x", table_column=Column(width=5)),
+                console=c_f,
+                get_time=lambda: 1.0,
+                auto_refresh=False,
+            )
+            p_f.add_task("t", total=100)
+            c_f.print(p_f.make_tasks_table(p_f.tasks))
+            outputs_fixed.append(buf_f.getvalue())
+        if expect_fit:
+            assert outputs_fixed[1] == "🌍  x    \n"
+        else:
+            assert outputs_fixed[1] == outputs_fixed[0]
+
+    # Instance-overridden _get_cells still detects non-empty vs empty cells without false softening.
+    buf_custom = io.StringIO()
+    c_custom = Console(
+        file=buf_custom,
+        width=2,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    p_custom = Progress(
+        SpinnerColumn("weather"),
+        console=c_custom,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    p_custom.add_task("t", total=100)
+    t_custom = p_custom.make_tasks_table(p_custom.tasks)
+    orig_get_cells = t_custom._get_cells
+    setattr(
+        t_custom,
+        "_get_cells",
+        lambda c, idx, col: orig_get_cells(c, idx, col),
+    )
+    c_custom.print(t_custom)
+    assert buf_custom.getvalue() == "☀️\n"
+
+
+def test_fast_short_circuit_avoids_remeasure_on_fitting_fixed_only_table() -> None:
+    """Fitting fixed-only tables with sum(widths) < max_width short-circuit without re-measuring columns."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=20,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    progress = Progress(
+        SpinnerColumn("earth"),
+        TextColumn("{task.description}"),
+        console=console,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    progress.add_task("short", total=100, completed=50)
+    table = progress.make_tasks_table(progress.tasks)
+
+    measure_calls = 0
+    orig_measure_column = table._measure_column
+
+    def _spy_measure_column(
+        c: Console, opts: ConsoleOptions, col: Column
+    ) -> Measurement:
+        nonlocal measure_calls
+        measure_calls += 1
+        return orig_measure_column(c, opts, col)
+
+    setattr(table, "_measure_column", _spy_measure_column)
+    console.print(table)
+
+    # Only the initial Table._calculate_column_widths pass measures the 2 columns; no re-scan in _resolve_softened_table.
+    assert measure_calls == 2
+    assert buf.getvalue() == "🌍  short\n"
+
+
+def test_fixed_flexible_column_fitting_and_overflow_with_expand() -> None:
+    """expand=True with a fixed flexible column (ratio>0, no_wrap=True) preserves spinner when fitting and softens on overflow."""
+    # earth (3 + 1 pad = 4) + flexible no_wrap column (min 1 + 0 pad = 1) => exact fit at width=5, overflow at width=4.
+    for width, expect_fit in ((5, True), (10, True), (4, False), (3, False)):
+        outputs: list[str] = []
+        measurements: list[Measurement] = []
+        for table_column in (Column(no_wrap=False), None):
+            buf = io.StringIO()
+            console = Console(
+                file=buf,
+                width=width,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+            progress = Progress(
+                SpinnerColumn("earth", table_column=table_column),
+                TextColumn(
+                    "{task.description}",
+                    table_column=Column(ratio=1, no_wrap=True),
+                ),
+                console=console,
+                get_time=lambda: 1.0,
+                auto_refresh=False,
+                expand=True,
+            )
+            progress.add_task("Very long flexible no_wrap description", total=100)
+            table = progress.make_tasks_table(progress.tasks)
+            measurements.append(Measurement.get(console, console.options, table))
+            console.print(table)
+            outputs.append(buf.getvalue())
+
+        if expect_fit:
+            assert outputs[1].startswith("🌍 ")
+        else:
+            assert measurements[1] == measurements[0]
+            assert outputs[1] == outputs[0]
+
+    # Middle fixed flexible column with padding (index=1, pad_right=1) uses column._index padding accurately:
+    # earth (3+1=4) + middle flex(width=2 + pad 1 = 3) + tail TextColumn("x", width 1) => exact fit at 8, overflow at 7.
+    for width, expect_fit in ((8, True), (7, False)):
+        outputs_mid: list[str] = []
+        for table_column in (Column(no_wrap=False), None):
+            buf = io.StringIO()
+            console = Console(
+                file=buf,
+                width=width,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+            progress = Progress(
+                SpinnerColumn("earth", table_column=table_column),
+                TextColumn(
+                    "{task.description}",
+                    table_column=Column(width=2, ratio=1, no_wrap=True),
+                ),
+                TextColumn("x"),
+                console=console,
+                get_time=lambda: 1.0,
+                auto_refresh=False,
+                expand=True,
+            )
+            progress.add_task("abcdefgh", total=100)
+            console.print(progress.make_tasks_table(progress.tasks))
+            outputs_mid.append(buf.getvalue())
+
+        if expect_fit:
+            assert outputs_mid[1].startswith("🌍 ")
+        else:
+            assert outputs_mid[1] == outputs_mid[0]
+
+
+def test_multiple_spinner_columns_in_single_progress_fit_and_overflow() -> None:
+    """Multiple auto-protected SpinnerColumns stay intact together when fitting and soften together on overflow."""
+    # Fitting: earth (3+1=4) + '中文任务' (8+1=9) + christmas (2+0=2) = 15 cells; BarColumn shrinks cleanly.
+    buf_fit = io.StringIO()
+    c_fit = Console(
+        file=buf_fit,
+        width=20,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    p_fit = Progress(
+        SpinnerColumn("earth"),
+        TextColumn("{task.description}"),
+        BarColumn(),
+        SpinnerColumn("christmas"),
+        console=c_fit,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    p_fit.add_task("中文任务", total=100, completed=50)
+    c_fit.print(p_fit.make_tasks_table(p_fit.tasks))
+    fit_out = buf_fit.getvalue().rstrip("\n")
+    assert fit_out.startswith("🌍 ")
+    assert "中文任务" in fit_out
+    assert fit_out.endswith("🌲")
+
+    # Overflowing: at width=12, fixed columns (4 + 9 + 2 = 15 > 12) soften BOTH SpinnerColumns to match main.
+    outputs: list[str] = []
+    for table_column in (Column(no_wrap=False), None):
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=12,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        progress = Progress(
+            SpinnerColumn("earth", table_column=table_column),
+            TextColumn("{task.description}"),
+            SpinnerColumn("christmas", table_column=table_column),
+            console=console,
+            get_time=lambda: 1.0,
+            auto_refresh=False,
+        )
+        progress.add_task("Long task", total=100, completed=50)
+        console.print(progress.make_tasks_table(progress.tasks))
+        outputs.append(buf.getvalue())
+
+    assert outputs[1] == outputs[0]
+
+
+def test_fitting_measurement_and_panel_fit_on_progress_table() -> None:
+    """Fitting _ProgressTable returns exact Measurement (without softening) and renders intact inside Panel.fit."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=64,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    progress = Progress(
+        SpinnerColumn("earth"),
+        *Progress.get_default_columns(),
+        console=console,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    description = "正在处理超长中文任务描述数据集下载与模型校验"
+    progress.add_task(description, total=100, completed=50)
+    table = progress.make_tasks_table(progress.tasks)
+
+    # Inner width 60 fits earth(4) + desc(45) + 50%(5) = 54 <= 60; BarColumn gets remaining width.
+    inner_measurement = Measurement.get(
+        console, console.options.update_width(60), table
+    )
+    assert inner_measurement.maximum <= 60
+    assert inner_measurement.minimum >= 50
+
+    panel = Panel.fit(table)
+    panel_measurement = Measurement.get(console, console.options, panel)
+    assert panel_measurement.maximum <= 64
+    console.print(panel)
+    rendered = buf.getvalue()
+    assert "│ 🌍 " in rendered
+    assert "50%" in rendered
+    assert "│  …" not in rendered
+
+
+def test_spinner_column_subclass_bypassing_init_does_not_raise_attribute_error() -> (
+    None
+):
+    """Cleanup #1: SpinnerColumn subclass bypassing SpinnerColumn.__init__ still works via class-level cache default."""
+
+    class BypassInitSpinnerColumn(SpinnerColumn):
+        def __init__(self) -> None:
+            ProgressColumn.__init__(self, table_column=None)
+            self.spinner = Spinner("earth")
+            self.finished_text = Text(" ")
+
+    col = BypassInitSpinnerColumn()
+    table_col = col.get_table_column()
+    assert table_col.no_wrap is True
+
+    # Also test object.__new__ instance (e.g. custom deserialization/unpickling).
+    raw = object.__new__(SpinnerColumn)
+    raw._table_column = None
+    raw.spinner = Spinner("christmas")
+    raw.finished_text = Text(" ")
+    assert raw.get_table_column().no_wrap is True
+
+    # Full render in Progress works cleanly as well.
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=60,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    progress = Progress(
+        col,
+        *Progress.get_default_columns(),
+        console=console,
+        get_time=lambda: 1.0,
+        auto_refresh=False,
+    )
+    progress.add_task(
+        "正在处理超长中文任务描述数据集下载与模型校验", total=100, completed=50
+    )
+    console.print(progress.get_renderable())
+    assert buf.getvalue().startswith("🌍 ")
