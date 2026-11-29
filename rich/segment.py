@@ -83,7 +83,7 @@ class Segment(NamedTuple):
                 yield self.style
         else:
             yield self.style
-            yield self.control
+            yield None, self.control
 
     def __bool__(self) -> bool:
         """Check if the segment contains text."""

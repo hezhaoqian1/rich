@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import sys
 import types
-from typing import IO, Iterable, Sequence, overload
+from typing import IO, Iterable, NamedTuple, Sequence, overload
 
 import pytest
 
@@ -26,6 +26,7 @@ from rich.jupyter import (
     JupyterRenderable,
     _render_segments,
 )
+from rich.pretty import Pretty, pretty_repr
 from rich.segment import ControlCode, ControlType, Segment, Segments
 from rich.style import Style
 
@@ -1585,7 +1586,7 @@ def test_jupyter_mixin_and_console_force_jupyter_end_to_end(
     assert "visible 你好🚀" in bundle["text/html"]
     assert "visible 你好🚀" in bundle["text/plain"]
 
-    # Styled empty-sequence control also never leaks into text/html and matches non-empty control in text/plain
+    # Styled empty-sequence control also never leaks into text/html or text/plain
     styled_ctrl_bundle = _MixedControlRenderable(
         [Segment("SECRET_STYLED", red, ()), visible_seg]
     )._repr_mimebundle_(include=[], exclude=[])
@@ -1594,7 +1595,9 @@ def test_jupyter_mixin_and_console_force_jupyter_end_to_end(
     )._repr_mimebundle_(include=[], exclude=[])
     assert styled_ctrl_bundle["text/html"] == baseline_bundle["text/html"]
     assert "SECRET_STYLED" not in styled_ctrl_bundle["text/html"]
+    assert styled_ctrl_bundle["text/plain"] == baseline_bundle["text/plain"]
     assert styled_ctrl_bundle["text/plain"] == styled_oracle_bundle["text/plain"]
+    assert "SECRET_STYLED" not in styled_ctrl_bundle["text/plain"]
 
     # 2. Console(force_jupyter=True).print(...) and .control(Control()) end-to-end through rich.jupyter.display
     captured: list[JupyterRenderable] = []
@@ -1634,6 +1637,184 @@ def test_jupyter_mixin_and_console_force_jupyter_end_to_end(
         assert secret not in got_controls.text
     assert "visible 你好🚀" in got_controls.html
     assert got_styled_ctrl.html == got_baseline.html
+    assert got_styled_ctrl.text == got_baseline.text
     assert "SECRET_STYLED" not in got_styled_ctrl.html
+    assert "SECRET_STYLED" not in got_styled_ctrl.text
     assert got_empty_control.html == JUPYTER_HTML_FORMAT.format(code="")
     assert got_empty_control.text == ""
+
+
+_AUDIT_6B_CONTROL_CASES: tuple[tuple[Sequence[ControlCode], str], ...] = (
+    ((), "()"),
+    (((ControlType.HOME,),), "((<ControlType.HOME: 3>,),)"),
+    (
+        ((ControlType.HOME,), (ControlType.CLEAR,)),
+        "((<ControlType.HOME: 3>,), (<ControlType.CLEAR: 4>,))",
+    ),
+    (
+        ((ControlType.HOME,), (ControlType.CLEAR,), (ControlType.BELL,)),
+        "((<ControlType.HOME: 3>,), (<ControlType.CLEAR: 4>,), (<ControlType.BELL: 1>,))",
+    ),
+    (
+        ((ControlType.HOME,), (ControlType.CLEAR,), (ControlType.CLEAR,)),
+        "((<ControlType.HOME: 3>,), (<ControlType.CLEAR: 4>,), (<ControlType.CLEAR: 4>,))",
+    ),
+    (
+        (
+            (ControlType.HOME,),
+            (ControlType.CLEAR,),
+            (ControlType.BELL,),
+            (ControlType.SHOW_CURSOR,),
+        ),
+        "((<ControlType.HOME: 3>,), (<ControlType.CLEAR: 4>,), (<ControlType.BELL: 1>,), (<ControlType.SHOW_CURSOR: 5>,))",
+    ),
+    ([], "[]"),
+    ([(ControlType.HOME,)], "[(<ControlType.HOME: 3>,)]"),
+)
+
+
+@pytest.mark.parametrize("style", [None, Style(bold=True)])
+@pytest.mark.parametrize("control,expected_control_repr", _AUDIT_6B_CONTROL_CASES)
+def test_segment_repr_and_pretty_repr_all_control_sequences(
+    style: Style | None,
+    control: Sequence[ControlCode],
+    expected_control_repr: str,
+) -> None:
+    """Issue 6B: repr() and pretty_repr() handle tuple/list control payloads of every length without crashing or mangling."""
+    seg = Segment("x", style, control)
+    expected = f"Segment('x', {style!r}, {expected_control_repr})"
+
+    assert repr(seg) == expected
+    assert pretty_repr(seg, max_width=240) == expected
+
+    # Multi-line wrapped pretty_repr and Console.print must also succeed without crashing or leaking '='
+    wrapped = pretty_repr(seg, max_width=20)
+    assert "None=" not in wrapped
+    assert "=<" not in wrapped
+    assert "<ControlType." in wrapped if control else expected_control_repr in wrapped
+
+    expanded = pretty_repr(seg, expand_all=True)
+    assert "None=" not in expanded
+    assert "=<" not in expanded
+
+    out = io.StringIO()
+    console = Console(
+        file=out,
+        width=240,
+        force_terminal=False,
+        color_system=None,
+        _environ={},
+    )
+    console.print(seg)
+    assert out.getvalue() == f"{expected}\n"
+
+
+def test_segment_repr_and_pretty_repr_without_control() -> None:
+    """Non-control Segment repr() and pretty_repr() remain concise and unchanged."""
+    plain = Segment("x")
+    assert repr(plain) == "Segment('x')"
+    assert pretty_repr(plain) == "Segment('x')"
+
+    styled = Segment("x", Style(bold=True))
+    assert repr(styled) == "Segment('x', Style(bold=True))"
+    assert pretty_repr(styled) == "Segment('x', Style(bold=True))"
+
+
+class _ControlTupleSubclass(tuple[ControlCode, ...]):
+    """Tuple subclass for testing Segment repr()/pretty_repr() with custom tuple controls."""
+
+
+class _ControlNamedTuple(NamedTuple):
+    first: ControlCode
+    second: ControlCode
+
+
+def test_segment_repr_and_pretty_repr_parameterized_depth_and_subclasses() -> None:
+    """Issue 6B: parameterized ControlCode tuples, depth/length limits, indent guides, tuple/Segment subclasses."""
+    # Parameterized ControlCode tuples (2-tuple and 3-tuple codes inside 1-tuple and 2-tuple control payloads)
+    move_1 = Segment("x", None, ((ControlType.CURSOR_MOVE_TO, 1, 2),))
+    expected_move_1 = "Segment('x', None, ((<ControlType.CURSOR_MOVE_TO: 14>, 1, 2),))"
+    assert repr(move_1) == expected_move_1
+    assert pretty_repr(move_1, max_width=240) == expected_move_1
+
+    title_2 = Segment(
+        "x",
+        Style(bold=True),
+        ((ControlType.SET_WINDOW_TITLE, "hi"), (ControlType.HOME,)),
+    )
+    expected_title_2 = (
+        "Segment('x', Style(bold=True), "
+        "((<ControlType.SET_WINDOW_TITLE: 16>, 'hi'), (<ControlType.HOME: 3>,)))"
+    )
+    assert repr(title_2) == expected_title_2
+    assert pretty_repr(title_2, max_width=240) == expected_title_2
+
+    # Exact multi-line expand_all formatting for 1-tuple control preserves trailing commas without key=val mangling
+    one_tuple_seg = Segment("x", None, ((ControlType.HOME,),))
+    assert pretty_repr(one_tuple_seg, expand_all=True) == (
+        "Segment(\n"
+        "    'x',\n"
+        "    None,\n"
+        "    (\n"
+        "        (\n"
+        "            <ControlType.HOME: 3>,\n"
+        "        ),\n"
+        "    )\n"
+        ")"
+    )
+
+    # max_depth, max_length, max_string, and Pretty(..., indent_guides=True) never crash or emit None=
+    three_seg = Segment(
+        "hello",
+        Style(bold=True),
+        ((ControlType.HOME,), (ControlType.CLEAR,), (ControlType.BELL,)),
+    )
+    assert pretty_repr(three_seg, max_depth=0) == "Segment(...)"
+    assert pretty_repr(three_seg, max_depth=1) == "Segment('hello', Style(...), (...))"
+    assert (
+        pretty_repr(three_seg, max_depth=2, max_width=240)
+        == "Segment('hello', Style(bold=True), ((...), (...), (...)))"
+    )
+    assert (
+        pretty_repr(three_seg, max_length=1, max_width=240)
+        == "Segment('hello', Style(bold=True), ((<ControlType.HOME: 3>,), ... +2))"
+    )
+    assert (
+        pretty_repr(Segment("hello", None, ()), max_string=2)
+        == "Segment('he'+3, None, ())"
+    )
+
+    guide_buf = io.StringIO()
+    guide_con = Console(
+        file=guide_buf,
+        width=20,
+        force_terminal=False,
+        color_system=None,
+        _environ={},
+    )
+    guide_con.print(Pretty(three_seg, indent_guides=True))
+    guide_out = guide_buf.getvalue()
+    assert "None=" not in guide_out
+    assert "=<" not in guide_out
+    assert "│" in guide_out
+
+    # Custom tuple subclasses and Segment subclasses
+    empty_sub_tuple = Segment("x", None, _ControlTupleSubclass())
+    assert repr(empty_sub_tuple) == "Segment('x', None, ())"
+    assert pretty_repr(empty_sub_tuple) == "Segment('x', None, ())"
+
+    nt_ctrl = Segment(
+        "x",
+        None,
+        _ControlNamedTuple((ControlType.HOME,), (ControlType.CLEAR,)),
+    )
+    expected_nt = (
+        "Segment('x', None, "
+        "_ControlNamedTuple(first=(<ControlType.HOME: 3>,), second=(<ControlType.CLEAR: 4>,)))"
+    )
+    assert repr(nt_ctrl) == expected_nt
+    assert pretty_repr(nt_ctrl, max_width=240) == expected_nt
+
+    sub_seg = SubSegment("x", Style(bold=True), ())
+    assert repr(sub_seg) == "SubSegment('x', Style(bold=True), ())"
+    assert pretty_repr(sub_seg) == "SubSegment('x', Style(bold=True), ())"

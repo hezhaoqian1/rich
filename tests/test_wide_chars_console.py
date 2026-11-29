@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import io
+import re
 from typing import Any, Iterable, Literal, Sequence
 
 import pytest
 
 from rich.cells import cell_len
+from rich.color import ColorSystem
 from rich.console import (
     Console,
     ConsoleOptions,
@@ -559,9 +561,7 @@ def test_render_buffer_no_color_and_styled_control_parity(
     oracle_red_bold = Segment("CTRL", red_bold, _CLEAR_CONTROL)
 
     # With no_color=True and color_system="truecolor", remove_color streams through Segment.remove_color:
-    # - Style.null() becomes None and is suppressed on non-terminals for [], (), and non-empty controls;
-    # - Style(color="red").without_color is non-null Style() (attrs=""), matching oracle_red ("CTRLok");
-    # - Style(color="red", bold=True).without_color preserves bold, matching oracle_red_bold.
+    # - On non-terminals, ALL control segments (null, red, red+bold) are suppressed to "ok".
     no_color_non_term = Console(
         file=io.StringIO(),
         width=20,
@@ -575,19 +575,36 @@ def test_render_buffer_no_color_and_styled_control_parity(
     assert no_color_non_term._render_buffer(
         [ctrl_null, Segment("ok")]
     ) == no_color_non_term._render_buffer([oracle_null, Segment("ok")])
-    assert no_color_non_term._render_buffer([ctrl_red, Segment("ok")]) == "CTRLok"
+    assert no_color_non_term._render_buffer([ctrl_red, Segment("ok")]) == "ok"
     assert no_color_non_term._render_buffer(
         [ctrl_red, Segment("ok")]
     ) == no_color_non_term._render_buffer([oracle_red, Segment("ok")])
-    assert (
-        no_color_non_term._render_buffer([ctrl_red_bold, Segment("ok")])
-        == "\x1b[1mCTRL\x1b[0mok"
-    )
+    assert no_color_non_term._render_buffer([ctrl_red_bold, Segment("ok")]) == "ok"
     assert no_color_non_term._render_buffer(
         [ctrl_red_bold, Segment("ok")]
     ) == no_color_non_term._render_buffer([oracle_red_bold, Segment("ok")])
 
-    # Without no_color, non-null styled controls retain existing precedence parity across control kinds
+    # On terminals with no_color=True, remove_color strips color while preserving bold & control parity
+    no_color_term = Console(
+        file=io.StringIO(),
+        width=20,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        no_color=True,
+        _environ={},
+    )
+    assert no_color_term._render_buffer([ctrl_null, Segment("ok")]) == "CTRLok"
+    assert no_color_term._render_buffer([ctrl_red, Segment("ok")]) == "CTRLok"
+    assert (
+        no_color_term._render_buffer([ctrl_red_bold, Segment("ok")])
+        == "\x1b[1mCTRL\x1b[0mok"
+    )
+    assert no_color_term._render_buffer(
+        [ctrl_red_bold, Segment("ok")]
+    ) == no_color_term._render_buffer([oracle_red_bold, Segment("ok")])
+
+    # Without no_color, non-null styled controls are suppressed on non-terminals across all control kinds
     color_systems: tuple[
         Literal["auto", "standard", "256", "truecolor", "windows"] | None, ...
     ] = (None, "truecolor")
@@ -600,6 +617,7 @@ def test_render_buffer_no_color_and_styled_control_parity(
             color_system=cs,
             _environ={},
         )
+        assert con._render_buffer([ctrl_red]) == ""
         assert con._render_buffer([ctrl_red]) == con._render_buffer([oracle_red])
 
 
@@ -789,3 +807,216 @@ def test_console_print_styled_control_segments_end_to_end(
     )
     term.print(stream, style="red", end="")
     assert term_buf.getvalue() == "CTRL\x1b[31mhello\x1b[0m"
+
+
+class _TrackingStyle(Style):
+    """Truthy Style subclass recording render() calls for _render_buffer tests."""
+
+    def __init__(self, *, tag: str = "SUB", **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.tag = tag
+        self.render_calls: list[str] = []
+
+    def __bool__(self) -> bool:
+        return True
+
+    def render(
+        self,
+        text: str = "",
+        *,
+        color_system: ColorSystem | None = ColorSystem.TRUECOLOR,
+        legacy_windows: bool = False,
+    ) -> str:
+        self.render_calls.append(text)
+        return f"<{self.tag}:{text}>"
+
+
+_AUDIT_6A_CONTROL_PAYLOADS: tuple[Sequence[ControlCode], ...] = (
+    (),
+    ((ControlType.HIDE_CURSOR,),),
+    [(ControlType.BELL,)],
+)
+
+
+@pytest.mark.parametrize("color_system", [None, "truecolor"])
+@pytest.mark.parametrize("style_kind", ["bold", "red_link", "custom_subclass"])
+@pytest.mark.parametrize("control", _AUDIT_6A_CONTROL_PAYLOADS)
+def test_render_buffer_suppresses_styled_control_segments_on_non_terminal(
+    color_system: Literal["auto", "standard", "256", "truecolor", "windows"] | None,
+    style_kind: str,
+    control: Sequence[ControlCode],
+) -> None:
+    """Issue 6A: Console._render_buffer never emits styled control segments on non-terminals."""
+    style: Style
+    tracking: _TrackingStyle | None = None
+    if style_kind == "bold":
+        style = Style(bold=True)
+    elif style_kind == "red_link":
+        style = Style(color="red", link="https://example.com")
+    else:
+        tracking = _TrackingStyle(color="green")
+        style = tracking
+
+    ctrl_text = "\x1b[?25l"
+    ctrl_seg = Segment(ctrl_text, style, control)
+    visible_seg = Segment("visible", style, None)
+
+    # Non-terminal: styled control segment MUST emit "" (never leak text, ANSI, OSC-8, or call subclass render)
+    non_term = Console(
+        file=io.StringIO(),
+        width=40,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system=color_system,
+        _environ={},
+    )
+    assert non_term.is_terminal is False
+    assert non_term._render_buffer([ctrl_seg]) == ""
+    if tracking is not None:
+        assert tracking.render_calls == []
+
+    # Mixed buffer on non-terminal: only the non-control visible segment renders
+    expected_visible = non_term._render_buffer([visible_seg])
+    if tracking is not None:
+        tracking.render_calls.clear()
+    mixed_non_term = non_term._render_buffer([ctrl_seg, visible_seg, ctrl_seg])
+    assert mixed_non_term == expected_visible
+    assert ctrl_text not in mixed_non_term
+    if tracking is not None:
+        assert tracking.render_calls == ["visible"]
+
+    # Also verify end-to-end via Console.print(Segments(...)) on non-terminal
+    print_buf = io.StringIO()
+    non_term_print = Console(
+        file=print_buf,
+        width=40,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system=color_system,
+        _environ={},
+    )
+    non_term_print.print(Segments([ctrl_seg, visible_seg]), end="")
+    assert print_buf.getvalue() == expected_visible
+    assert ctrl_text not in print_buf.getvalue()
+
+    # Terminal: control segment IS emitted with its styled representation
+    term = Console(
+        file=io.StringIO(),
+        width=40,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=color_system,
+        _environ={},
+    )
+    assert term.is_terminal is True
+    if tracking is not None:
+        tracking.render_calls.clear()
+    term_ctrl_rendered = term._render_buffer([ctrl_seg])
+    if tracking is not None:
+        assert tracking.render_calls == [ctrl_text]
+    expected_term_ctrl = style.render(
+        ctrl_text,
+        color_system=term._color_system,
+        legacy_windows=False,
+    )
+    assert term_ctrl_rendered == expected_term_ctrl
+    assert term._render_buffer([ctrl_seg, visible_seg]) == (
+        expected_term_ctrl
+        + style.render("visible", color_system=term._color_system, legacy_windows=False)
+    )
+
+
+@pytest.mark.parametrize(
+    "color_system", [None, "windows", "standard", "256", "truecolor"]
+)
+@pytest.mark.parametrize("legacy_windows", [False, True])
+@pytest.mark.parametrize("no_color", [False, True])
+def test_render_buffer_legacy_windows_meta_falsy_and_capture_edge_cases(
+    color_system: Literal["auto", "standard", "256", "truecolor", "windows"] | None,
+    legacy_windows: bool,
+    no_color: bool,
+) -> None:
+    """Issue 6A: hoisted terminal/non-terminal loops handle legacy_windows, no_color, meta-only, falsy/truthy subclasses, empty text, and capture()."""
+    tracking = _TrackingStyle(color="green")
+    falsy = _FalsyStyle()
+    meta_style = Style(meta={"a": 1})
+    link_style = Style(color="red", link="https://example.com")
+    bold_style = Style(bold=True)
+
+    styles: tuple[Style | None, ...] = (
+        None,
+        Style.null(),
+        bold_style,
+        meta_style,
+        link_style,
+        tracking,
+        falsy,
+    )
+    controls: tuple[Sequence[ControlCode], ...] = (
+        (),
+        ((ControlType.HIDE_CURSOR,),),
+        [(ControlType.BELL,)],
+    )
+
+    non_term = Console(
+        file=io.StringIO(),
+        width=40,
+        force_terminal=False,
+        legacy_windows=legacy_windows,
+        color_system=color_system,
+        no_color=no_color,
+        _environ={},
+    )
+    term = Console(
+        file=io.StringIO(),
+        width=40,
+        force_terminal=True,
+        legacy_windows=legacy_windows,
+        color_system=color_system,
+        no_color=no_color,
+        _environ={},
+    )
+
+    for style in styles:
+        for control in controls:
+            tracking.render_calls.clear()
+            ctrl_seg = Segment("SECRET", style, control)
+            empty_ctrl_seg = Segment("", style, control)
+            assert non_term._render_buffer([ctrl_seg, empty_ctrl_seg]) == ""
+            assert tracking.render_calls == []
+
+        # Non-control segments render identically on terminal and non-terminal (respecting legacy_windows/no_color)
+        visible_seg = Segment("ok", style, None)
+        empty_visible_seg = Segment("", style, None)
+        expected_non_term = non_term._render_buffer([visible_seg, empty_visible_seg])
+        expected_term = term._render_buffer([visible_seg, empty_visible_seg])
+        assert re.sub(r"id=\d+", "id=N", expected_non_term) == re.sub(
+            r"id=\d+", "id=N", expected_term
+        )
+        assert "ok" in expected_non_term
+        if style is link_style and legacy_windows:
+            assert "\x1b]8;" not in expected_non_term
+        if style is meta_style:
+            assert expected_non_term == "ok"
+
+        # Generator input (single-pass iterator) works identically on both paths
+        gen_rendered = non_term._render_buffer(
+            s for s in (Segment("SECRET", style, ()), visible_seg, empty_visible_seg)
+        )
+        assert re.sub(r"id=\d+", "id=N", gen_rendered) == re.sub(
+            r"id=\d+", "id=N", expected_non_term
+        )
+
+    # Console.capture() on non-terminal routes through _render_buffer and suppresses styled controls
+    with non_term.capture() as capture:
+        non_term.print(
+            Segments(
+                [
+                    Segment("\x1b[?25l", link_style, ((ControlType.HIDE_CURSOR,),)),
+                    Segment("SECRET", bold_style, ()),
+                    Segment("visible", meta_style, None),
+                ]
+            ),
+            end="",
+        )
+    assert capture.get() == "visible"
