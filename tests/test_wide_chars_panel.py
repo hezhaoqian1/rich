@@ -2,16 +2,30 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
+import functools
 import io
+import os
+import subprocess
+import sys
+import types
 
 import pytest
 
 from rich import box
 from rich.align import AlignMethod
 from rich.cells import cell_len
-from rich.console import Console, OverflowMethod
+from rich.console import (
+    Console,
+    ConsoleOptions,
+    JustifyMethod,
+    OverflowMethod,
+    RenderableType,
+)
+from rich.containers import Lines
 from rich.measure import Measurement
 from rich.padding import PaddingDimensions
+import rich.panel as rich_panel
 from rich.panel import Panel
 from rich.segment import Segment
 from rich.style import Style
@@ -1045,3 +1059,1307 @@ def test_panel_subclass_unpadded_title_and_subtitle_behave_cleanly() -> None:
         assert lines[0] == expected_top
         assert lines[2] == expected_bottom
         assert [cell_len(line) for line in lines] == [width, width, width]
+
+
+@pytest.mark.parametrize("box_style", [box.ROUNDED, box.SQUARE])
+@pytest.mark.parametrize(
+    "raw_ws,width,expected_inner",
+    [
+        ("  ", 5, " "),
+        ("   ", 6, "  "),
+        ("\u3000", 5, " "),
+        ("\u3000", 6, "  "),
+        ("\u3000\u3000", 5, " "),
+        ("\u3000\u3000", 6, "  "),
+        ("\u3000\u3000", 7, " \u3000"),
+        ("\u3000\u3000", 8, " \u3000 "),
+        ("\t", 6, "  "),
+        ("\n", 5, " "),
+        ("\u200b  \u200b", 5, " \u200b"),
+    ],
+)
+def test_panel_whitespace_only_ellipsis_title_and_subtitle_never_fabricate_ellipsis(
+    box_style: box.Box, raw_ws: str, width: int, expected_inner: str
+) -> None:
+    """Whitespace-only titles/subtitles with overflow='ellipsis' never fabricate bogus '…' glyphs."""
+    title_text = Text(raw_ws, overflow="ellipsis")
+    subtitle_text = Text(raw_ws, overflow="ellipsis")
+    console = _make_console(width=40)
+    console.print(
+        Panel(
+            "x",
+            box=box_style,
+            title=title_text,
+            subtitle=subtitle_text,
+            width=width,
+        )
+    )
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 3
+    assert [cell_len(line) for line in lines] == [width, width, width]
+    assert "…" not in lines[0]
+    assert "…" not in lines[2]
+    assert (
+        lines[0]
+        == f"{box_style.top_left}{box_style.top}{expected_inner}{box_style.top}{box_style.top_right}"
+    )
+    assert (
+        lines[2]
+        == f"{box_style.bottom_left}{box_style.bottom}{expected_inner}{box_style.bottom}{box_style.bottom_right}"
+    )
+    assert title_text.overflow == "ellipsis"
+    assert subtitle_text.overflow == "ellipsis"
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize(
+    "raw_ws", [" ", "  ", "   ", "\u3000", "\u3000\u3000", " \u3000 "]
+)
+def test_panel_whitespace_only_ellipsis_is_monotonic_and_matches_crop_widths_4_to_12(
+    align: AlignMethod, raw_ws: str
+) -> None:
+    """Whitespace-only titles/subtitles with overflow='ellipsis' stay monotonic and match crop across widths 4..12."""
+    prev_top_notch = 0
+    prev_bottom_notch = 0
+    for width in range(4, 13):
+        title_ell = Text(raw_ws, overflow="ellipsis")
+        subtitle_ell = Text(raw_ws, overflow="ellipsis")
+        con_ell = _make_console(width=40)
+        con_ell.print(
+            Panel(
+                "x",
+                box=box.SQUARE,
+                title=title_ell,
+                title_align=align,
+                subtitle=subtitle_ell,
+                subtitle_align=align,
+                width=width,
+            )
+        )
+        ell_lines = con_ell.export_text(styles=False).splitlines()
+
+        con_crop = _make_console(width=40)
+        con_crop.print(
+            Panel(
+                "x",
+                box=box.SQUARE,
+                title=Text(raw_ws, overflow="crop"),
+                title_align=align,
+                subtitle=Text(raw_ws, overflow="crop"),
+                subtitle_align=align,
+                width=width,
+            )
+        )
+        crop_lines = con_crop.export_text(styles=False).splitlines()
+
+        assert ell_lines == crop_lines
+        assert [cell_len(line) for line in ell_lines] == [width] * len(ell_lines)
+        assert "…" not in ell_lines[0]
+        assert "…" not in ell_lines[-1]
+
+        if width >= 5:
+            top_notch = cell_len(ell_lines[0][1:-1].strip("─"))
+            bottom_notch = cell_len(ell_lines[-1][1:-1].strip("─"))
+            assert top_notch >= prev_top_notch
+            assert bottom_notch >= prev_bottom_notch
+            prev_top_notch = top_notch
+            prev_bottom_notch = bottom_notch
+
+        assert title_ell.overflow == "ellipsis"
+        assert subtitle_ell.overflow == "ellipsis"
+
+
+def test_panel_styled_whitespace_only_ellipsis_preserves_style_and_matches_crop() -> (
+    None
+):
+    """Styled whitespace-only titles/subtitles with overflow='ellipsis' preserve background styles without '…'."""
+    for raw_ws, style_str in (("  ", "on red"), ("\u3000", "on blue")):
+        for width in range(5, 10):
+            con_ell = _make_console(width=40)
+            ell_lines = con_ell.render_lines(
+                Panel(
+                    "x",
+                    box=box.SQUARE,
+                    title=Text(raw_ws, style=style_str, overflow="ellipsis"),
+                    subtitle=Text(raw_ws, style=style_str, overflow="ellipsis"),
+                    width=width,
+                ),
+                con_ell.options,
+                pad=False,
+            )
+            con_crop = _make_console(width=40)
+            crop_lines = con_crop.render_lines(
+                Panel(
+                    "x",
+                    box=box.SQUARE,
+                    title=Text(raw_ws, style=style_str, overflow="crop"),
+                    subtitle=Text(raw_ws, style=style_str, overflow="crop"),
+                    width=width,
+                ),
+                con_crop.options,
+                pad=False,
+            )
+            assert ell_lines == crop_lines
+            expected_style = Style.parse(style_str)
+            for border_segs in (ell_lines[0], ell_lines[-1]):
+                rendered = "".join(seg.text for seg in border_segs)
+                assert "…" not in rendered
+                assert cell_len(rendered) == width
+                assert any(
+                    seg.style == expected_style and seg.text.isspace()
+                    for seg in border_segs
+                )
+
+    # Span-styled whitespace with overflow="ellipsis" also matches crop without fabricating '…'
+    for width in range(5, 10):
+        con_ell = _make_console(width=40)
+        ell_lines = con_ell.render_lines(
+            Panel(
+                "x",
+                box=box.SQUARE,
+                title=Text("  ", spans=[Span(0, 2, "on green")], overflow="ellipsis"),
+                subtitle=Text(
+                    "  ", spans=[Span(0, 2, "on green")], overflow="ellipsis"
+                ),
+                width=width,
+            ),
+            con_ell.options,
+            pad=False,
+        )
+        con_crop = _make_console(width=40)
+        crop_lines = con_crop.render_lines(
+            Panel(
+                "x",
+                box=box.SQUARE,
+                title=Text("  ", spans=[Span(0, 2, "on green")], overflow="crop"),
+                subtitle=Text("  ", spans=[Span(0, 2, "on green")], overflow="crop"),
+                width=width,
+            ),
+            con_crop.options,
+            pad=False,
+        )
+        assert ell_lines == crop_lines
+        assert "…" not in "".join(seg.text for seg in ell_lines[0])
+        assert "…" not in "".join(seg.text for seg in ell_lines[-1])
+
+
+def test_panel_subclass_unpadded_whitespace_ellipsis_never_fabricates_ellipsis() -> (
+    None
+):
+    """Unpadded Panel subclasses with whitespace-only overflow='ellipsis' never fabricate '…'."""
+
+    class _UnpaddedPanel(Panel):
+        @property
+        def _title(self) -> Text | None:
+            if self.title is None:
+                return None
+            text = (
+                Text.from_markup(self.title)
+                if isinstance(self.title, str)
+                else self.title.copy()
+            )
+            text.end = ""
+            text.no_wrap = True
+            return text
+
+        @property
+        def _subtitle(self) -> Text | None:
+            if self.subtitle is None:
+                return None
+            text = (
+                Text.from_markup(self.subtitle)
+                if isinstance(self.subtitle, str)
+                else self.subtitle.copy()
+            )
+            text.end = ""
+            text.no_wrap = True
+            return text
+
+    for raw_ws in (" ", "  ", "   ", "\u3000", "\u3000\u3000"):
+        for width in range(5, 10):
+            console = _make_console(width=40)
+            console.print(
+                _UnpaddedPanel(
+                    "x",
+                    box=box.SQUARE,
+                    title=Text(raw_ws, overflow="ellipsis"),
+                    subtitle=Text(raw_ws, overflow="ellipsis"),
+                    width=width,
+                )
+            )
+            lines = console.export_text(styles=False).splitlines()
+            assert [cell_len(line) for line in lines] == [width] * len(lines)
+            assert "…" not in lines[0]
+            assert "…" not in lines[-1]
+
+
+def test_panel_whitespace_only_fold_and_ignore_match_crop_without_ellipsis() -> None:
+    """Whitespace-only titles/subtitles with overflow='fold' or 'ignore' match crop cleanly."""
+    for raw_ws in (" ", "  ", "\u3000", "\u3000\u3000"):
+        for width in range(5, 10):
+            con_crop = _make_console(width=40)
+            con_crop.print(
+                Panel(
+                    "x",
+                    box=box.SQUARE,
+                    title=Text(raw_ws, overflow="crop"),
+                    subtitle=Text(raw_ws, overflow="crop"),
+                    width=width,
+                )
+            )
+            crop_lines = con_crop.export_text(styles=False).splitlines()
+            for mode in ("fold", "ignore"):
+                overflow_mode: OverflowMethod = mode
+                con_mode = _make_console(width=40)
+                con_mode.print(
+                    Panel(
+                        "x",
+                        box=box.SQUARE,
+                        title=Text(raw_ws, overflow=overflow_mode),
+                        subtitle=Text(raw_ws, overflow=overflow_mode),
+                        width=width,
+                    )
+                )
+                assert con_mode.export_text(styles=False).splitlines() == crop_lines
+
+
+def test_panel_narrow_leading_zwj_and_zero_width_space_titles() -> None:
+    """Leading ZWJ and C1 zero-width whitespace titles preserve exact border widths at narrow widths."""
+    # "\x85" (NEL) is zero-width whitespace; in " \x85A ", "A" fits at w=6 (2 cells available)
+    con_nel = _make_console(width=40)
+    nel_rendered = con_nel.render_lines(
+        Panel("x", box=box.SQUARE, title="\x85A", subtitle="\x85A", width=6),
+        con_nel.options,
+        pad=False,
+    )
+    nel_lines = ["".join(seg.text for seg in line) for line in nel_rendered]
+    assert [cell_len(line) for line in nel_lines] == [6, 6, 6]
+    assert nel_lines[0] == "┌─ \x85A─┐"
+    assert nel_lines[2] == "└─ \x85A─┘"
+
+    # Leading ZWJ ("\u200dA", "\u200b\u200dA") maintains exact border width across narrow widths
+    for sample in ("\u200dA", "\u200b\u200dA"):
+        for width in range(5, 9):
+            con = _make_console(width=40)
+            con.print(
+                Panel("x", box=box.SQUARE, title=sample, subtitle=sample, width=width)
+            )
+            lines = con.export_text(styles=False).splitlines()
+            assert [cell_len(line) for line in lines] == [width, width, width]
+            assert lines[0].startswith("┌") and lines[0].endswith("┐")
+            assert lines[2].startswith("└") and lines[2].endswith("┘")
+
+
+def test_panel_direct_render_fast_path_respects_overrides_and_subclasses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct aligned-text rendering never bypasses Console.render overrides, Text subclasses, or cached titles."""
+    # 1. Subclassed Console.render is invoked for Panel title and subtitle
+    sub_seen: list[str] = []
+
+    class _SpyConsole(Console):
+        def render(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+        ) -> Iterable[Segment]:
+            if isinstance(renderable, Text):
+                sub_seen.append(renderable.plain)
+            return super().render(renderable, options)
+
+    spy_console = _SpyConsole(
+        file=io.StringIO(),
+        width=40,
+        legacy_windows=False,
+        force_terminal=True,
+    )
+    spy_console.print(
+        Panel("x", box=box.SQUARE, title="中文标题", subtitle="中文副标题", width=6)
+    )
+    assert "中" in sub_seen
+
+    # 2. Instance-monkeypatched console.render is invoked for Panel title and subtitle
+    mp_seen: list[str] = []
+    mp_console = _make_console(width=40)
+    orig_render = mp_console.render
+
+    def _patched_render(
+        renderable: RenderableType, options: ConsoleOptions | None = None
+    ) -> Iterable[Segment]:
+        if isinstance(renderable, Text):
+            mp_seen.append(renderable.plain)
+        return orig_render(renderable, options)
+
+    monkeypatch.setattr(mp_console, "render", _patched_render)
+    mp_console.print(
+        Panel("x", box=box.SQUARE, title="中文标题", subtitle="中文副标题", width=6)
+    )
+    assert "中" in mp_seen
+
+    # 3. Panel subclass returning a cached/shared Text from _title without copying is not mutated
+    cached_title = Text(
+        " 中文标题 ", style="red", overflow="ignore", no_wrap=True, end=""
+    )
+
+    class _CachedTitlePanel(Panel):
+        @property
+        def _title(self) -> Text | None:
+            return cached_title
+
+    con_cached = _make_console(width=40)
+    con_cached.print(_CachedTitlePanel("x", box=box.SQUARE, width=6))
+    con_cached.print(_CachedTitlePanel("x", box=box.SQUARE, width=16))
+    assert cached_title.plain == " 中文标题 "
+    assert cached_title.style == "red"
+    assert cached_title.overflow == "ignore"
+    lines_cached = con_cached.export_text(styles=False).splitlines()
+    assert lines_cached[0] == "┌─中─┐"
+    assert lines_cached[3] == "┌── 中文标题 ──┐"
+
+    # 4. Custom Text subclass overriding __rich_console__ is never bypassed
+    custom_text_calls = 0
+
+    class _CustomText(Text):
+        def blank_copy(self, plain: str = "") -> "_CustomText":
+            return _CustomText(
+                plain,
+                style=self.style,
+                justify=self.justify,
+                overflow=self.overflow,
+                no_wrap=self.no_wrap,
+                end=self.end,
+                tab_size=self.tab_size,
+            )
+
+        def copy(self) -> "_CustomText":
+            copied = self.blank_copy(self.plain)
+            copied.spans = list(self.spans)
+            return copied
+
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> Iterable[Segment]:
+            nonlocal custom_text_calls
+            custom_text_calls += 1
+            return super().__rich_console__(console, options)
+
+    con_sub_text = _make_console(width=40)
+    con_sub_text.print(
+        Panel("x", box=box.SQUARE, title=_CustomText("中文标题"), width=6)
+    )
+    assert custom_text_calls == 1
+    assert con_sub_text.export_text(styles=False).splitlines()[0] == "┌─中─┐"
+
+
+@pytest.mark.parametrize("border_char", ["#", "*"])
+def test_panel_narrow_to_wide_border_chars_preserve_exact_width(
+    border_char: str,
+) -> None:
+    """Custom '#' and '*' Box borders never bypass truncation when adjacent to VS16/keycap titles."""
+    row = f"{border_char * 4}\n"
+    mid = f"{border_char} {border_char}{border_char}\n"
+    custom_box = box.Box(row + mid + row + mid + row + row + mid + row)
+
+    for sample, expected_inner in (
+        ("\ufe0fA", f"{border_char}\ufe0f"),
+        ("\ufe0f\u20e3A", f"{border_char}\ufe0f\u20e3"),
+    ):
+        console = _make_console(width=40)
+        console.print(
+            Panel(
+                "x",
+                box=custom_box,
+                title=Text(sample, overflow="ellipsis"),
+                title_align="right",
+                subtitle=Text(sample, overflow="ellipsis"),
+                subtitle_align="right",
+                width=6,
+            )
+        )
+        lines = console.export_text(styles=False).splitlines()
+        expected_border = f"{border_char * 2}{expected_inner}{border_char * 2}"
+        assert lines[0] == expected_border
+        assert lines[-1] == expected_border
+        assert [cell_len(line) for line in lines] == [6, 6, 6]
+
+    class _UnpaddedPanel(Panel):
+        @property
+        def _title(self) -> Text | None:
+            if self.title is None:
+                return None
+            text = (
+                Text.from_markup(self.title)
+                if isinstance(self.title, str)
+                else self.title.copy()
+            )
+            text.end = ""
+            text.no_wrap = True
+            return text
+
+        @property
+        def _subtitle(self) -> Text | None:
+            if self.subtitle is None:
+                return None
+            text = (
+                Text.from_markup(self.subtitle)
+                if isinstance(self.subtitle, str)
+                else self.subtitle.copy()
+            )
+            text.end = ""
+            text.no_wrap = True
+            return text
+
+    unpadded_cases: tuple[tuple[AlignMethod, str, range], ...] = (
+        ("center", "\ufe0f", range(6, 10)),
+        ("center", "\ufe0fA", range(7, 10)),
+        ("center", "\ufe0f\u20e3A", range(7, 10)),
+        ("right", "\ufe0f", range(5, 10)),
+        ("right", "\ufe0fA", range(6, 10)),
+        ("right", "\ufe0f\u20e3A", range(6, 10)),
+    )
+    for align_method, sample, widths in unpadded_cases:
+        for overflow in ("crop", "ellipsis"):
+            overflow_mode: OverflowMethod = overflow
+            for width in widths:
+                con_unpadded = _make_console(width=40)
+                con_unpadded.print(
+                    _UnpaddedPanel(
+                        "x",
+                        box=custom_box,
+                        title=Text(sample, overflow=overflow_mode),
+                        title_align=align_method,
+                        subtitle=Text(sample, overflow=overflow_mode),
+                        subtitle_align=align_method,
+                        width=width,
+                    )
+                )
+                unpadded_lines = con_unpadded.export_text(styles=False).splitlines()
+                assert [cell_len(line) for line in unpadded_lines] == [width] * len(
+                    unpadded_lines
+                )
+
+    con_unpadded_center = _make_console(width=40)
+    con_unpadded_center.print(
+        _UnpaddedPanel(
+            "x",
+            box=custom_box,
+            title="\ufe0f",
+            title_align="center",
+            subtitle="\ufe0f",
+            subtitle_align="center",
+            width=6,
+        )
+    )
+    center_lines = con_unpadded_center.export_text(styles=False).splitlines()
+    expected_center = f"{border_char * 3}\ufe0f{border_char * 2}"
+    assert center_lines[0] == expected_center
+    assert center_lines[-1] == expected_center
+
+
+def test_panel_cached_title_and_subtitle_not_mutated_by_border_style() -> None:
+    """Subclasses returning cached _title/_subtitle are never mutated even with non-empty border_style."""
+    cached_title = Text(
+        " 中文标题 ", style="red", overflow="ignore", no_wrap=True, end=""
+    )
+    cached_subtitle = Text(
+        " 中文副标题 ", style="green", overflow="ignore", no_wrap=True, end=""
+    )
+
+    class _CachedPanel(Panel):
+        @property
+        def _title(self) -> Text | None:
+            return cached_title
+
+        @property
+        def _subtitle(self) -> Text | None:
+            return cached_subtitle
+
+    console = _make_console(width=40)
+    console.print(_CachedPanel("x", box=box.SQUARE, border_style="blue", width=6))
+    console.print(_CachedPanel("x", box=box.SQUARE, border_style="blue", width=18))
+
+    assert cached_title.plain == " 中文标题 "
+    assert cached_title.style == "red"
+    assert cached_title.overflow == "ignore"
+    assert cached_title.spans == []
+    assert cached_subtitle.plain == " 中文副标题 "
+    assert cached_subtitle.style == "green"
+    assert cached_subtitle.overflow == "ignore"
+    assert cached_subtitle.spans == []
+
+    lines = console.export_text(styles=False).splitlines()
+    assert lines[0] == "┌─中─┐"
+    assert lines[2] == "└─中─┘"
+    assert lines[3] == "┌─── 中文标题 ───┐"
+    assert lines[5] == "└── 中文副标题 ──┘"
+
+
+def test_panel_fit_narrow_and_all_unicode_whitespace_match_crop_without_ellipsis() -> (
+    None
+):
+    """Panel.fit across narrow console widths and all 29 Unicode whitespace chars matches crop without '…'."""
+    all_unicode_whitespace = (
+        "\x09",
+        "\x0a",
+        "\x0b",
+        "\x0c",
+        "\x0d",
+        "\x1c",
+        "\x1d",
+        "\x1e",
+        "\x1f",
+        "\x20",
+        "\x85",
+        "\xa0",
+        "\u1680",
+        "\u2000",
+        "\u2001",
+        "\u2002",
+        "\u2003",
+        "\u2004",
+        "\u2005",
+        "\u2006",
+        "\u2007",
+        "\u2008",
+        "\u2009",
+        "\u200a",
+        "\u2028",
+        "\u2029",
+        "\u202f",
+        "\u205f",
+        "\u3000",
+    )
+    assert len(all_unicode_whitespace) == 29
+    assert all(ch.isspace() for ch in all_unicode_whitespace)
+
+    for ws in all_unicode_whitespace:
+        raw_ws = ws * 2
+        for width in range(1, 10):
+            con_ell = _make_console(width=width)
+            ell_segs = list(
+                con_ell.render(
+                    Panel.fit(
+                        "x",
+                        box=box.SQUARE,
+                        title=Text(raw_ws, overflow="ellipsis"),
+                        subtitle=Text(raw_ws, overflow="ellipsis"),
+                    ),
+                    con_ell.options,
+                )
+            )
+            con_crop = _make_console(width=width)
+            crop_segs = list(
+                con_crop.render(
+                    Panel.fit(
+                        "x",
+                        box=box.SQUARE,
+                        title=Text(raw_ws, overflow="crop"),
+                        subtitle=Text(raw_ws, overflow="crop"),
+                    ),
+                    con_crop.options,
+                )
+            )
+            assert ell_segs == crop_segs
+            rendered = "".join(seg.text for seg in ell_segs)
+            assert "…" not in rendered
+            if width >= 2:
+                assert all(cell_len(line) <= width for line in rendered.splitlines())
+
+
+def test_panel_direct_render_respects_wrapped_and_monkeypatched_console_render(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct aligned-text fast path never bypasses @functools.wraps or class-patched Console.render."""
+    # 1. Subclass overriding Console.render with @functools.wraps(Console.render)
+    wrapped_sub_seen: list[str] = []
+
+    class _WrappedConsole(Console):
+        def render(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+        ) -> Iterable[Segment]:
+            if isinstance(renderable, Text):
+                wrapped_sub_seen.append(renderable.plain)
+            return super().render(renderable, options)
+
+        functools.update_wrapper(render, Console.render)
+
+    assert _WrappedConsole.render.__module__ == "rich.console"
+    assert _WrappedConsole.render.__qualname__ == "Console.render"
+    assert getattr(_WrappedConsole.render, "__wrapped__", None) is Console.render
+
+    wrapped_console = _WrappedConsole(
+        file=io.StringIO(),
+        width=40,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    wrapped_console.print(
+        Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+    )
+    wrapped_lines = wrapped_console.export_text(styles=False).splitlines()
+    assert wrapped_lines[0] == "┌─中─┐"
+    assert wrapped_lines[2] == "└─副─┘"
+    assert "中" in wrapped_sub_seen
+    assert "副" in wrapped_sub_seen
+
+    # 2. Class-level monkeypatch of Console.render with @functools.wraps(Console.render)
+    orig_console_render: Callable[
+        [Console, RenderableType, ConsoleOptions | None], Iterable[Segment]
+    ] = Console.render
+    class_wrapped_seen: list[str] = []
+
+    @functools.wraps(orig_console_render)
+    def _class_wrapped_render(
+        self: Console,
+        renderable: RenderableType,
+        options: ConsoleOptions | None = None,
+    ) -> Iterable[Segment]:
+        if isinstance(renderable, Text):
+            class_wrapped_seen.append(renderable.plain)
+        return orig_console_render(self, renderable, options)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Console, "render", _class_wrapped_render)
+        con_class_wrapped = _make_console(width=40)
+        con_class_wrapped.print(
+            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+        )
+        class_wrapped_lines = con_class_wrapped.export_text(styles=False).splitlines()
+    assert class_wrapped_lines[0] == "┌─中─┐"
+    assert class_wrapped_lines[2] == "└─副─┘"
+    assert "中" in class_wrapped_seen
+    assert "副" in class_wrapped_seen
+
+    # 3. Class-level monkeypatch of Console.render with spoofed __module__/__qualname__ (no @wraps)
+    spoofed_seen: list[str] = []
+
+    def _spoofed_render(
+        self: Console,
+        renderable: RenderableType,
+        options: ConsoleOptions | None = None,
+    ) -> Iterable[Segment]:
+        if isinstance(renderable, Text):
+            spoofed_seen.append(renderable.plain)
+        return orig_console_render(self, renderable, options)
+
+    _spoofed_render.__module__ = "rich.console"
+    _spoofed_render.__qualname__ = "Console.render"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Console, "render", _spoofed_render)
+        mp.setattr("rich.panel._CONSOLE_RENDER", None)
+        con_spoofed = _make_console(width=40)
+        con_spoofed.print(
+            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+        )
+        spoofed_lines = con_spoofed.export_text(styles=False).splitlines()
+    assert spoofed_lines[0] == "┌─中─┐"
+    assert spoofed_lines[2] == "└─副─┘"
+    assert "中" in spoofed_seen
+    assert "副" in spoofed_seen
+
+    # 4. Console subclass overriding __getattribute__ to intercept .render
+    getattr_seen: list[str] = []
+
+    class _GetAttrConsole(Console):
+        def __getattribute__(self, name: str) -> object:
+            if name == "render":
+
+                def _intercepted(
+                    renderable: RenderableType,
+                    options: ConsoleOptions | None = None,
+                ) -> Iterable[Segment]:
+                    if isinstance(renderable, Text):
+                        getattr_seen.append(renderable.plain)
+                    return orig_console_render(self, renderable, options)
+
+                return _intercepted
+            return object.__getattribute__(self, name)
+
+    getattr_console = _GetAttrConsole(
+        file=io.StringIO(),
+        width=40,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    getattr_console.print(
+        Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+    )
+    getattr_lines = getattr_console.export_text(styles=False).splitlines()
+    assert getattr_lines[0] == "┌─中─┐"
+    assert getattr_lines[2] == "└─副─┘"
+    assert "中" in getattr_seen
+    assert "副" in getattr_seen
+
+
+def test_panel_direct_render_respects_monkeypatched_text_rich_console(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct aligned-text fast path never bypasses class-monkeypatched Text.__rich_console__."""
+    orig_rich_console = Text.__rich_console__
+    seen: list[str] = []
+
+    @functools.wraps(orig_rich_console)
+    def _patched_rich_console(
+        self: Text, console: Console, options: ConsoleOptions
+    ) -> Iterable[Segment]:
+        seen.append(self.plain)
+        return orig_rich_console(self, console, options)
+
+    monkeypatch.setattr(Text, "__rich_console__", _patched_rich_console)
+    console = _make_console(width=40)
+    console.print(
+        Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+    )
+    lines = console.export_text(styles=False).splitlines()
+    assert lines[0] == "┌─中─┐"
+    assert lines[2] == "└─副─┘"
+    assert "中" in seen
+    assert "副" in seen
+
+
+def test_panel_narrow_unpad_preserves_computed_spans_on_text_subclass() -> None:
+    """Narrow title/subtitle unpadding reads text.spans so Text subclasses with computed spans keep styles."""
+
+    class _ComputedSpansText(Text):
+        def copy(self) -> "_ComputedSpansText":
+            copied = _ComputedSpansText(
+                self.plain,
+                style=self.style,
+                justify=self.justify,
+                overflow=self.overflow,
+                no_wrap=self.no_wrap,
+                end=self.end,
+                tab_size=self.tab_size,
+            )
+            copied._spans[:] = self._spans
+            return copied
+
+        @property
+        def spans(self) -> list[Span]:
+            computed = list(self._spans)
+            plain = self.plain
+            if len(plain) > 2 and plain[0] == " " and plain[-1] == " ":
+                computed.append(Span(1, len(plain) - 1, "bold magenta"))
+            elif plain:
+                computed.append(Span(0, len(plain), "bold magenta"))
+            return computed
+
+        @spans.setter
+        def spans(self, spans: list[Span]) -> None:
+            self._spans = spans[:]
+
+    # Default border_style (internal _spans is empty; only computed .spans carries style)
+    con_default = _make_console(width=40)
+    default_lines = con_default.render_lines(
+        Panel(
+            "x",
+            box=box.SQUARE,
+            title=_ComputedSpansText("中文标题"),
+            subtitle=_ComputedSpansText("副标题"),
+            width=6,
+        ),
+        con_default.options,
+        pad=False,
+    )
+    assert default_lines[0][1] == Segment("中", Style.parse("bold magenta"))
+    assert default_lines[2][1] == Segment("副", Style.parse("bold magenta"))
+
+    # Non-empty border_style (internal _spans has border style; computed .spans still preserved)
+    con_styled = _make_console(width=40)
+    styled_lines = con_styled.render_lines(
+        Panel(
+            "x",
+            box=box.SQUARE,
+            border_style="yellow",
+            title=_ComputedSpansText("中文标题"),
+            subtitle=_ComputedSpansText("副标题"),
+            width=6,
+        ),
+        con_styled.options,
+        pad=False,
+    )
+    expected_combined = Style.parse("yellow") + Style.parse("bold magenta")
+    assert styled_lines[0][1] == Segment("中", expected_combined)
+    assert styled_lines[2][1] == Segment("副", expected_combined)
+
+
+def test_panel_class_monkeypatched_title_and_subtitle_not_mutated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Class-level monkeypatch of Panel._title/_subtitle returning cached Text never mutates it in-place."""
+    cached_title = Text(
+        " 中文标题 ", style="red", overflow="ignore", no_wrap=True, end=""
+    )
+    cached_subtitle = Text(
+        " 中文副标题 ", style="red", overflow="ignore", no_wrap=True, end=""
+    )
+
+    monkeypatch.setattr(Panel, "_title", property(lambda self: cached_title))
+    monkeypatch.setattr(Panel, "_subtitle", property(lambda self: cached_subtitle))
+
+    console = _make_console(width=40)
+    console.print(Panel("x", box=box.SQUARE, border_style="blue", width=6))
+    console.print(Panel("x", box=box.SQUARE, border_style="blue", width=18))
+
+    assert cached_title.plain == " 中文标题 "
+    assert cached_title.style == "red"
+    assert cached_title.overflow == "ignore"
+    assert cached_title.spans == []
+    assert cached_subtitle.plain == " 中文副标题 "
+    assert cached_subtitle.style == "red"
+    assert cached_subtitle.overflow == "ignore"
+    assert cached_subtitle.spans == []
+
+    lines = console.export_text(styles=False).splitlines()
+    assert lines[0] == "┌─中─┐"
+    assert lines[2] == "└─中─┘"
+    assert lines[3] == "┌─── 中文标题 ───┐"
+    assert lines[5] == "└── 中文副标题 ──┘"
+
+
+def test_panel_duck_typed_proxies_render_cleanly_without_mutation() -> None:
+    """Duck-typed __slots__-only and SimpleNamespace Panel proxies render cleanly without mutating title/subtitle."""
+    cached_title = Text(
+        " 中文标题 ", style="red", overflow="ignore", no_wrap=True, end=""
+    )
+    cached_subtitle = Text(
+        " 中文副标题 ", style="red", overflow="ignore", no_wrap=True, end=""
+    )
+
+    class _SlotsPanelProxy:
+        __slots__ = (
+            "renderable",
+            "box",
+            "title_align",
+            "subtitle_align",
+            "safe_box",
+            "expand",
+            "style",
+            "border_style",
+            "width",
+            "height",
+            "padding",
+            "highlight",
+            "_title",
+            "_subtitle",
+        )
+
+        def __init__(self, title: Text, subtitle: Text, width: int) -> None:
+            self.renderable = "x"
+            self.box = box.SQUARE
+            self.title_align: AlignMethod = "center"
+            self.subtitle_align: AlignMethod = "center"
+            self.safe_box: bool | None = None
+            self.expand = True
+            self.style = "none"
+            self.border_style = "blue"
+            self.width = width
+            self.height: int | None = None
+            self.padding: PaddingDimensions = (0, 1)
+            self.highlight = False
+            self._title = title
+            self._subtitle = subtitle
+
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> Iterable[Segment]:
+            bound = types.MethodType(Panel.__rich_console__, self)
+            for segment in bound(console, options):
+                assert isinstance(segment, Segment)
+                yield segment
+
+    slots_narrow = _SlotsPanelProxy(cached_title, cached_subtitle, width=6)
+    slots_wide = _SlotsPanelProxy(cached_title, cached_subtitle, width=18)
+    assert not hasattr(slots_narrow, "__dict__")
+
+    con_slots = _make_console(width=40)
+    con_slots.print(slots_narrow)
+    con_slots.print(slots_wide)
+    slots_lines = con_slots.export_text(styles=False).splitlines()
+    assert slots_lines[0] == "┌─中─┐"
+    assert slots_lines[2] == "└─中─┘"
+    assert slots_lines[3] == "┌─── 中文标题 ───┐"
+    assert slots_lines[5] == "└── 中文副标题 ──┘"
+
+    def _make_ns_proxy(
+        title: Text, subtitle: Text, width: int
+    ) -> types.SimpleNamespace:
+        proxy = types.SimpleNamespace(
+            renderable="x",
+            box=box.SQUARE,
+            title_align="center",
+            subtitle_align="center",
+            safe_box=None,
+            expand=True,
+            style="none",
+            border_style="blue",
+            width=width,
+            height=None,
+            padding=(0, 1),
+            highlight=False,
+            _title=title,
+            _subtitle=subtitle,
+        )
+        proxy.__rich_console__ = types.MethodType(Panel.__rich_console__, proxy)
+        return proxy
+
+    con_ns = _make_console(width=40)
+    con_ns.print(_make_ns_proxy(cached_title, cached_subtitle, width=6))
+    con_ns.print(_make_ns_proxy(cached_title, cached_subtitle, width=18))
+    ns_lines = con_ns.export_text(styles=False).splitlines()
+    assert ns_lines[0] == "┌─中─┐"
+    assert ns_lines[2] == "└─中─┘"
+    assert ns_lines[3] == "┌─── 中文标题 ───┐"
+    assert ns_lines[5] == "└── 中文副标题 ──┘"
+
+    assert cached_title.plain == " 中文标题 "
+    assert cached_title.style == "red"
+    assert cached_title.overflow == "ignore"
+    assert cached_title.spans == []
+    assert cached_subtitle.plain == " 中文副标题 "
+    assert cached_subtitle.style == "red"
+    assert cached_subtitle.overflow == "ignore"
+    assert cached_subtitle.spans == []
+
+
+def test_panel_direct_render_respects_monkeypatched_text_wrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct aligned-text fast path never bypasses plain or @functools.wraps monkeypatched Text.wrap."""
+    orig_wrap = Text.wrap
+
+    # 1. Plain class-level monkeypatch of Text.wrap
+    plain_seen: list[str] = []
+
+    def _plain_wrap(
+        self: Text,
+        console: Console,
+        width: int,
+        *,
+        justify: JustifyMethod | None = None,
+        overflow: OverflowMethod | None = None,
+        tab_size: int = 8,
+        no_wrap: bool | None = None,
+    ) -> Lines:
+        plain_seen.append(self.plain)
+        return orig_wrap(
+            self,
+            console,
+            width,
+            justify=justify,
+            overflow=overflow,
+            tab_size=tab_size,
+            no_wrap=no_wrap,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Text, "wrap", _plain_wrap)
+        con_plain = _make_console(width=40)
+        con_plain.print(
+            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+        )
+        plain_lines = con_plain.export_text(styles=False).splitlines()
+    assert plain_lines[0] == "┌─中─┐"
+    assert plain_lines[2] == "└─副─┘"
+    assert "中" in plain_seen
+    assert "副" in plain_seen
+
+    # 2. @functools.wraps class-level monkeypatch of Text.wrap
+    wrapped_seen: list[str] = []
+
+    @functools.wraps(orig_wrap)
+    def _wrapped_wrap(
+        self: Text,
+        console: Console,
+        width: int,
+        *,
+        justify: JustifyMethod | None = None,
+        overflow: OverflowMethod | None = None,
+        tab_size: int = 8,
+        no_wrap: bool | None = None,
+    ) -> Lines:
+        wrapped_seen.append(self.plain)
+        return orig_wrap(
+            self,
+            console,
+            width,
+            justify=justify,
+            overflow=overflow,
+            tab_size=tab_size,
+            no_wrap=no_wrap,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Text, "wrap", _wrapped_wrap)
+        con_wrapped = _make_console(width=40)
+        con_wrapped.print(
+            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+        )
+        wrapped_lines = con_wrapped.export_text(styles=False).splitlines()
+    assert wrapped_lines[0] == "┌─中─┐"
+    assert wrapped_lines[2] == "└─副─┘"
+    assert "中" in wrapped_seen
+    assert "副" in wrapped_seen
+
+
+def test_panel_direct_render_respects_in_place_code_swaps() -> None:
+    """Direct aligned-text fast path falls back when Text.wrap, Console.render, or Text.__rich_console__ __code__ is swapped."""
+    # Warm up so cached Console.render / __code__ references are populated before swapping.
+    warmup_console = _make_console(width=40)
+    warmup_console.print(
+        Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+    )
+
+    # 1. In-place Text.wrap.__code__ swap
+    orig_wrap_code = Text.wrap.__code__
+    orig_wrap_clone = types.FunctionType(
+        orig_wrap_code,
+        Text.wrap.__globals__,
+        Text.wrap.__name__,
+        Text.wrap.__defaults__,
+        Text.wrap.__closure__,
+    )
+    orig_wrap_clone.__kwdefaults__ = Text.wrap.__kwdefaults__
+
+    def _swapped_wrap(
+        self: Text,
+        console: Console,
+        width: int,
+        *,
+        justify: JustifyMethod | None = None,
+        overflow: OverflowMethod | None = None,
+        tab_size: int = 8,
+        no_wrap: bool | None = None,
+    ) -> Lines:
+        seen_obj: object = console.__dict__.get("_panel_test_wrap_seen")
+        if isinstance(seen_obj, list):
+            seen_obj.append(self.plain)
+        delegate: Callable[..., Lines] = console.__dict__["_panel_test_orig_wrap"]
+        return delegate(
+            self,
+            console,
+            width,
+            justify=justify,
+            overflow=overflow,
+            tab_size=tab_size,
+            no_wrap=no_wrap,
+        )
+
+    wrap_seen: list[str] = []
+    con_wrap = _make_console(width=40)
+    con_wrap.__dict__["_panel_test_wrap_seen"] = wrap_seen
+    con_wrap.__dict__["_panel_test_orig_wrap"] = orig_wrap_clone
+    Text.wrap.__code__ = _swapped_wrap.__code__
+    try:
+        con_wrap.print(
+            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+        )
+    finally:
+        Text.wrap.__code__ = orig_wrap_code
+    wrap_lines = con_wrap.export_text(styles=False).splitlines()
+    assert wrap_lines[0] == "┌─中─┐"
+    assert wrap_lines[2] == "└─副─┘"
+    assert "中" in wrap_seen
+    assert "副" in wrap_seen
+
+    # 2. In-place Console.render.__code__ swap
+    orig_render_code = Console.render.__code__
+    orig_render_clone = types.FunctionType(
+        orig_render_code,
+        Console.render.__globals__,
+        Console.render.__name__,
+        Console.render.__defaults__,
+        Console.render.__closure__,
+    )
+
+    def _swapped_console_render(
+        self: Console,
+        renderable: RenderableType,
+        options: ConsoleOptions | None = None,
+    ) -> Iterable[Segment]:
+        seen_obj: object = self.__dict__.get("_panel_test_render_seen")
+        if isinstance(seen_obj, list) and isinstance(renderable, Text):
+            seen_obj.append(renderable.plain)
+        delegate: Callable[
+            [Console, RenderableType, ConsoleOptions | None], Iterable[Segment]
+        ] = self.__dict__["_panel_test_orig_render"]
+        return delegate(self, renderable, options)
+
+    render_seen: list[str] = []
+    con_render = _make_console(width=40)
+    con_render.__dict__["_panel_test_render_seen"] = render_seen
+    con_render.__dict__["_panel_test_orig_render"] = orig_render_clone
+    Console.render.__code__ = _swapped_console_render.__code__
+    try:
+        con_render.print(
+            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+        )
+    finally:
+        Console.render.__code__ = orig_render_code
+    render_lines = con_render.export_text(styles=False).splitlines()
+    assert render_lines[0] == "┌─中─┐"
+    assert render_lines[2] == "└─副─┘"
+    assert "中" in render_seen
+    assert "副" in render_seen
+
+    # 3. In-place Text.__rich_console__.__code__ swap
+    orig_rc_code = Text.__rich_console__.__code__
+    orig_rc_clone = types.FunctionType(
+        orig_rc_code,
+        Text.__rich_console__.__globals__,
+        Text.__rich_console__.__name__,
+        Text.__rich_console__.__defaults__,
+        Text.__rich_console__.__closure__,
+    )
+
+    def _swapped_rich_console(
+        self: Text, console: Console, options: ConsoleOptions
+    ) -> Iterable[Segment]:
+        seen_obj: object = console.__dict__.get("_panel_test_rc_seen")
+        if isinstance(seen_obj, list):
+            seen_obj.append(self.plain)
+        delegate: Callable[[Text, Console, ConsoleOptions], Iterable[Segment]] = (
+            console.__dict__["_panel_test_orig_rc"]
+        )
+        return delegate(self, console, options)
+
+    rc_seen: list[str] = []
+    con_rc = _make_console(width=40)
+    con_rc.__dict__["_panel_test_rc_seen"] = rc_seen
+    con_rc.__dict__["_panel_test_orig_rc"] = orig_rc_clone
+    Text.__rich_console__.__code__ = _swapped_rich_console.__code__
+    try:
+        con_rc.print(
+            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+        )
+    finally:
+        Text.__rich_console__.__code__ = orig_rc_code
+    rc_lines = con_rc.export_text(styles=False).splitlines()
+    assert rc_lines[0] == "┌─中─┐"
+    assert rc_lines[2] == "└─副─┘"
+    assert "中" in rc_seen
+    assert "副" in rc_seen
+
+
+@pytest.mark.parametrize("patch_kind", ["wraps", "spoofed"])
+def test_panel_direct_render_respects_pre_import_text_wrap_monkeypatch(
+    patch_kind: str,
+) -> None:
+    """Pre-import Text.wrap monkeypatch (before importing rich.panel) is never bypassed."""
+    panel_file = rich_panel.__file__
+    assert panel_file is not None
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(panel_file)))
+
+    script = f"""
+import functools
+import io
+from rich.text import Text
+
+orig_wrap = Text.wrap
+seen = []
+
+if {patch_kind!r} == "wraps":
+    @functools.wraps(orig_wrap)
+    def patched_wrap(self, console, width, *, justify=None, overflow=None, tab_size=8, no_wrap=None):
+        seen.append(self.plain)
+        return orig_wrap(
+            self,
+            console,
+            width,
+            justify=justify,
+            overflow=overflow,
+            tab_size=tab_size,
+            no_wrap=no_wrap,
+        )
+else:
+    def patched_wrap(self, console, width, *, justify=None, overflow=None, tab_size=8, no_wrap=None):
+        seen.append(self.plain)
+        return orig_wrap(
+            self,
+            console,
+            width,
+            justify=justify,
+            overflow=overflow,
+            tab_size=tab_size,
+            no_wrap=no_wrap,
+        )
+    patched_wrap.__module__ = "rich.text"
+    patched_wrap.__qualname__ = "Text.wrap"
+
+Text.wrap = patched_wrap
+
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+
+console = Console(
+    file=io.StringIO(),
+    width=40,
+    height=25,
+    record=True,
+    force_terminal=True,
+    legacy_windows=False,
+    color_system="truecolor",
+    _environ={{}},
+)
+console.print(Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6))
+lines = console.export_text(styles=False).splitlines()
+assert lines[0] == "┌─中─┐", lines
+assert lines[2] == "└─副─┘", lines
+assert "中" in seen, seen
+assert "副" in seen, seen
+"""
+
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else repo_root
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert result.returncode == 0, f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+
+
+def test_panel_direct_render_fast_path_skips_text_wrap_when_unmodified() -> None:
+    """Unmodified Panel + Console + Text takes the direct render fast path with zero Text.wrap calls."""
+    console = _make_console(width=40)
+    panel = Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+    wrap_code = Text.wrap.__code__
+    wrap_calls: list[str] = []
+
+    def _profiler(frame: types.FrameType, event: str, arg: object) -> None:
+        if event == "call" and frame.f_code is wrap_code:
+            self_obj = frame.f_locals.get("self")
+            if isinstance(self_obj, Text):
+                wrap_calls.append(self_obj.plain)
+
+    prev_profiler = sys.getprofile()
+    sys.setprofile(_profiler)
+    try:
+        console.print(panel)
+    finally:
+        sys.setprofile(prev_profiler)
+
+    lines = console.export_text(styles=False).splitlines()
+    assert lines[0] == "┌─中─┐"
+    assert lines[2] == "└─副─┘"
+    assert wrap_calls == []
