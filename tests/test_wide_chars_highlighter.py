@@ -10,6 +10,7 @@ from typing import ClassVar, Sequence
 
 import pytest
 
+import rich.highlighter as highlighter_module
 from rich import box
 from rich._emoji_codes import EMOJI
 from rich.cells import cell_len, split_graphemes
@@ -777,12 +778,12 @@ def test_no_catastrophic_backtracking_on_long_inputs(payload: str) -> None:
         ("1.2\ufe0f\u20e3", []),
         ("1.23\ufe0f\u20e3", []),
         ("1.2e3\ufe0f\u20e3", []),
-        ("1.2\u0301", []),
+        ("1.2\u0301\u200d\U0001f525", []),
         ("1.2\u200d\U0001f525", []),
         ("1.2.3.4\ufe0f\u20e3", []),
         ("1.2.3.12\ufe0f\u20e3", []),
         ("1.2.3.123\ufe0f\u20e3", []),
-        ("1.2.3.4\u0301", []),
+        ("1.2.3.4\u0301\u200d\U0001f525", []),
         ("1.2.3.4\u200d\U0001f525", []),
         ("2001:db8::1\ufe0f\u20e3", []),
         ("2001:db8::12\ufe0f\u20e3", []),
@@ -817,7 +818,7 @@ def test_repr_no_partial_token_backtracking_before_extenders(
         "1.2\ufe0f\u20e3",
         "1.23\ufe0f\u20e3",
         "1.2e3\ufe0f\u20e3",
-        "1.2\u0301",
+        "1.2\u0301\u200d\U0001f525",
         "1.2\u200d\U0001f525",
     ],
 )
@@ -869,32 +870,6 @@ def test_panel_fit_and_pretty_zwj_sequence_never_split_or_crop() -> None:
 @pytest.mark.parametrize(
     "sample",
     [
-        # Combining marks across every ReprHighlighter & JSONHighlighter token rule
-        "1\u0301",
-        "1\u0308",
-        "1\u0903",
-        "1\u094d",
-        "a=1\u0301",
-        'a="1\u0301"',
-        "<1\u0301>",
-        "<tag 1\u0301>",
-        "<foo\u0301>",
-        "<foo>\u0301",
-        "1j\u0301",
-        "(\u0301)",
-        "[\u0301]",
-        "True\u0301",
-        "False\u0301",
-        "None\u0301",
-        "true\u0301",
-        "false\u0301",
-        "null\u0301",
-        "...\u0301",
-        '"foo"\u0301',
-        "'bar'\u0301",
-        "/path/1\u0301",
-        "https://example.com/1\u0301",
-        '{"a": 1\u0301, "b": true\u0301}',
         # ZWJ joiners before and after tokens
         "1\u200d\U0001f525",
         "a\u200d1",
@@ -906,10 +881,27 @@ def test_panel_fit_and_pretty_zwj_sequence_never_split_or_crop() -> None:
         'a\u200db"k": 1',
         "1j\u200d\U0001f525",
         "(\u200d\U0001f525)",
+        # Combining marks inside protected ZWJ / VS16 / keycap clusters
+        "1\u0301\u200d\U0001f525",
+        "a\u0301\u200d\U0001f525",
+        "1\u0301\ufe0f",
+        "1\u0301\u20e3",
+        "a=1\u0301\u200d\U0001f525",
+        "<foo\u0301\ufe0f>",
+        # Skin-tone modifiers, Regional Indicator pairs, and Emoji Tag sequences
+        "\u261d\U0001f3fd",
+        "\U0001f44d\U0001f3fd",
+        "<\u261d\U0001f3fd>",
+        "x=\u261d\U0001f3fd",
+        "\U0001f1fa\U0001f1f8",
+        "\U0001f1e8\U0001f1f3",
+        "<\U0001f1fa\U0001f1f8>",
+        "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",
+        "<\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f>",
     ],
 )
-def test_combining_marks_and_zwj_never_split_graphemes_or_ansi(sample: str) -> None:
-    """Combining marks and ZWJ sequences never produce mid-grapheme spans or ANSI splits."""
+def test_protected_emoji_sequences_never_split_graphemes_or_ansi(sample: str) -> None:
+    """ZWJ, combined mark+emoji, skin-tone, RI, and tag sequences never split graphemes or ANSI."""
     for hl in (ReprHighlighter(), JSONHighlighter()):
         highlighted = hl(sample)
         _assert_no_mid_grapheme_spans(highlighted)
@@ -937,10 +929,14 @@ def test_multiline_non_ascii_preserves_highlighting_across_control_chars() -> No
         line_text = JSONHighlighter()(line)
         _assert_no_mid_grapheme_spans(line_text)
 
-    multiline = "你好\n1\n2\u0301\n3\t4\ufe0f\u20e3\n"
+    multiline = "你好\n1\n2\u0301\n3\t4\ufe0f\u20e3\n5\u200d\U0001f525\n"
     rtext = ReprHighlighter()(multiline)
     r_pairs = [(rtext.plain[s.start : s.end], s.style) for s in rtext.spans]
-    assert r_pairs == [("1", "repr.number"), ("3", "repr.number")]
+    assert r_pairs == [
+        ("1", "repr.number"),
+        ("2", "repr.number"),
+        ("3", "repr.number"),
+    ]
 
 
 def test_regex_highlighter_preserves_existing_spans_and_protects_subclasses() -> None:
@@ -953,11 +949,320 @@ def test_regex_highlighter_preserves_existing_spans_and_protects_subclasses() ->
     hl = _DigitHighlighter()
     assert hl("a 123 b").spans == [Span(2, 5, "custom.digit")]
     assert hl("1\u0301 2\ufe0f\u20e3 3\u200d\U0001f525 42").spans == [
-        Span(11, 13, "custom.digit")
+        Span(0, 1, "custom.digit"),
+        Span(11, 13, "custom.digit"),
     ]
 
     # Pre-existing span is preserved even if it was manually added before highlight().
     existing = Span(0, 1, "manual")
-    text = Text("1\u0301 99", spans=[existing])
+    text = Text("1\ufe0f\u20e3 99", spans=[existing])
     hl.highlight(text)
-    assert text.spans == [existing, Span(3, 5, "custom.digit")]
+    assert text.spans == [existing, Span(4, 6, "custom.digit")]
+
+
+@pytest.mark.parametrize(
+    "sample, expected_spans",
+    [
+        (
+            "foo=cafe\u0301",
+            [
+                Span(0, 3, "repr.attrib_name"),
+                Span(4, 8, "repr.attrib_value"),
+            ],
+        ),
+        (
+            "/tmp/re\u0301sume\u0301.pdf",
+            [
+                Span(0, 5, "repr.path"),
+                Span(5, 7, "repr.filename"),
+            ],
+        ),
+        (
+            "<cafe\u0301 x=1>",
+            [
+                Span(0, 1, "repr.tag_start"),
+                Span(1, 5, "repr.tag_name"),
+                Span(5, 10, "repr.tag_contents"),
+                Span(10, 11, "repr.tag_end"),
+                Span(7, 8, "repr.attrib_name"),
+                Span(9, 10, "repr.attrib_value"),
+                Span(9, 10, "repr.number"),
+            ],
+        ),
+        (
+            "https://example.com/e\u0301",
+            [Span(0, 21, "repr.url")],
+        ),
+        (
+            "name=\u0928\u092e\u0938\u094d\u0924\u0947",
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 8, "repr.attrib_value"),
+            ],
+        ),
+        (
+            "name=\u0627\u0644\u0639\u0631\u0628\u064a\u0629\u064e",
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 12, "repr.attrib_value"),
+            ],
+        ),
+        (
+            "name=\u0e01\u0e34\u0e49",
+            [
+                Span(0, 4, "repr.attrib_name"),
+                Span(5, 6, "repr.attrib_value"),
+            ],
+        ),
+        (
+            "1.2\u0301",
+            [Span(0, 3, "repr.number")],
+        ),
+        (
+            "1.2.3.4\u0301",
+            [Span(0, 7, "repr.ipv4")],
+        ),
+    ],
+)
+def test_repr_highlighter_preserves_nfd_indic_arabic_thai_combining_marks(
+    sample: str, expected_spans: list[Span]
+) -> None:
+    """Ordinary combining marks (NFD Latin, Devanagari, Arabic, Thai) keep upstream main spans."""
+    text = ReprHighlighter()(sample)
+    assert text.spans == expected_spans
+
+
+def test_custom_word_and_symbol_highlighters_distinguish_combining_marks_and_emoji(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Custom RegexHighlighter subclasses keep combining-mark matches and protect emoji clusters."""
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+
+    class _WordHighlighter(RegexHighlighter):
+        base_style: ClassVar[str] = "w."
+        highlights: ClassVar[Sequence[str]] = [r"(?P<word>\w+)"]
+
+    word_hl = _WordHighlighter()
+    assert word_hl("cafe\u0301").spans == [Span(0, 4, "w.word")]
+    assert word_hl("cafe\u0301 1\ufe0f\u20e3 a\u0301\u200d\U0001f525").spans == [
+        Span(0, 4, "w.word")
+    ]
+    assert word_hl("a\u0301\ufe0f").spans == []
+
+    class _SymbolHighlighter(RegexHighlighter):
+        base_style: ClassVar[str] = "sym."
+        highlights: ClassVar[Sequence[str]] = [
+            r"(?P<hit>[\u261d\U0001f1fa\U0001f3f4])",
+        ]
+
+    sym_hl = _SymbolHighlighter()
+    # Protected multi-codepoint emoji clusters drop mid-cluster spans under default Unicode version:
+    assert sym_hl("\u261d\U0001f3fd").spans == []
+    assert sym_hl("\U0001f1fa\U0001f1f8").spans == []
+    assert (
+        sym_hl(
+            "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
+        ).spans
+        == []
+    )
+    # Standalone single-codepoint symbols (not part of a multi-codepoint cluster) stay highlighted:
+    assert sym_hl("\u261d \U0001f1fa \U0001f3f4").spans == [
+        Span(0, 1, "sym.hit"),
+        Span(2, 3, "sym.hit"),
+        Span(4, 5, "sym.hit"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "unicode_version, skin_tone_spans, ri_spans",
+    [
+        ("4.1.0", [Span(0, 1, "sym.hit")], [Span(0, 1, "sym.hit")]),
+        ("6.0.0", [Span(0, 1, "sym.hit")], []),
+        ("7.0.0", [Span(0, 1, "sym.hit")], []),
+        ("8.0.0", [], []),
+        ("17.0.0", [], []),
+    ],
+)
+def test_symbol_highlighter_respects_unicode_version_cluster_rules(
+    monkeypatch: pytest.MonkeyPatch,
+    unicode_version: str,
+    skin_tone_spans: list[Span],
+    ri_spans: list[Span],
+) -> None:
+    """Mid-grapheme filtering tracks version-gated skin-tone (8.0+) and RI (6.0+) clusters."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+
+    class _SymbolHighlighter(RegexHighlighter):
+        base_style: ClassVar[str] = "sym."
+        highlights: ClassVar[Sequence[str]] = [
+            r"(?P<hit>[\u261d\U0001f1fa\U0001f3f4])",
+        ]
+
+    sym_hl = _SymbolHighlighter()
+    skin_text = sym_hl("\u261d\U0001f3fd")
+    ri_text = sym_hl("\U0001f1fa\U0001f1f8")
+    tag_text = sym_hl(
+        "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
+    )
+    assert skin_text.spans == skin_tone_spans
+    assert ri_text.spans == ri_spans
+    assert tag_text.spans == []
+    _assert_no_mid_grapheme_spans(skin_text)
+    _assert_no_mid_grapheme_spans(ri_text)
+    _assert_no_mid_grapheme_spans(tag_text)
+    assert sym_hl("\u261d \U0001f1fa \U0001f3f4").spans == [
+        Span(0, 1, "sym.hit"),
+        Span(2, 3, "sym.hit"),
+        Span(4, 5, "sym.hit"),
+    ]
+
+
+def test_mixed_line_nfd_and_protected_emoji_per_cluster_filtering() -> None:
+    """On a single line with both NFD/Indic text and protected emoji, filtering applies per cluster."""
+    rh = ReprHighlighter()
+
+    mixed_keycap = rh("foo=cafe\u0301 key=1\ufe0f\u20e3")
+    assert mixed_keycap.spans == [
+        Span(0, 3, "repr.attrib_name"),
+        Span(4, 8, "repr.attrib_value"),
+        Span(10, 13, "repr.attrib_name"),
+    ]
+    rendered_keycap = _render_raw_lines(mixed_keycap, width=80)[0]
+    assert "1\ufe0f\u20e3" in rendered_keycap
+
+    mixed_zwj = rh("foo=cafe\u0301 zwj=1\u200d\U0001f525")
+    assert mixed_zwj.spans == [
+        Span(0, 3, "repr.attrib_name"),
+        Span(4, 8, "repr.attrib_value"),
+        Span(10, 13, "repr.attrib_name"),
+    ]
+    rendered_zwj = _render_raw_lines(mixed_zwj, width=80)[0]
+    assert "1\u200d\U0001f525" in rendered_zwj
+
+    mixed_indic = rh("name=\u0928\u092e\u0938\u094d\u0924\u0947 step=2\ufe0f\u20e3")
+    assert mixed_indic.spans == [
+        Span(0, 4, "repr.attrib_name"),
+        Span(5, 8, "repr.attrib_value"),
+        Span(12, 16, "repr.attrib_name"),
+    ]
+
+
+def test_json_highlighter_nfd_indic_arabic_thai_vs_protected_emoji() -> None:
+    """JSONHighlighter preserves NFD/Indic/Arabic/Thai keys/values/numbers while protecting emoji."""
+    jh = JSONHighlighter()
+    payload = (
+        '{"cafe\u0301": "re\u0301sume\u0301", '
+        '"\u0928\u092e\u0938\u094d\u0924\u0947": "\u0627\u0644\u0639\u0631\u0628\u064a\u0629\u064e", '
+        '"th": "\u0e01\u0e34\u0e49", '
+        '"n": 1\u0301, '
+        '"kc": 2\ufe0f\u20e3, '
+        '"zwj": 3\u200d\U0001f525}'
+    )
+    jtext = jh(payload)
+    pairs = {(jtext.plain[s.start : s.end], s.style) for s in jtext.spans}
+    assert ('"cafe\u0301"', "json.key") in pairs
+    assert ('"re\u0301sume\u0301"', "json.str") in pairs
+    assert ('"\u0928\u092e\u0938\u094d\u0924\u0947"', "json.key") in pairs
+    assert ('"\u0627\u0644\u0639\u0631\u0628\u064a\u0629\u064e"', "json.str") in pairs
+    assert ('"\u0e01\u0e34\u0e49"', "json.str") in pairs
+    assert ("1", "json.number") in pairs
+    assert ("2", "json.number") not in pairs
+    assert ("3", "json.number") not in pairs
+
+    rendered = _render_raw_lines(jtext, width=120)[0]
+    assert "2\ufe0f\u20e3" in rendered
+    assert "3\u200d\U0001f525" in rendered
+
+
+@pytest.mark.parametrize(
+    "sample, protected_token",
+    [
+        ("foo=cafe\u0301", None),
+        ("/tmp/re\u0301sume\u0301.pdf", None),
+        ("<cafe\u0301 x=1>", None),
+        ("https://example.com/e\u0301", None),
+        ("name=\u0928\u092e\u0938\u094d\u0924\u0947", None),
+        ("name=\u0627\u0644\u0639\u0631\u0628\u064a\u0629\u064e", None),
+        ("name=\u0e01\u0e34\u0e49", None),
+        ("foo=cafe\u0301 key=1\ufe0f\u20e3", "1\ufe0f\u20e3"),
+        ("foo=cafe\u0301 zwj=1\u200d\U0001f525", "1\u200d\U0001f525"),
+    ],
+)
+def test_panel_fit_width_parity_on_nfd_indic_arabic_thai_and_emoji(
+    sample: str, protected_token: str | None
+) -> None:
+    """Panel.fit with highlight=True matches highlight=False width on NFD/Indic/Arabic/Thai + emoji."""
+    hl_raw = _render_raw_lines(
+        Panel.fit(sample, highlight=True, box=box.SQUARE), width=80
+    )
+    plain_raw = _render_raw_lines(
+        Panel.fit(sample, highlight=False, box=box.SQUARE), width=80
+    )
+
+    hl_plain = [ANSI_ESCAPE_RE.sub("", line) for line in hl_raw]
+    unhl_plain = [ANSI_ESCAPE_RE.sub("", line) for line in plain_raw]
+
+    assert len(hl_plain) == 3
+    expected_width = cell_len(unhl_plain[0])
+    assert [cell_len(line) for line in hl_plain] == [expected_width] * 3
+    assert hl_plain == unhl_plain
+    assert hl_raw[1] != plain_raw[1]
+    if protected_token is not None:
+        assert protected_token in hl_raw[1]
+
+
+def test_panel_fit_nul_before_zwj_never_splits_or_crops() -> None:
+    """Non-layout control chars like NUL before ZWJ keep the protected grapheme intact."""
+    sample = "1\x00\u200d\U0001f525"
+    assert ReprHighlighter()(sample).spans == []
+    assert JSONHighlighter()(sample).spans == []
+
+    hl_raw = _render_raw_lines(
+        Panel.fit(sample, highlight=True, box=box.SQUARE), width=40
+    )
+    plain_raw = _render_raw_lines(
+        Panel.fit(sample, highlight=False, box=box.SQUARE), width=40
+    )
+    assert hl_raw == plain_raw
+    assert hl_raw[1] == f"│ {sample} │"
+
+
+@pytest.mark.parametrize("indent", [None, 2])
+def test_large_json_with_quoted_emoji_skips_split_graphemes(
+    monkeypatch: pytest.MonkeyPatch, indent: int | None
+) -> None:
+    """Lazy O(1) boundary gating avoids calling split_graphemes when no span can split a grapheme."""
+    calls = 0
+    real_split_graphemes = split_graphemes
+
+    def _counting_split_graphemes(
+        text: str, unicode_version: str = "auto"
+    ) -> tuple[list[tuple[int, int, int]], int]:
+        nonlocal calls
+        calls += 1
+        return real_split_graphemes(text, unicode_version)
+
+    monkeypatch.setattr(
+        highlighter_module, "split_graphemes", _counting_split_graphemes
+    )
+
+    data: dict[str, object] = {"badge": "1\ufe0f\u20e3", "zwj": "a\u200d\U0001f525"}
+    for i in range(500):
+        data[f"k_{i:05d}"] = i
+    payload = json.dumps(data, ensure_ascii=False, indent=indent)
+
+    highlighted = JSONHighlighter()(payload)
+    assert calls == 0
+    assert any(
+        highlighted.plain[s.start : s.end] == '"1\ufe0f\u20e3"'
+        and s.style == "json.str"
+        for s in highlighted.spans
+    )
+
+    # When a span boundary actually touches a protected grapheme, split_graphemes runs and drops it.
+    unquoted = JSONHighlighter()('{"kc": 1\ufe0f\u20e3}')
+    assert calls > 0
+    assert not any(
+        unquoted.plain[s.start : s.end] == "1" and s.style == "json.number"
+        for s in unquoted.spans
+    )
