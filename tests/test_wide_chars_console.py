@@ -2,24 +2,39 @@
 
 from __future__ import annotations
 
+from abc import ABC
 import io
+import os
 import re
+import subprocess
+import sys
+import types
+from types import FrameType
 from typing import Any, Iterable, Literal, Sequence
 
 import pytest
 
+import rich
+import rich.console as console_module
+from rich.box import Box
 from rich.cells import cell_len
 from rich.color import ColorSystem
 from rich.console import (
     Console,
     ConsoleOptions,
+    Group,
+    HighlighterType,
     JustifyMethod,
     OverflowMethod,
+    RenderableType,
     RenderResult,
 )
 from rich.control import Control
+from rich.highlighter import Highlighter, NullHighlighter
+from rich.panel import Panel
 from rich.segment import ControlCode, ControlType, Segment, Segments
 from rich.style import Style
+from rich.table import Table
 from rich.text import Text
 
 
@@ -1020,3 +1035,994 @@ def test_render_buffer_legacy_windows_meta_falsy_and_capture_edge_cases(
             end="",
         )
     assert capture.get() == "visible"
+
+
+# ---------------------------------------------------------------------------
+# Audit Bug #11: Console._try_render_ascii_line NullHighlighter / Console guards
+# ---------------------------------------------------------------------------
+
+
+def _make_local_square_box() -> Box:
+    """Return a local Box instance without touching global rich.box constants."""
+    return Box("┌─┬┐\n" "│ ││\n" "├─┼┤\n" "│ ││\n" "├─┼┤\n" "├─┼┤\n" "│ ││\n" "└─┴┘\n")
+
+
+def _make_hl_console(
+    highlighter: HighlighterType | None,
+    *,
+    width: int = 20,
+    highlight: bool = True,
+    markup: bool = True,
+    emoji: bool = True,
+) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=width,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=highlight,
+        markup=markup,
+        emoji=emoji,
+        highlighter=highlighter,
+        _environ={},
+    )
+
+
+def _append_bang(text: Text) -> None:
+    text.append("!")
+
+
+def _stylize_bold_red(text: Text) -> None:
+    text.stylize("bold red")
+
+
+def _append_wide_suffix(text: Text) -> None:
+    text.append(" 中文🚀")
+
+
+def _clear_text(text: Text) -> None:
+    text.plain = ""
+
+
+def test_null_highlighter_instance_patch_render_render_lines_print_table_panel() -> (
+    None
+):
+    """Instance-patched NullHighlighter.highlight is honored across render, render_lines, print, Table, and Panel."""
+    # 1. Text-mutating instance patch on NullHighlighter
+    nh_mut = NullHighlighter()
+    setattr(nh_mut, "highlight", _append_bang)
+    con_mut = _make_hl_console(nh_mut, width=20)
+    opts_mut = con_mut.options.update(width=20, height=None)
+
+    assert [seg.text for seg in con_mut.render("hi", opts_mut)] == ["hi!", "\n"]
+    assert con_mut.render_lines("hi", opts_mut, pad=False) == [[Segment("hi!", None)]]
+    assert con_mut.render_lines("hi", opts_mut, pad=True) == [
+        [Segment("hi!", None), Segment(" " * 17, None)]
+    ]
+
+    # Console.print direct string & Group("hi")
+    buf = io.StringIO()
+    con_print = Console(
+        file=buf,
+        width=20,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=True,
+        highlighter=nh_mut,
+        _environ={},
+    )
+    con_print.print("hi", end="")
+    assert buf.getvalue() == "hi!"
+    buf.seek(0)
+    buf.truncate(0)
+    con_print.print(Group("hi"), end="")
+    assert buf.getvalue() == "hi!\n"
+
+    # Table with highlight=True (both table-level and column-level)
+    table = Table(box=_make_local_square_box(), show_header=False, highlight=True)
+    table.add_column(width=6, highlight=True)
+    table.add_row("hi")
+    table_lines = [
+        "".join(seg.text for seg in line)
+        for line in con_mut.render_lines(table, opts_mut, pad=False)
+    ]
+    assert any("hi!" in line for line in table_lines), table_lines
+
+    # Panel with highlight=True
+    panel = Panel("hi", box=_make_local_square_box(), highlight=True)
+    panel_lines = [
+        "".join(seg.text for seg in line)
+        for line in con_mut.render_lines(panel, opts_mut, pad=False)
+    ]
+    assert any("hi!" in line for line in panel_lines), panel_lines
+
+    # 2. Stylizing instance patch on NullHighlighter
+    nh_style = NullHighlighter()
+    setattr(nh_style, "highlight", _stylize_bold_red)
+    con_style = _make_hl_console(nh_style, width=20)
+    opts_style = con_style.options.update(width=20, height=None)
+    bold_red = Style.parse("bold red")
+
+    rendered_segs = list(con_style.render("hello world", opts_style))
+    assert rendered_segs == [Segment("hello world", bold_red), Segment("\n")]
+    assert con_style.render_lines("hello world", opts_style, pad=False) == [
+        [Segment("hello world", bold_red)]
+    ]
+
+    # Panel & Table preserve stylized segments too
+    panel_style = Panel("hello", box=_make_local_square_box(), highlight=True)
+    panel_style_segs = [
+        seg
+        for line in con_style.render_lines(panel_style, opts_style, pad=False)
+        for seg in line
+    ]
+    assert Segment("hello", bold_red) in panel_style_segs
+
+    table_style = Table(box=_make_local_square_box(), show_header=False, highlight=True)
+    table_style.add_column(highlight=True)
+    table_style.add_row("hello")
+    table_style_segs = [
+        seg
+        for line in con_style.render_lines(table_style, opts_style, pad=False)
+        for seg in line
+    ]
+    assert Segment("hello", bold_red) in table_style_segs
+
+    # 3. Bound MethodType, wide CJK/emoji suffix, and text-clearing overrides
+    def _bound_append(self: Highlighter, text: Text) -> None:
+        text.append(" 中文🚀")
+
+    nh_bound = NullHighlighter()
+    setattr(nh_bound, "highlight", types.MethodType(_bound_append, nh_bound))
+    con_bound = _make_hl_console(nh_bound, width=20)
+    assert [seg.text for seg in con_bound.render("hi")] == ["hi 中文🚀", "\n"]
+    assert con_bound.render_lines("hi", pad=False) == [[Segment("hi 中文🚀", None)]]
+
+    nh_clear = NullHighlighter()
+    setattr(nh_clear, "highlight", _clear_text)
+    con_clear = _make_hl_console(nh_clear, width=20)
+    assert [seg.text for seg in con_clear.render("hi")] == ["", "\n"]
+    assert con_clear.render_lines("hi", pad=False) == con_clear.render_lines(
+        Text(""), pad=False
+    )
+
+    # 4. Instance-patching the shared _null_highlighter returned by Console(highlighter=None)
+    con_none_hl = _make_hl_console(None, width=20)
+    assert type(con_none_hl.highlighter) is NullHighlighter
+    try:
+        setattr(con_none_hl.highlighter, "highlight", _append_bang)
+        assert [seg.text for seg in con_none_hl.render("hi")] == ["hi!", "\n"]
+        assert con_none_hl.render_lines("hi", pad=False) == [[Segment("hi!", None)]]
+    finally:
+        delattr(con_none_hl.highlighter, "highlight")
+
+    # 5. Instance __call__ in __dict__ matches Python type-lookup semantics (not invoked)
+    def _unused_instance_call(text: str | Text) -> Text:
+        return Text("SHOULD_NOT_BE_CALLED")
+
+    nh_inst_call = NullHighlighter()
+    setattr(nh_inst_call, "__call__", _unused_instance_call)
+    con_inst_call = _make_hl_console(nh_inst_call, width=20)
+    assert [seg.text for seg in con_inst_call.render("hi")] == ["hi", "\n"]
+    assert con_inst_call.render_lines("hi", pad=False) == [[Segment("hi", None)]]
+
+
+def test_null_highlighter_and_console_class_monkeypatches_honored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Class-patched NullHighlighter/Highlighter methods and Console.render/render_str are honored."""
+    bold_red = Style.parse("bold red")
+
+    def _cls_stylize(self: Highlighter, text: Text) -> None:
+        text.stylize("bold red")
+
+    def _cls_append(self: Highlighter, text: Text) -> None:
+        text.append("!")
+
+    def _cls_call(self: Highlighter, text: str | Text) -> Text:
+        res = text.copy() if isinstance(text, Text) else Text(text)
+        res.append(" [CALL]")
+        res.stylize("bold red")
+        return res
+
+    # 1. NullHighlighter.highlight class patch (stylize + mutate)
+    with monkeypatch.context() as mp:
+        mp.setattr(NullHighlighter, "highlight", _cls_stylize)
+        con = _make_hl_console(NullHighlighter(), width=20)
+        assert list(con.render("hello world")) == [
+            Segment("hello world", bold_red),
+            Segment("\n"),
+        ]
+        assert con.render_lines("hello world", pad=False) == [
+            [Segment("hello world", bold_red)]
+        ]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(NullHighlighter, "highlight", _cls_append)
+        con = _make_hl_console(NullHighlighter(), width=20)
+        assert [seg.text for seg in con.render("hi")] == ["hi!", "\n"]
+        assert con.render_lines("hi", pad=False) == [[Segment("hi!", None)]]
+
+    # 2. NullHighlighter.__call__ class patch
+    with monkeypatch.context() as mp:
+        mp.setattr(NullHighlighter, "__call__", _cls_call)
+        con = _make_hl_console(NullHighlighter(), width=20)
+        assert list(con.render("hi")) == [
+            Segment("hi [CALL]", bold_red),
+            Segment("\n"),
+        ]
+        assert con.render_lines("hi", pad=False) == [[Segment("hi [CALL]", bold_red)]]
+
+    # 3. Highlighter.__call__ class patch
+    with monkeypatch.context() as mp:
+        mp.setattr(Highlighter, "__call__", _cls_call)
+        con = _make_hl_console(NullHighlighter(), width=20)
+        assert list(con.render("hi")) == [
+            Segment("hi [CALL]", bold_red),
+            Segment("\n"),
+        ]
+        assert con.render_lines("hi", pad=False) == [[Segment("hi [CALL]", bold_red)]]
+
+    # 4. In-place __code__ replacement on NullHighlighter.highlight
+    orig_code = NullHighlighter.highlight.__code__
+
+    def _replacement_code(self: Highlighter, text: Text) -> None:
+        text.append("!")
+
+    try:
+        NullHighlighter.highlight.__code__ = _replacement_code.__code__
+        con = _make_hl_console(NullHighlighter(), width=20)
+        assert [seg.text for seg in con.render("hi")] == ["hi!", "\n"]
+        assert con.render_lines("hi", pad=False) == [[Segment("hi!", None)]]
+    finally:
+        NullHighlighter.highlight.__code__ = orig_code
+
+    # 5. Class-level monkeypatch of Console.render_str and Console.render
+    def _patched_cls_render_str(self: Console, text: str, **kwargs: object) -> Text:
+        return Text(f"CLS_RSTR<{text}>", style="green")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Console, "render_str", _patched_cls_render_str)
+        con = _make_console(width=20, highlight=False)
+        opts = con.options.update(width=20, height=None)
+        assert (
+            "".join(seg.text for seg in con.render("hi", opts)).strip()
+            == "CLS_RSTR<hi>"
+        )
+        lines = con.render_lines("hi", opts, pad=False)
+        assert "".join(seg.text for seg in lines[0]).strip() == "CLS_RSTR<hi>"
+
+    orig_cls_render = Console.render
+
+    def _patched_cls_render(
+        self: Console,
+        renderable: RenderableType,
+        options: ConsoleOptions | None = None,
+    ) -> Iterable[Segment]:
+        yield Segment("[CLS:")
+        yield from orig_cls_render(self, renderable, options)
+        yield Segment("]")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Console, "render", _patched_cls_render)
+        con = _make_console(width=20, highlight=False)
+        opts = con.options.update(width=20, height=None)
+        lines = con.render_lines("hi", opts, pad=False)
+        assert ["".join(seg.text for seg in line) for line in lines] == [
+            "[CLS:hi",
+            "]",
+        ]
+
+
+def test_null_highlighter_descriptors_getattribute_bases_slotted_and_pre_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stealth descriptors, instance-only descriptors, __getattribute__, __bases__, slotted callables, and pre-import patches are all honored."""
+
+    class _StealthDescriptor:
+        def __init__(self, class_value: object, instance_value: object) -> None:
+            self._class_value = class_value
+            self._instance_value = instance_value
+
+        def __get__(self, obj: object | None, objtype: type | None = None) -> object:
+            return self._class_value if obj is None else self._instance_value
+
+    class _InstanceOnlyDescriptor:
+        def __init__(self, instance_value: object) -> None:
+            self._instance_value = instance_value
+
+        def __get__(self, obj: object | None, objtype: type | None = None) -> object:
+            if obj is None:
+                raise AttributeError("instance-only descriptor")
+            return self._instance_value
+
+    class _InstanceOnlyGetAttributeDescriptor:
+        def __get__(self, obj: object | None, objtype: type | None = None) -> object:
+            if obj is None:
+                raise AttributeError("instance-only __getattribute__")
+
+            def _bound_ga(name: str) -> object:
+                if name == "highlight":
+                    return _append_bang
+                return object.__getattribute__(obj, name)
+
+            return _bound_ga
+
+    def _call_append_wide(text: str | Text) -> Text:
+        result = text.copy() if isinstance(text, Text) else Text(text)
+        result.append(" 中文🚀")
+        return result
+
+    orig_null_hl = NullHighlighter.__dict__["highlight"]
+    orig_hl_call = Highlighter.__dict__["__call__"]
+
+    # 1. Stealth descriptors on NullHighlighter.highlight, NullHighlighter.__call__, Highlighter.__call__
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            NullHighlighter,
+            "highlight",
+            _StealthDescriptor(orig_null_hl, _append_bang),
+        )
+        con = _make_hl_console(NullHighlighter(), width=20)
+        assert [seg.text for seg in con.render("hi")] == ["hi!", "\n"]
+        assert con.render_lines("hi", pad=False) == [[Segment("hi!", None)]]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            NullHighlighter,
+            "__call__",
+            _StealthDescriptor(orig_hl_call, _call_append_wide),
+        )
+        con = _make_hl_console(NullHighlighter(), width=20)
+        assert [seg.text for seg in con.render("hi")] == ["hi 中文🚀", "\n"]
+        assert con.render_lines("hi", pad=False) == [[Segment("hi 中文🚀", None)]]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Highlighter,
+            "__call__",
+            _StealthDescriptor(orig_hl_call, _call_append_wide),
+        )
+        con = _make_hl_console(NullHighlighter(), width=20)
+        assert [seg.text for seg in con.render("hi")] == ["hi 中文🚀", "\n"]
+        assert con.render_lines("hi", pad=False) == [[Segment("hi 中文🚀", None)]]
+
+    # 2. Instance-only descriptors & property on NullHighlighter
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            NullHighlighter,
+            "highlight",
+            _InstanceOnlyDescriptor(_append_bang),
+        )
+        con = _make_hl_console(NullHighlighter(), width=20)
+        assert [seg.text for seg in con.render("hi")] == ["hi!", "\n"]
+        assert con.render_lines("hi", pad=False) == [[Segment("hi!", None)]]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            NullHighlighter,
+            "highlight",
+            property(lambda self: _append_wide_suffix),
+        )
+        con = _make_hl_console(NullHighlighter(), width=20)
+        assert [seg.text for seg in con.render("hi")] == ["hi 中文🚀", "\n"]
+        assert con.render_lines("hi", pad=False) == [[Segment("hi 中文🚀", None)]]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            NullHighlighter,
+            "__getattribute__",
+            _InstanceOnlyGetAttributeDescriptor(),
+        )
+        con = _make_hl_console(NullHighlighter(), width=20)
+        assert [seg.text for seg in con.render("hi")] == ["hi!", "\n"]
+        assert con.render_lines("hi", pad=False) == [[Segment("hi!", None)]]
+
+    # 3. __getattribute__ overrides on NullHighlighter, Highlighter, and ABC (including hiding __dict__)
+    def _intercept_ga(self: object, name: str) -> object:
+        if name == "highlight":
+            return _append_bang
+        if name == "__dict__":
+            return {}
+        return object.__getattribute__(self, name)
+
+    for target_cls in (NullHighlighter, Highlighter, ABC):
+        with monkeypatch.context() as mp:
+            mp.setattr(target_cls, "__getattribute__", _intercept_ga)
+            con = _make_hl_console(NullHighlighter(), width=20)
+            assert [seg.text for seg in con.render("hi")] == ["hi!", "\n"]
+            assert con.render_lines("hi", pad=False) == [[Segment("hi!", None)]]
+
+    # 4. Mutating NullHighlighter.__bases__
+    class _CustomBaseHighlighter(Highlighter):
+        def __call__(self, text: str | Text) -> Text:
+            res = text.copy() if isinstance(text, Text) else Text(text)
+            res.append("!")
+            return res
+
+        def highlight(self, text: Text) -> None:
+            text.append("!")
+
+    orig_bases = NullHighlighter.__bases__
+    try:
+        NullHighlighter.__bases__ = (_CustomBaseHighlighter,)
+        con = _make_hl_console(NullHighlighter(), width=20)
+        assert [seg.text for seg in con.render("hi")] == ["hi!", "\n"]
+        assert con.render_lines("hi", pad=False) == [[Segment("hi!", None)]]
+    finally:
+        NullHighlighter.__bases__ = orig_bases
+
+    # 5. Slotted callable highlighter (no __dict__) works cleanly without AttributeError
+    class _SlottedHighlighter:
+        __slots__ = ()
+
+        def __call__(self, text: str | Text) -> Text:
+            res = text.copy() if isinstance(text, Text) else Text(text)
+            res.append("!")
+            return res
+
+    slotted_hl: HighlighterType = _SlottedHighlighter()
+    assert not hasattr(slotted_hl, "__dict__")
+    con_slotted = _make_hl_console(slotted_hl, width=20)
+    assert [seg.text for seg in con_slotted.render("hi")] == ["hi!", "\n"]
+    assert con_slotted.render_lines("hi", pad=False) == [[Segment("hi!", None)]]
+
+    # 6. Pre-import patches verified in fresh subprocesses before rich.console is imported
+    assert rich.__file__ is not None
+    assert console_module.__file__ is not None
+    rich_root = os.path.dirname(os.path.dirname(os.path.abspath(rich.__file__)))
+    expected_console_file = os.path.normcase(os.path.abspath(console_module.__file__))
+
+    pre_import_scripts: list[str] = [
+        # 6a. Pre-import NullHighlighter.highlight wrapped via @functools.wraps
+        """
+import functools, io, os, sys
+sys.path.insert(0, sys.argv[1])
+from rich.highlighter import NullHighlighter
+assert "rich.console" not in sys.modules
+orig_hl = NullHighlighter.highlight
+
+@functools.wraps(orig_hl)
+def wrapped_hl(self, text):
+    orig_hl(self, text)
+    text.append("!")
+
+NullHighlighter.highlight = wrapped_hl
+import rich.console as con_mod
+assert os.path.normcase(os.path.abspath(con_mod.__file__)) == sys.argv[2], con_mod.__file__
+c = con_mod.Console(file=io.StringIO(), width=20, force_terminal=True, color_system="truecolor", highlighter=NullHighlighter(), _environ={})
+assert [s.text for s in c.render("hi")] == ["hi!", "\\n"]
+assert [[s.text for s in line] for line in c.render_lines("hi", pad=False)] == [["hi!"]]
+""",
+        # 6b. Pre-import Highlighter.__call__ patch
+        """
+import io, os, sys
+sys.path.insert(0, sys.argv[1])
+from rich.highlighter import Highlighter, NullHighlighter
+assert "rich.console" not in sys.modules
+orig_call = Highlighter.__call__
+
+def patched_call(self, text):
+    res = orig_call(self, text)
+    res.stylize("bold red")
+    res.append("!")
+    return res
+
+Highlighter.__call__ = patched_call
+import rich.console as con_mod
+from rich.segment import Segment
+from rich.style import Style
+assert os.path.normcase(os.path.abspath(con_mod.__file__)) == sys.argv[2], con_mod.__file__
+c = con_mod.Console(file=io.StringIO(), width=20, force_terminal=True, color_system="truecolor", highlighter=NullHighlighter(), _environ={})
+bold_red = Style.parse("bold red")
+assert list(c.render("hi")) == [Segment("hi", bold_red), Segment("!", Style.null()), Segment("\\n")]
+assert c.render_lines("hi", pad=False) == [[Segment("hi", bold_red), Segment("!", Style.null())]]
+""",
+        # 6c. Pre-import NullHighlighter.__call__ patch
+        """
+import io, os, sys
+sys.path.insert(0, sys.argv[1])
+from rich.highlighter import NullHighlighter
+from rich.text import Text
+assert "rich.console" not in sys.modules
+NullHighlighter.__call__ = lambda self, text: Text(f"{text}!")
+import rich.console as con_mod
+assert os.path.normcase(os.path.abspath(con_mod.__file__)) == sys.argv[2], con_mod.__file__
+c = con_mod.Console(file=io.StringIO(), width=20, force_terminal=True, color_system="truecolor", highlighter=NullHighlighter(), _environ={})
+assert [s.text for s in c.render("hi")] == ["hi!", "\\n"]
+assert [[s.text for s in line] for line in c.render_lines("hi", pad=False)] == [["hi!"]]
+""",
+        # 6d. Pre-import stealth descriptor on NullHighlighter.highlight
+        """
+import io, os, sys
+sys.path.insert(0, sys.argv[1])
+from rich.highlighter import NullHighlighter
+assert "rich.console" not in sys.modules
+orig_hl = NullHighlighter.__dict__["highlight"]
+
+class Stealth:
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return orig_hl
+        return lambda text: text.append("!")
+
+NullHighlighter.highlight = Stealth()
+import rich.console as con_mod
+assert os.path.normcase(os.path.abspath(con_mod.__file__)) == sys.argv[2], con_mod.__file__
+c = con_mod.Console(file=io.StringIO(), width=20, force_terminal=True, color_system="truecolor", highlighter=NullHighlighter(), _environ={})
+assert [s.text for s in c.render("hi")] == ["hi!", "\\n"]
+assert [[s.text for s in line] for line in c.render_lines("hi", pad=False)] == [["hi!"]]
+""",
+        # 6e. Pre-import NullHighlighter.__bases__ mutation
+        """
+import io, os, sys
+sys.path.insert(0, sys.argv[1])
+from rich.highlighter import Highlighter, NullHighlighter
+assert "rich.console" not in sys.modules
+
+class CustomBase(Highlighter):
+    def __call__(self, text):
+        res = super().__call__(text)
+        res.append("!")
+        return res
+    def highlight(self, text):
+        pass
+
+NullHighlighter.__bases__ = (CustomBase,)
+import rich.console as con_mod
+assert os.path.normcase(os.path.abspath(con_mod.__file__)) == sys.argv[2], con_mod.__file__
+c = con_mod.Console(file=io.StringIO(), width=20, force_terminal=True, color_system="truecolor", highlighter=NullHighlighter(), _environ={})
+assert [s.text for s in c.render("hi")] == ["hi!", "\\n"]
+assert [[s.text for s in line] for line in c.render_lines("hi", pad=False)] == [["hi!"]]
+""",
+    ]
+
+    for script in pre_import_scripts:
+        proc = subprocess.run(
+            [sys.executable, "-c", script, rich_root, expected_console_file],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_unmodified_null_highlighter_still_takes_ascii_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unmodified NullHighlighter, highlighter=None, and highlight=False still use _try_render_ascii_line with 0 render_str calls."""
+    fast_path_code = Console._try_render_ascii_line.__code__
+    render_str_code = Console.render_str.__code__
+
+    def _run_and_count(
+        con: Console, opts: ConsoleOptions
+    ) -> tuple[int, int, list[Segment], list[list[Segment]]]:
+        fast_calls = 0
+        render_str_calls = 0
+
+        def _profiler(frame: FrameType, event: str, arg: object) -> None:
+            nonlocal fast_calls, render_str_calls
+            if event == "call":
+                code = frame.f_code
+                if code is fast_path_code:
+                    fast_calls += 1
+                elif code is render_str_code:
+                    render_str_calls += 1
+
+        sys.setprofile(_profiler)
+        try:
+            rendered = list(con.render("hello", opts))
+            lines = con.render_lines("hello", opts, pad=False)
+        finally:
+            sys.setprofile(None)
+        return fast_calls, render_str_calls, rendered, lines
+
+    # 1. Unmodified NullHighlighter() with highlight=True
+    nh = NullHighlighter()
+    con_nh = _make_hl_console(nh, width=20, highlight=True)
+    opts_nh = con_nh.options.update(width=20, height=None, highlight=True)
+    assert con_nh._try_render_ascii_line("hello", opts_nh) == "hello"
+    fast_n, rstr_n, rendered, lines = _run_and_count(con_nh, opts_nh)
+    assert fast_n == 2
+    assert rstr_n == 0
+    assert rendered == [Segment("hello"), Segment("\n")]
+    assert lines == [[Segment("hello", None)]]
+
+    # 2. Console(highlighter=None) and explicit console.highlighter = None
+    con_none = _make_hl_console(None, width=20, highlight=True)
+    opts_none = con_none.options.update(width=20, height=None, highlight=True)
+    fast_n, rstr_n, _, _ = _run_and_count(con_none, opts_none)
+    assert fast_n == 2
+    assert rstr_n == 0
+
+    con_explicit_none = _make_hl_console(None, width=20, highlight=True)
+    setattr(con_explicit_none, "highlighter", None)
+    opts_enone = con_explicit_none.options.update(width=20, height=None, highlight=True)
+    fast_n, rstr_n, _, _ = _run_and_count(con_explicit_none, opts_enone)
+    assert fast_n == 2
+    assert rstr_n == 0
+
+    # 3. Deleting an instance override restores the fast path (0 render_str calls)
+    setattr(nh, "highlight", _append_bang)
+    assert con_nh._try_render_ascii_line("hello", opts_nh) is None
+    assert con_nh.render_lines("hello", opts_nh, pad=False) == [
+        [Segment("hello!", None)]
+    ]
+    delattr(nh, "highlight")
+    assert con_nh._try_render_ascii_line("hello", opts_nh) == "hello"
+    fast_n, rstr_n, rendered, lines = _run_and_count(con_nh, opts_nh)
+    assert fast_n == 2
+    assert rstr_n == 0
+    assert rendered == [Segment("hello"), Segment("\n")]
+    assert lines == [[Segment("hello", None)]]
+
+    # 4. highlight=False still takes fast path (0 render_str calls) even if NullHighlighter is patched
+    with monkeypatch.context() as mp:
+        mp.setattr(NullHighlighter, "highlight", lambda self, t: t.append("!"))
+        con_no_hl = _make_hl_console(NullHighlighter(), width=20, highlight=False)
+        opts_no_hl = con_no_hl.options.update(width=20, height=None, highlight=False)
+        assert con_no_hl._try_render_ascii_line("hello", opts_no_hl) == "hello"
+        fast_n, rstr_n, rendered, lines = _run_and_count(con_no_hl, opts_no_hl)
+        assert fast_n == 2
+        assert rstr_n == 0
+        assert rendered == [Segment("hello"), Segment("\n")]
+        assert lines == [[Segment("hello", None)]]
+
+
+def test_null_highlighter_pre_import_fail_closed_none_and_pyc_file() -> None:
+    """_default_highlighter_method fails closed on __file__=None and .pyc paths, while normal -OO keeps fast path."""
+    assert rich.__file__ is not None
+    assert console_module.__file__ is not None
+    rich_root = os.path.dirname(os.path.dirname(os.path.abspath(rich.__file__)))
+    expected_console_file = os.path.normcase(os.path.abspath(console_module.__file__))
+
+    file_setup_modes: list[tuple[str, str]] = [
+        ("none", "hl_mod.__file__ = None"),
+        (
+            "pyc",
+            "assert isinstance(hl_mod.__file__, str) and hl_mod.__file__.endswith('.py'); "
+            "hl_mod.__file__ = hl_mod.__file__ + 'c'",
+        ),
+        ("missing_attr", "delattr(hl_mod, '__file__')"),
+    ]
+
+    for mode_name, file_setup in file_setup_modes:
+        scripts: list[tuple[str, str]] = [
+            (
+                f"{mode_name}:unpatched_fail_closed",
+                f"""
+import io, os, sys
+sys.path.insert(0, sys.argv[1])
+import rich.highlighter as hl_mod
+assert "rich.console" not in sys.modules
+{file_setup}
+import rich.console as con_mod
+assert os.path.normcase(os.path.abspath(con_mod.__file__)) == sys.argv[2], con_mod.__file__
+assert con_mod._DEFAULT_NULL_HIGHLIGHT is None
+assert con_mod._DEFAULT_HIGHLIGHTER_CALL is None
+c = con_mod.Console(file=io.StringIO(), width=20, force_terminal=True, color_system="truecolor", highlighter=hl_mod.NullHighlighter(), _environ={{}})
+opts = c.options.update(width=20, height=None, highlight=True)
+assert c._try_render_ascii_line("hi", opts) is None
+""",
+            ),
+            (
+                f"{mode_name}:null_highlight_code",
+                f"""
+import io, os, sys
+sys.path.insert(0, sys.argv[1])
+import rich.highlighter as hl_mod
+assert "rich.console" not in sys.modules
+{file_setup}
+def _evil_hl(self, text):
+    text.append("!")
+hl_mod.NullHighlighter.highlight.__code__ = _evil_hl.__code__
+import rich.console as con_mod
+assert os.path.normcase(os.path.abspath(con_mod.__file__)) == sys.argv[2], con_mod.__file__
+c = con_mod.Console(file=io.StringIO(), width=20, force_terminal=True, color_system="truecolor", highlighter=hl_mod.NullHighlighter(), _environ={{}})
+assert [s.text for s in c.render("hi")] == ["hi!", "\\n"]
+assert [[s.text for s in line] for line in c.render_lines("hi", pad=False)] == [["hi!"]]
+""",
+            ),
+            (
+                f"{mode_name}:highlighter_call_code",
+                f"""
+import io, os, sys
+sys.path.insert(0, sys.argv[1])
+import rich.highlighter as hl_mod
+assert "rich.console" not in sys.modules
+{file_setup}
+def _evil_call(self, text):
+    res = text.copy() if isinstance(text, Text) else Text(text)
+    res.stylize("bold red")
+    res.append("!")
+    return res
+hl_mod.Highlighter.__call__.__code__ = _evil_call.__code__
+import rich.console as con_mod
+from rich.segment import Segment
+from rich.style import Style
+assert os.path.normcase(os.path.abspath(con_mod.__file__)) == sys.argv[2], con_mod.__file__
+c = con_mod.Console(file=io.StringIO(), width=20, force_terminal=True, color_system="truecolor", highlighter=hl_mod.NullHighlighter(), _environ={{}})
+bold_red = Style.parse("bold red")
+assert list(c.render("hi")) == [Segment("hi", bold_red), Segment("!", Style.null()), Segment("\\n")]
+assert c.render_lines("hi", pad=False) == [[Segment("hi", bold_red), Segment("!", Style.null())]]
+""",
+            ),
+            (
+                f"{mode_name}:spoofed_null_highlight",
+                f"""
+import io, os, sys
+sys.path.insert(0, sys.argv[1])
+import rich.highlighter as hl_mod
+assert "rich.console" not in sys.modules
+{file_setup}
+def spoofed_hl(self, text):
+    text.append("!")
+spoofed_hl.__module__ = hl_mod.__name__
+spoofed_hl.__qualname__ = "NullHighlighter.highlight"
+assert "__wrapped__" not in spoofed_hl.__dict__
+hl_mod.NullHighlighter.highlight = spoofed_hl
+import rich.console as con_mod
+assert os.path.normcase(os.path.abspath(con_mod.__file__)) == sys.argv[2], con_mod.__file__
+c = con_mod.Console(file=io.StringIO(), width=20, force_terminal=True, color_system="truecolor", highlighter=hl_mod.NullHighlighter(), _environ={{}})
+assert [s.text for s in c.render("hi")] == ["hi!", "\\n"]
+assert [[s.text for s in line] for line in c.render_lines("hi", pad=False)] == [["hi!"]]
+""",
+            ),
+            (
+                f"{mode_name}:spoofed_highlighter_call",
+                f"""
+import io, os, sys
+sys.path.insert(0, sys.argv[1])
+import rich.highlighter as hl_mod
+from rich.text import Text
+assert "rich.console" not in sys.modules
+{file_setup}
+def spoofed_call(self, text):
+    res = text.copy() if isinstance(text, Text) else Text(text)
+    res.append("!")
+    return res
+spoofed_call.__module__ = hl_mod.__name__
+spoofed_call.__qualname__ = "Highlighter.__call__"
+assert "__wrapped__" not in spoofed_call.__dict__
+hl_mod.Highlighter.__call__ = spoofed_call
+import rich.console as con_mod
+assert os.path.normcase(os.path.abspath(con_mod.__file__)) == sys.argv[2], con_mod.__file__
+c = con_mod.Console(file=io.StringIO(), width=20, force_terminal=True, color_system="truecolor", highlighter=hl_mod.NullHighlighter(), _environ={{}})
+assert [s.text for s in c.render("hi")] == ["hi!", "\\n"]
+assert [[s.text for s in line] for line in c.render_lines("hi", pad=False)] == [["hi!"]]
+""",
+            ),
+        ]
+
+        for label, script in scripts:
+            proc = subprocess.run(
+                [sys.executable, "-c", script, rich_root, expected_console_file],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert (
+                proc.returncode == 0
+            ), f"{label} failed:\n{proc.stderr or proc.stdout}"
+
+    # Normal .py import under python -OO still takes the ASCII fast path with 0 render_str calls
+    oo_script = """
+import io, os, sys
+if sys.flags.optimize != 2:
+    raise RuntimeError(f"expected -OO optimize=2, got {sys.flags.optimize}")
+sys.path.insert(0, sys.argv[1])
+import rich.console as con_mod
+from rich.highlighter import NullHighlighter
+if os.path.normcase(os.path.abspath(con_mod.__file__)) != sys.argv[2]:
+    raise RuntimeError(f"wrong console file: {con_mod.__file__}")
+if con_mod._DEFAULT_NULL_HIGHLIGHT is None or con_mod._DEFAULT_HIGHLIGHTER_CALL is None:
+    raise RuntimeError("expected unmodified highlighter defaults under -OO")
+c = con_mod.Console(file=io.StringIO(), width=20, force_terminal=True, color_system="truecolor", highlighter=NullHighlighter(), _environ={})
+opts = c.options.update(width=20, height=None, highlight=True)
+if c._try_render_ascii_line("hello", opts) != "hello":
+    raise RuntimeError("expected _try_render_ascii_line fast path under -OO")
+fast_code = con_mod.Console._try_render_ascii_line.__code__
+rstr_code = con_mod.Console.render_str.__code__
+fast_calls = 0
+rstr_calls = 0
+def _prof(frame, event, arg):
+    global fast_calls, rstr_calls
+    if event == "call":
+        if frame.f_code is fast_code:
+            fast_calls += 1
+        elif frame.f_code is rstr_code:
+            rstr_calls += 1
+sys.setprofile(_prof)
+try:
+    list(c.render("hello", opts))
+    c.render_lines("hello", opts, pad=False)
+finally:
+    sys.setprofile(None)
+if fast_calls != 2 or rstr_calls != 0:
+    raise RuntimeError(f"unexpected call counts under -OO: fast={fast_calls}, rstr={rstr_calls}")
+"""
+    proc_oo = subprocess.run(
+        [sys.executable, "-OO", "-c", oo_script, rich_root, expected_console_file],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_oo.returncode == 0, proc_oo.stderr or proc_oo.stdout
+
+    # PEP 451 frozen/in-memory loader (has_location=False -> no __file__ attribute)
+    frozen_script = """
+import importlib.abc, importlib.machinery, io, os, sys
+sys.path.insert(0, sys.argv[1])
+hl_path = os.path.join(sys.argv[1], "rich", "highlighter.py")
+with open(hl_path, encoding="utf-8") as fh:
+    hl_src = fh.read()
+
+class _FrozenLoader(importlib.abc.Loader):
+    def create_module(self, spec):
+        return None
+    def exec_module(self, module):
+        exec(compile(hl_src, "<frozen rich.highlighter>", "exec"), module.__dict__)
+
+class _FrozenFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "rich.highlighter":
+            return importlib.machinery.ModuleSpec(fullname, _FrozenLoader(), origin="frozen")
+        return None
+
+sys.meta_path.insert(0, _FrozenFinder())
+import rich.highlighter as hl_mod
+assert not hasattr(hl_mod, "__file__")
+import rich.console as con_mod
+assert os.path.normcase(os.path.abspath(con_mod.__file__)) == sys.argv[2], con_mod.__file__
+assert con_mod._DEFAULT_NULL_HIGHLIGHT is None
+assert con_mod._DEFAULT_HIGHLIGHTER_CALL is None
+c = con_mod.Console(file=io.StringIO(), width=20, force_terminal=True, color_system="truecolor", highlighter=hl_mod.NullHighlighter(), _environ={})
+assert [s.text for s in c.render("hi")] == ["hi", "\\n"]
+assert [[s.text for s in line] for line in c.render_lines("hi", pad=False)] == [["hi"]]
+"""
+    proc_frozen = subprocess.run(
+        [sys.executable, "-c", frozen_script, rich_root, expected_console_file],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_frozen.returncode == 0, proc_frozen.stderr or proc_frozen.stdout
+
+
+def test_console_and_highlighter_inplace_code_replacement_honored() -> None:
+    """In-place __code__ replacement on Console.render_str, Console.render, and Highlighter.__call__ is honored."""
+    bold_red = Style.parse("bold red")
+
+    # 1. In-place Console.render_str.__code__ replacement
+    orig_render_str_code = Console.render_str.__code__
+
+    def _patched_render_str(self: Console, text: str, **kwargs: object) -> Text:
+        return Text(f"CODE_RSTR<{text}>", style="bold red")
+
+    try:
+        Console.render_str.__code__ = _patched_render_str.__code__
+        for con in (
+            _make_console(width=20, highlight=False),
+            _make_hl_console(NullHighlighter(), width=20, highlight=True),
+        ):
+            opts = con.options.update(width=20, height=None)
+            assert con._try_render_ascii_line("hi", opts) is None
+            assert list(con.render("hi", opts)) == [
+                Segment("CODE_RSTR<hi>", bold_red),
+                Segment("\n"),
+            ]
+            assert con.render_lines("hi", opts, pad=False) == [
+                [Segment("CODE_RSTR<hi>", bold_red)]
+            ]
+    finally:
+        Console.render_str.__code__ = orig_render_str_code
+
+    # 2. In-place Console.render.__code__ replacement
+    orig_render_code = Console.render.__code__
+
+    def _patched_render(
+        self: Console,
+        renderable: RenderableType,
+        options: ConsoleOptions | None = None,
+    ) -> Iterable[Segment]:
+        yield Segment(f"CODE_RENDER<{renderable}>")
+        yield Segment("\n")
+
+    try:
+        Console.render.__code__ = _patched_render.__code__
+        for con in (
+            _make_console(width=20, highlight=False),
+            _make_hl_console(NullHighlighter(), width=20, highlight=True),
+        ):
+            opts = con.options.update(width=20, height=None)
+            assert list(con.render("hi", opts)) == [
+                Segment("CODE_RENDER<hi>"),
+                Segment("\n"),
+            ]
+            assert con.render_lines("hi", opts, pad=False) == [
+                [Segment("CODE_RENDER<hi>", None)]
+            ]
+    finally:
+        Console.render.__code__ = orig_render_code
+
+    # 3. In-place Highlighter.__call__.__code__ replacement
+    orig_hl_call_code = Highlighter.__call__.__code__
+
+    def _patched_hl_call(self: Highlighter, text: str | Text) -> Text:
+        res = text.copy() if isinstance(text, Text) else Text(text)
+        res.stylize("bold red")
+        res.append("!")
+        return res
+
+    try:
+        Highlighter.__call__.__code__ = _patched_hl_call.__code__
+        con_hl = _make_hl_console(NullHighlighter(), width=20, highlight=True)
+        opts_hl = con_hl.options.update(width=20, height=None, highlight=True)
+        assert con_hl._try_render_ascii_line("hi", opts_hl) is None
+        assert list(con_hl.render("hi", opts_hl)) == [
+            Segment("hi", bold_red),
+            Segment("!", Style.null()),
+            Segment("\n"),
+        ]
+        assert con_hl.render_lines("hi", opts_hl, pad=False) == [
+            [Segment("hi", bold_red), Segment("!", Style.null())]
+        ]
+    finally:
+        Highlighter.__call__.__code__ = orig_hl_call_code
+
+    # 4. Restored original __code__ objects resume taking the fast path
+    con_ok = _make_hl_console(NullHighlighter(), width=20, highlight=True)
+    opts_ok = con_ok.options.update(width=20, height=None, highlight=True)
+    assert con_ok._try_render_ascii_line("hi", opts_ok) == "hi"
+
+
+def test_null_highlighter_subclasses_bypass_fast_path() -> None:
+    """NullHighlighter subclasses overriding highlight, __call__, or __getattribute__ bypass the fast path."""
+    bold_red = Style.parse("bold red")
+
+    class _SubHighlight(NullHighlighter):
+        def highlight(self, text: Text) -> None:
+            text.stylize("bold red")
+            text.append("!")
+
+    class _SubCall(NullHighlighter):
+        def __call__(self, text: str | Text) -> Text:
+            res = text.copy() if isinstance(text, Text) else Text(text)
+            res.stylize("bold red")
+            res.append(" [SUB]")
+            return res
+
+    class _SubGetAttribute(NullHighlighter):
+        def __getattribute__(self, name: str) -> object:
+            if name == "highlight":
+                return _stylize_bold_red
+            return object.__getattribute__(self, name)
+
+    cases: list[tuple[NullHighlighter, list[Segment], list[list[Segment]]]] = [
+        (
+            _SubHighlight(),
+            [Segment("hi", bold_red), Segment("!", Style.null()), Segment("\n")],
+            [[Segment("hi", bold_red), Segment("!", Style.null())]],
+        ),
+        (
+            _SubCall(),
+            [Segment("hi", bold_red), Segment(" [SUB]", Style.null()), Segment("\n")],
+            [[Segment("hi", bold_red), Segment(" [SUB]", Style.null())]],
+        ),
+        (
+            _SubGetAttribute(),
+            [Segment("hi", bold_red), Segment("\n")],
+            [[Segment("hi", bold_red)]],
+        ),
+    ]
+
+    for sub_hl, expected_render, expected_lines in cases:
+        con = _make_hl_console(sub_hl, width=20, highlight=True)
+        opts = con.options.update(width=20, height=None, highlight=True)
+        assert con._try_render_ascii_line("hi", opts) is None
+        assert list(con.render("hi", opts)) == expected_render
+        assert con.render_lines("hi", opts, pad=False) == expected_lines
