@@ -1521,7 +1521,7 @@ def test_zero_row_empty_progress_table_does_not_falsely_soften() -> None:
             console.print(table)
 
             assert soften_calls == 0
-            assert measurement == Measurement(1, width)
+            assert measurement == Measurement(len(columns), width)
             assert buf.getvalue() == ""
 
     # A 0-row table with show_header=True or show_footer=True HAS cells and softens only on overflow.

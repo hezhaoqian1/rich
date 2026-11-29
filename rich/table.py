@@ -328,6 +328,22 @@ class Table(JupyterMixin):
             style += console.get_style(row_style)
         return style
 
+    def _is_plain_text_column(self, column: Column) -> bool:
+        """Return True if every measured cell in column is a plain str or Text."""
+        if self.show_header:
+            header_type = type(column.header)
+            if header_type is not str and header_type is not Text:
+                return False
+        for cell in column._cells:
+            cell_type = type(cell)
+            if cell_type is not str and cell_type is not Text:
+                return False
+        if self.show_footer:
+            footer_type = type(column.footer)
+            if footer_type is not str and footer_type is not Text:
+                return False
+        return True
+
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> Measurement:
@@ -340,15 +356,174 @@ class Table(JupyterMixin):
             return Measurement(0, 0)
 
         extra_width = self._extra_width
-        widths = self._calculate_column_widths(
-            console, options.update_width(max_width - extra_width)
-        )
+        avail_options = options.update_width(max_width - extra_width)
         _measure_column = self._measure_column
+        columns = self.columns
 
-        measurements = [
-            _measure_column(console, options.update_width(width), column)
-            for width, column in zip(widths, self.columns)
-        ]
+        if (
+            type(self)._calculate_column_widths is not Table._calculate_column_widths
+            or "_calculate_column_widths" in self.__dict__
+        ):
+            max_width_sum = sum(self._calculate_column_widths(console, avail_options))
+            final_options = options.update_width(max_width_sum)
+            measurements = [
+                _measure_column(console, final_options, column) for column in columns
+            ]
+        else:
+            (
+                widths,
+                initial_ranges,
+                collapsed_widths,
+                collapsed_ranges,
+            ) = self._calculate_column_widths_info(console, avail_options)
+            final_total_width = sum(widths)
+            available_width = avail_options.max_width
+            default_measure_col = (
+                type(self)._measure_column is Table._measure_column
+                and "_measure_column" not in self.__dict__
+            )
+
+            if final_total_width < 1:
+                if default_measure_col:
+                    measurements = [Measurement(0, 0)] * len(columns)
+                else:
+                    zero_options = options.update_width(0)
+                    measurements = [
+                        _measure_column(console, zero_options, column)
+                        for column in columns
+                    ]
+            elif collapsed_widths is None or collapsed_ranges is None:
+                if final_total_width == available_width:
+                    measurements = initial_ranges
+                elif final_total_width > available_width or not default_measure_col:
+                    final_options = options.update_width(final_total_width)
+                    measurements = [
+                        _measure_column(console, final_options, column)
+                        for column in columns
+                    ]
+                else:
+                    from .console import Console
+
+                    default_fast_env = (
+                        type(self)._get_cells is Table._get_cells
+                        and "_get_cells" not in self.__dict__
+                        and min(self.padding) >= 0
+                        and type(console).render_str is Console.render_str
+                        and "render_str" not in console.__dict__
+                    )
+                    final_options_lazy: "ConsoleOptions | None" = None
+                    measurements = []
+                    append_measurement = measurements.append
+                    for column, init_r in zip(columns, initial_ranges):
+                        if (
+                            init_r.maximum <= final_total_width
+                            and init_r.minimum <= final_total_width
+                            and (
+                                column.width is not None
+                                or (
+                                    default_fast_env
+                                    and type(column) is Column
+                                    and self._is_plain_text_column(column)
+                                )
+                            )
+                        ):
+                            append_measurement(init_r)
+                        else:
+                            if final_options_lazy is None:
+                                final_options_lazy = options.update_width(
+                                    final_total_width
+                                )
+                            append_measurement(
+                                _measure_column(console, final_options_lazy, column)
+                            )
+            else:
+                upper_known = final_total_width <= available_width
+                final_options_lazy = None
+                measurements = []
+                append_measurement = measurements.append
+                for column, init_r, coll_w, coll_r in zip(
+                    columns, initial_ranges, collapsed_widths, collapsed_ranges
+                ):
+                    eff_w = max(0, coll_w)
+                    if eff_w == final_total_width:
+                        append_measurement(coll_r)
+                    elif eff_w > final_total_width:
+                        if final_total_width == available_width:
+                            append_measurement(init_r)
+                        else:
+                            if final_options_lazy is None:
+                                final_options_lazy = options.update_width(
+                                    final_total_width
+                                )
+                            append_measurement(
+                                _measure_column(console, final_options_lazy, column)
+                            )
+                    elif eff_w == 0:
+                        if upper_known and init_r == coll_r:
+                            append_measurement(coll_r)
+                        elif final_total_width == available_width:
+                            append_measurement(init_r)
+                        else:
+                            if final_options_lazy is None:
+                                final_options_lazy = options.update_width(
+                                    final_total_width
+                                )
+                            append_measurement(
+                                _measure_column(console, final_options_lazy, column)
+                            )
+                    else:
+                        min_hit = coll_r.minimum == eff_w and (
+                            not upper_known or coll_r.minimum < init_r.minimum
+                        )
+                        max_hit = coll_r.maximum == eff_w and (
+                            not upper_known or coll_r.maximum < init_r.maximum
+                        )
+                        if min_hit or max_hit:
+                            probe_w = eff_w + 1
+                            probe = (
+                                init_r
+                                if probe_w == available_width
+                                else _measure_column(
+                                    console, options.update_width(probe_w), column
+                                )
+                            )
+                            min_clamped = min_hit and probe.minimum > coll_r.minimum
+                            max_clamped = max_hit and probe.maximum > coll_r.maximum
+                            if min_clamped or max_clamped:
+                                if probe_w == final_total_width:
+                                    full_r = probe
+                                elif final_total_width == available_width:
+                                    full_r = init_r
+                                else:
+                                    if final_options_lazy is None:
+                                        final_options_lazy = options.update_width(
+                                            final_total_width
+                                        )
+                                    full_r = _measure_column(
+                                        console, final_options_lazy, column
+                                    )
+                                if min_clamped and max_clamped:
+                                    append_measurement(full_r)
+                                else:
+                                    append_measurement(
+                                        Measurement(
+                                            (
+                                                full_r.minimum
+                                                if min_clamped
+                                                else coll_r.minimum
+                                            ),
+                                            (
+                                                full_r.maximum
+                                                if max_clamped
+                                                else coll_r.maximum
+                                            ),
+                                        )
+                                    )
+                            else:
+                                append_measurement(coll_r)
+                        else:
+                            append_measurement(coll_r)
+
         minimum_width = (
             sum(measurement.minimum for measurement in measurements) + extra_width
         )
@@ -537,16 +712,21 @@ class Table(JupyterMixin):
                 justify=self.caption_justify,
             )
 
-    def _calculate_column_widths(
+    def _calculate_column_widths_info(
         self, console: "Console", options: "ConsoleOptions"
-    ) -> list[int]:
-        """Calculate the widths of each column, including padding, not including borders."""
+    ) -> tuple[
+        list[int],
+        list[Measurement],
+        list[int] | None,
+        list[Measurement] | None,
+    ]:
+        """Calculate column widths along with initial and optional collapsed measurements."""
         max_width = options.max_width
         columns = self.columns
-        width_ranges = [
+        initial_ranges = [
             self._measure_column(console, options, column) for column in columns
         ]
-        widths = [_range.maximum or 1 for _range in width_ranges]
+        widths = [_range.maximum or 1 for _range in initial_ranges]
 
         get_padding_width = self._get_padding_width
         extra_width = self._extra_width
@@ -560,7 +740,7 @@ class Table(JupyterMixin):
                 ]
                 fixed_widths = [
                     0 if is_flexible else _range.maximum
-                    for _range, is_flexible in zip(width_ranges, flexible_columns)
+                    for _range, is_flexible in zip(initial_ranges, flexible_columns)
                 ]
                 flex_minimum = [
                     (column.width or 1) + get_padding_width(column._index)
@@ -575,6 +755,8 @@ class Table(JupyterMixin):
                         widths[index] = fixed_widths[index] + next(iter_flex_widths)
         table_width = sum(widths)
 
+        collapsed_widths: list[int] | None = None
+        collapsed_ranges: list[Measurement] | None = None
         if table_width > max_width:
             widths = self._collapse_widths(
                 widths,
@@ -586,13 +768,13 @@ class Table(JupyterMixin):
             if table_width > max_width:
                 excess_width = table_width - max_width
                 widths = ratio_reduce(excess_width, [1] * len(widths), widths, widths)
-                table_width = sum(widths)
 
-            width_ranges = [
+            collapsed_widths = widths
+            collapsed_ranges = [
                 self._measure_column(console, options.update_width(width), column)
-                for width, column in zip(widths, columns)
+                for width, column in zip(collapsed_widths, columns)
             ]
-            widths = [_range.maximum or 0 for _range in width_ranges]
+            widths = [_range.maximum or 0 for _range in collapsed_ranges]
             table_width = sum(widths)
 
         if (table_width < max_width and self.expand) or (
@@ -608,7 +790,13 @@ class Table(JupyterMixin):
                 pad_widths = ratio_distribute(_max_width - table_width, ratios)
                 widths = [_width + pad for _width, pad in zip(widths, pad_widths)]
 
-        return widths
+        return widths, initial_ranges, collapsed_widths, collapsed_ranges
+
+    def _calculate_column_widths(
+        self, console: "Console", options: "ConsoleOptions"
+    ) -> list[int]:
+        """Calculate the widths of each column, including padding, not including borders."""
+        return self._calculate_column_widths_info(console, options)[0]
 
     @classmethod
     def _collapse_widths(

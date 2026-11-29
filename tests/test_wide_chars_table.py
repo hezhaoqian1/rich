@@ -2337,3 +2337,343 @@ def test_table_ascii_measure_avoids_options_update_width_overhead(
     widths = table._calculate_column_widths(console, opts)
     assert widths == [4, 10, 28]
     assert update_calls == 0
+
+
+def test_table_rich_measure_expand_ratio_preserves_unclamped_width() -> None:
+    """Table(expand=True) with column ratio preserves true content width instead of clamping to ratio share."""
+    # 1. t1: unequal ratio=1,3 at w=40 -> main Measurement(29, 29), Panel.fit(t1) -> 33
+    t1_fast = Table(box=box.SQUARE, expand=True)
+    t1_slow = _SlowPathTable(box=box.SQUARE, expand=True)
+    for tbl in (t1_fast, t1_slow):
+        tbl.add_column("A", ratio=1)
+        tbl.add_column("B", ratio=3)
+        tbl.add_row("A" * 20, "BB")
+
+    t1_m, t1_lines = _assert_fast_matches_slow_measure_and_render(t1_fast, t1_slow, 40)
+    assert t1_m == Measurement(29, 29)
+    assert t1_lines and all(cell_len(line) == 40 for line in t1_lines)
+
+    panel_con = _make_console(40)
+    panel = Panel.fit(t1_fast, box=box.SQUARE)
+    assert Measurement.get(panel_con, panel_con.options, panel) == Measurement(33, 33)
+    panel_con.print(panel)
+    panel_lines = panel_con.export_text(styles=False).splitlines()
+    assert panel_lines and all(cell_len(line) == 33 for line in panel_lines)
+
+    # 2. Equal ratio=1,1 (t_eq1 & t_eq2): symmetric Measurement(33, 33), not shrunk to 26/25
+    for row in (("A" * 24, "BB"), ("BB", "B" * 24)):
+        eq_fast = Table(box=box.SQUARE, expand=True)
+        eq_slow = _SlowPathTable(box=box.SQUARE, expand=True)
+        for tbl in (eq_fast, eq_slow):
+            tbl.add_column("A", ratio=1)
+            tbl.add_column("B", ratio=1)
+            tbl.add_row(*row)
+        eq_m, eq_lines = _assert_fast_matches_slow_measure_and_render(
+            eq_fast, eq_slow, 40
+        )
+        assert eq_m == Measurement(33, 33)
+        assert eq_lines and all(cell_len(line) == 40 for line in eq_lines)
+
+    # 3. CJK + emoji with ratio=1,3 inside Panel.fit and nested outer Table
+    def _populate_cjk_ratio(tbl: Table) -> None:
+        tbl.add_column("节点", ratio=1)
+        tbl.add_column("状态", ratio=3)
+        tbl.add_row("北京生产集群主力节点🚀", "正常 👍🏽")
+
+    # col0=(24, 24), col1=(6, 9) (space-separated "正常"+"👍🏽"), borders=3 -> Measurement(33, 36)
+    cjk_fast = Table(box=box.SQUARE, expand=True)
+    cjk_slow = _SlowPathTable(box=box.SQUARE, expand=True)
+    _populate_cjk_ratio(cjk_fast)
+    _populate_cjk_ratio(cjk_slow)
+    cjk_m, cjk_lines = _assert_fast_matches_slow_measure_and_render(
+        cjk_fast, cjk_slow, 44
+    )
+    assert cjk_m == Measurement(33, 36)
+    assert cjk_lines and all(cell_len(line) == 44 for line in cjk_lines)
+
+    cjk_panel_con = _make_console(44)
+    cjk_panel_inner = Table(box=box.SQUARE, expand=True)
+    _populate_cjk_ratio(cjk_panel_inner)
+    cjk_panel = Panel.fit(cjk_panel_inner, box=box.SQUARE)
+    assert Measurement.get(
+        cjk_panel_con, cjk_panel_con.options, cjk_panel
+    ) == Measurement(40, 40)
+    cjk_panel_con.print(cjk_panel)
+    cjk_panel_lines = cjk_panel_con.export_text(styles=False).splitlines()
+    assert cjk_panel_lines and all(cell_len(line) == 40 for line in cjk_panel_lines)
+    assert all(not line.startswith(DANGLING_PREFIXES) for line in cjk_panel_lines)
+
+    outer_fast = Table(box=box.SQUARE)
+    outer_slow = _SlowPathTable(box=box.SQUARE)
+    for is_slow, outer in ((False, outer_fast), (True, outer_slow)):
+        inner_tbl: Table = (
+            _SlowPathTable(box=box.SQUARE, expand=True)
+            if is_slow
+            else Table(box=box.SQUARE, expand=True)
+        )
+        _populate_cjk_ratio(inner_tbl)
+        outer.add_column("区域")
+        outer.add_column("详情")
+        outer.add_row("华北", inner_tbl)
+    # outer col0=(6, 6), outer col1=(33+2, 36+2)=(35, 38), outer borders=3 -> Measurement(44, 47)
+    outer_m, outer_lines = _assert_fast_matches_slow_measure_and_render(
+        outer_fast, outer_slow, 52
+    )
+    assert outer_m == Measurement(44, 47)
+    assert outer_lines and all(cell_len(line) == 47 for line in outer_lines)
+
+    # 4. CJK + Pretty with expand=True and ratio=1,3 across w=40..70 maintains fast-vs-slow parity
+    data = {"键甲": "值甲", "键乙": "值乙"}
+    for width in (40, 46, 50, 54, 58, 62, 66, 70):
+        pf = Table(box=box.SQUARE, expand=True)
+        ps = _SlowPathTable(box=box.SQUARE, expand=True)
+        for tbl in (pf, ps):
+            tbl.add_column("节点名称说明", ratio=1)
+            tbl.add_column("配置详情", ratio=3)
+            tbl.add_row("北京生产集群主力节点", Pretty(data))
+        pm, plines = _assert_fast_matches_slow_measure_and_render(pf, ps, width)
+        assert pm == Measurement(min(59, width), min(59, width))
+        assert plines and all(cell_len(line) == width for line in plines)
+
+
+def test_table_rich_measure_collapsed_preserves_true_minimum_and_table_width() -> None:
+    """Collapsed Table.__rich_measure__ preserves true word minimum without artificial column clamping."""
+    # 1. t2: plain collapsed table at w=40 -> raw (28, 58), clamped (28, 40)
+    t2_fast = Table(box=box.SQUARE)
+    t2_slow = _SlowPathTable(box=box.SQUARE)
+    for tbl in (t2_fast, t2_slow):
+        tbl.add_column("A")
+        tbl.add_column("B")
+        tbl.add_row("Supercalifragilistic", "a b c d e f g h i j k l m n o p")
+
+    con40 = _make_console(40)
+    assert t2_fast.__rich_measure__(con40, con40.options) == Measurement(28, 58)
+    t2_m, t2_lines = _assert_fast_matches_slow_measure_and_render(t2_fast, t2_slow, 40)
+    assert t2_m == Measurement(28, 40)
+    assert t2_lines and all(cell_len(line) == 40 for line in t2_lines)
+
+    # 2. t3: collapsed table at w=15 -> raw (15, 24), clamped (15, 15)
+    t3_fast = Table(box=box.SQUARE)
+    t3_slow = _SlowPathTable(box=box.SQUARE)
+    for tbl in (t3_fast, t3_slow):
+        tbl.add_column("A")
+        tbl.add_column("B")
+        tbl.add_row("Hello World", "Foo Bar")
+
+    con15 = _make_console(15)
+    assert t3_fast.__rich_measure__(con15, con15.options) == Measurement(15, 24)
+    t3_m, t3_lines = _assert_fast_matches_slow_measure_and_render(t3_fast, t3_slow, 15)
+    assert t3_m == Measurement(15, 15)
+    assert t3_lines and all(cell_len(line) == 15 for line in t3_lines)
+
+    # 3. CJK + emoji mixed collapsed minimum (col0 unbreakable CJK=20+2=22, col1 min word=2+2=4, borders=3 -> 29)
+    cjk_fast = Table(box=box.SQUARE)
+    cjk_slow = _SlowPathTable(box=box.SQUARE)
+    for tbl in (cjk_fast, cjk_slow):
+        tbl.add_column("名")
+        tbl.add_column("项")
+        tbl.add_row("北京生产集群主力节点", "中 文 测 试 表 格 对 齐 🚀 👍🏽 🇺🇸")
+
+    cjk_m, cjk_lines = _assert_fast_matches_slow_measure_and_render(
+        cjk_fast, cjk_slow, 36
+    )
+    assert cjk_m == Measurement(29, 36)
+    assert cjk_lines and all(cell_len(line) == 36 for line in cjk_lines)
+
+    # 4. Table(width=W) collapsed minimum (both plain and with column ratio)
+    tw_fast = Table(box=box.SQUARE, width=32)
+    tw_slow = _SlowPathTable(box=box.SQUARE, width=32)
+    for tbl in (tw_fast, tw_slow):
+        tbl.add_column("A")
+        tbl.add_column("B")
+        tbl.add_row("Supercalifragilistic", "a b c d e f g h i j k l m n o p")
+
+    tw_m, tw_lines = _assert_fast_matches_slow_measure_and_render(tw_fast, tw_slow, 50)
+    assert tw_m == Measurement(28, 32)
+    assert tw_lines and all(cell_len(line) == 32 for line in tw_lines)
+
+    twr_fast = Table(box=box.SQUARE, width=40)
+    twr_slow = _SlowPathTable(box=box.SQUARE, width=40)
+    for tbl in (twr_fast, twr_slow):
+        tbl.add_column("A", ratio=1)
+        tbl.add_column("B", ratio=3)
+        tbl.add_row("A" * 20, "BB")
+
+    twr_m, twr_lines = _assert_fast_matches_slow_measure_and_render(
+        twr_fast, twr_slow, 50
+    )
+    assert twr_m == Measurement(29, 40)
+    assert twr_lines and all(cell_len(line) == 40 for line in twr_lines)
+
+    # 5. Negative padding (fixed & flexible columns, collapsed & non-collapsed) maintains parity
+    for pad in ((0, -3), (-1, -2)):
+        for width in (8, 30):
+            nf = Table(box=box.SQUARE, padding=pad)
+            ns = _SlowPathTable(box=box.SQUARE, padding=pad)
+            for tbl in (nf, ns):
+                tbl.add_column("A", width=2)
+                tbl.add_column("B")
+                tbl.add_row("hi", "hello world")
+            _assert_fast_matches_slow_measure_and_render(nf, ns, width)
+
+    # 6. available_width == 0 with ratio+expand (final_total_width > available_width) still probes zero-collapsed columns
+    za_fast = Table(box=box.SQUARE, width=0, expand=True, padding=(1, 1))
+    za_slow = _SlowPathTable(box=box.SQUARE, width=0, expand=True, padding=(1, 1))
+    for tbl in (za_fast, za_slow):
+        tbl.add_column("A", width=12, ratio=1)
+        tbl.add_column("B", width=6, ratio=2)
+        tbl.add_row("hello", "world")
+    za_con = _make_console(20)
+    assert za_fast.__rich_measure__(za_con, za_con.options) == Measurement(9, 0)
+    _assert_fast_matches_slow_measure_and_render(za_fast, za_slow, 20)
+
+
+def test_table_rich_measure_honors_calculate_column_widths_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Subclass and instance overrides of _calculate_column_widths are still invoked by __rich_measure__."""
+
+    class _CustomWidthsTable(Table):
+        def __init__(self, custom_widths: list[int]) -> None:
+            super().__init__(box=box.SQUARE)
+            self._custom_widths = custom_widths
+            self.calc_calls = 0
+
+        def _calculate_column_widths(
+            self, console: Console, options: ConsoleOptions
+        ) -> list[int]:
+            self.calc_calls += 1
+            return list(self._custom_widths)
+
+    con = _make_console(50)
+    sub = _CustomWidthsTable([4, 4])
+    sub.add_column("A")
+    sub.add_column("B")
+    sub.add_row("1234567890", "abcdefghij")
+
+    sub_m = sub.__rich_measure__(con, con.options)
+    assert sub.calc_calls == 1
+    # sum([4, 4]) = 8 -> each column measured at 8 -> (8, 8) + (8, 8) + 3 borders = (19, 19)
+    assert sub_m == Measurement(19, 19)
+
+    inst = Table(box=box.SQUARE)
+    inst.add_column("A")
+    inst.add_column("B")
+    inst.add_row("1234567890", "abcdefghij")
+    inst_calls = 0
+
+    def _custom_calc(console: Console, options: ConsoleOptions) -> list[int]:
+        nonlocal inst_calls
+        inst_calls += 1
+        return [5, 5]
+
+    monkeypatch.setattr(inst, "_calculate_column_widths", _custom_calc)
+    assert "_calculate_column_widths" in inst.__dict__
+    inst_m = inst.__rich_measure__(con, con.options)
+    assert inst_calls == 1
+    # sum([5, 5]) = 10 -> each column measured at 10 -> (10, 10) + (10, 10) + 3 borders = (23, 23)
+    assert inst_m == Measurement(23, 23)
+
+
+def test_table_rich_measure_width_dependent_uncollapsed_zero_collapse_and_mixed_column() -> (
+    None
+):
+    """Uncollapsed width-dependent cells, zero-collapsed nested tables, mixed Pretty+text, and _measure_column overrides."""
+    # 1. Uncollapsed Pretty(margin=10): re-measures at final_total_width (32) -> wraps to 11 (+2 borders = 13)
+    data_ascii = {"a": 1, "b": 2, "c": 3, "d": 4}
+    pm_fast = Table(box=box.SQUARE, padding=(0, 0), show_header=False)
+    pm_slow = _SlowPathTable(box=box.SQUARE, padding=(0, 0), show_header=False)
+    for tbl in (pm_fast, pm_slow):
+        tbl.add_column()
+        tbl.add_row(Pretty(data_ascii, margin=10))
+    pm_m, _ = _assert_fast_matches_slow_measure_and_render(pm_fast, pm_slow, 60)
+    assert pm_m == Measurement(13, 13)
+
+    panel_con = _make_console(60)
+    panel = Panel.fit(pm_fast, box=box.SQUARE)
+    assert Measurement.get(panel_con, panel_con.options, panel) == Measurement(17, 17)
+    panel_con.print(panel)
+    panel_lines = panel_con.export_text(styles=False).splitlines()
+    assert panel_lines and all(cell_len(line) == 17 for line in panel_lines)
+
+    # 2. Uncollapsed nested borderless table with leading empty col re-measures at final_total_width
+    def _make_leading_empty_nested(is_slow: bool) -> Table:
+        inner = (
+            _SlowPathTable(box=None, padding=0, show_header=False)
+            if is_slow
+            else Table(box=None, padding=0, show_header=False)
+        )
+        inner.add_column()
+        inner.add_column()
+        inner.add_row("", "hello")
+        return inner
+
+    ec_fast = Table(box=box.SQUARE, padding=(0, 0), show_header=False)
+    ec_slow = _SlowPathTable(box=box.SQUARE, padding=(0, 0), show_header=False)
+    ec_fast.add_column()
+    ec_fast.add_row(_make_leading_empty_nested(False))
+    ec_slow.add_column()
+    ec_slow.add_row(_make_leading_empty_nested(True))
+    ec_m, _ = _assert_fast_matches_slow_measure_and_render(ec_fast, ec_slow, 40)
+    assert ec_m == Measurement(6, 6)
+
+    # 3. Collapsed eff_w == 0 column containing nested table that returns (0, 0) at w=1 must not drop col 1
+    zc_fast = Table(box=box.SQUARE, padding=(0, 0), show_header=False)
+    zc_slow = _SlowPathTable(box=box.SQUARE, padding=(0, 0), show_header=False)
+    for is_slow, tbl in ((False, zc_fast), (True, zc_slow)):
+        tbl.add_column(no_wrap=True)
+        tbl.add_column(no_wrap=False)
+        tbl.add_row("a b c d e f g h i j", _make_leading_empty_nested(is_slow))
+    con22 = _make_console(22)
+    assert zc_fast.__rich_measure__(con22, con22.options) == Measurement(9, 27)
+    zc_m, _ = _assert_fast_matches_slow_measure_and_render(zc_fast, zc_slow, 22)
+    assert zc_m == Measurement(9, 22)
+
+    # 4. Mixed Pretty + wrappable text in same collapsed column preserves monotonic minimum without bloat
+    data_cjk = {"键甲": "值甲", "键乙": "值乙"}
+    mix_fast = Table(box=box.SQUARE)
+    mix_slow = _SlowPathTable(box=box.SQUARE)
+    for tbl in (mix_fast, mix_slow):
+        tbl.add_column("节点名称说明")
+        tbl.add_column("配置详情")
+        tbl.add_row("北京生产集群主力节点", Pretty(data_cjk))
+        tbl.add_row("短", "a b c d e f g h i j k l m n o")
+    for width, expected_m in (
+        (50, Measurement(46, 50)),
+        (52, Measurement(46, 52)),
+        (54, Measurement(46, 54)),
+        (56, Measurement(46, 56)),
+        (58, Measurement(46, 56)),
+        (60, Measurement(59, 59)),
+    ):
+        got_m, _ = _assert_fast_matches_slow_measure_and_render(
+            mix_fast, mix_slow, width
+        )
+        assert got_m == expected_m
+
+    # 5. Subclass overriding _measure_column is honored both at final_total_width < 1 and uncollapsed
+    class _CustomMeasureColumnTable(Table):
+        def __init__(self, *, width: int | None = None) -> None:
+            super().__init__(box=box.SQUARE, padding=(0, 0), width=width)
+            self.seen_widths: list[int] = []
+
+        def _measure_column(
+            self, console: Console, options: ConsoleOptions, column: Column
+        ) -> Measurement:
+            self.seen_widths.append(options.max_width)
+            if options.max_width == 0:
+                return Measurement(1, 1)
+            return Measurement(min(options.max_width, 7), min(options.max_width, 7))
+
+    con20 = _make_console(20)
+    cmc_zero = _CustomMeasureColumnTable(width=0)
+    cmc_zero.add_column("A")
+    cmc_zero.add_row("x")
+    assert cmc_zero.__rich_measure__(con20, con20.options) == Measurement(3, 0)
+    assert 0 in cmc_zero.seen_widths
+
+    cmc_uncoll = _CustomMeasureColumnTable()
+    cmc_uncoll.add_column("A")
+    cmc_uncoll.add_row("x")
+    assert cmc_uncoll.__rich_measure__(con20, con20.options) == Measurement(9, 9)
+    assert cmc_uncoll.seen_widths == [18, 7]
