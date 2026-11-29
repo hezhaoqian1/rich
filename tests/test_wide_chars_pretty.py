@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import io
 import time
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
+import attr
 import pytest
 
 from rich import box
@@ -447,14 +450,14 @@ def test_pretty_repr_cjk_fullwidth_punctuation_and_emoji_wrap_boundaries() -> No
         == 17
     )
 
-    # Nested CJK list where non-last inner line renders "    ['你好', '世界']," (21 cells).
-    # Counting unstripped suffix ", " (2 cells instead of 1) would mismeasure it as 22.
+    # Nested CJK list where inner line budgets "    ['你好', '世界']" (20) + ", " (2) = 22
+    # (matching main's uniform suffix budgeting; rendered line is 21 cells).
     nested = [["你好", "世界"], ["🚀"]]
-    nested_fit = pretty_repr(nested, max_width=21)
+    nested_fit = pretty_repr(nested, max_width=22)
     assert nested_fit == "[\n    ['你好', '世界'],\n    ['🚀']\n]"
     assert max(cell_len(line) for line in nested_fit.split("\n")) == 21
 
-    nested_wrapped = pretty_repr(nested, max_width=20)
+    nested_wrapped = pretty_repr(nested, max_width=21)
     assert nested_wrapped == (
         "[\n    [\n        '你好',\n        '世界'\n    ],\n    ['🚀']\n]"
     )
@@ -468,8 +471,7 @@ def test_pretty_repr_cjk_fullwidth_punctuation_and_emoji_wrap_boundaries() -> No
 
 def test_line_check_length_does_not_shift_tab_stops_with_suffix() -> None:
     """Suffix is accounted for AFTER node tokens so tab stops inside node are never shifted."""
-    # Rendered non-last line: "    [a\tb],"
-    #    (4) + [(5) + a(6) + \t(->8) + b(9) + ](10) + ,(11) = 11 cells.
+    # Non-last line:    (4) + [(5) + a(6) + \t(->8) + b(9) + ](10) + ", "(12) = 12 cells.
     # (Buggy code added len(", ")=2 before node: 6->[(7)->a(8)->\t(16!)->b](18)!)
     line_non_last = _Line(
         whitespace="    ",
@@ -477,24 +479,23 @@ def test_line_check_length_does_not_shift_tab_stops_with_suffix() -> None:
         suffix=", ",
         last=False,
     )
-    assert line_non_last.check_length(11) is True
-    assert line_non_last.check_length(10) is False
+    assert line_non_last.check_length(12) is True
+    assert line_non_last.check_length(11) is False
 
-    # Rendered last line: "    [a\tb]" (suffix omitted when last=True) -> 10 cells.
+    # Last line uses the same suffix budget (12 cells) for symmetric sibling expansion.
     line_last = _Line(
         whitespace="    ",
         node=traverse([_RawRepr("a\tb")]),
         suffix=", ",
         last=True,
     )
-    assert line_last.check_length(10) is True
-    assert line_last.check_length(9) is False
+    assert line_last.check_length(12) is True
+    assert line_last.check_length(11) is False
 
 
 def test_line_check_length_reverse_tab_shift_prevents_under_measurement() -> None:
     """Adding suffix before node would jump past tab stop 8 and under-measure the line."""
-    # Rendered non-last line: "    [abc\td],"
-    #    (4) + [(5) + abc(8) + \t(->16) + d(17) + ](18) + ,(19) = 19 cells.
+    #    (4) + [(5) + abc(8) + \t(->16) + d(17) + ](18) + ", "(20) = 20 cells.
     # (If +2 shifted start_length to 6: 6->[(7)->abc(10)->\t(16)->d](18) -> WRONG 18!)
     line = _Line(
         whitespace="    ",
@@ -503,52 +504,55 @@ def test_line_check_length_reverse_tab_shift_prevents_under_measurement() -> Non
         last=False,
     )
     assert line.check_length(18) is False
-    assert line.check_length(19) is True
+    assert line.check_length(19) is False
+    assert line.check_length(20) is True
 
-    # End-to-end pretty_repr: at max_width=18, inner [abc\td] MUST expand; at 19 it fits.
+    # End-to-end pretty_repr: at max_width=19, inner [abc\td] MUST expand; at 20 it fits.
     outer = [[_RawRepr("abc\td")], "force_outer_expansion_text"]
-    assert "    [abc\td]," not in pretty_repr(outer, max_width=18)
-    assert "    [abc\td]," in pretty_repr(outer, max_width=19)
+    assert "    [abc\td]," not in pretty_repr(outer, max_width=19)
+    assert "    [abc\td]," in pretty_repr(outer, max_width=20)
 
 
 def test_line_check_length_cjk_dict_with_tabbed_nested_list() -> None:
     """CJK dict entry containing a tabbed list wraps at exact cell boundary without +2 shift."""
-    # Expanded dict entry line (non-last): "    '键a': [中\t文],"
-    #    (4) + '键a'(5->9) + ": "(2->11) + [(1->12) + 中(2->14) + \t(->16) + 文(2->18) + ](1->19) + ,(1->20) = 20.
+    # Expanded dict entry line:
+    #    (4) + '键a'(5->9) + ": "(2->11) + [(1->12) + 中(2->14) + \t(->16) + 文(2->18) + ](1->19) + ", "(2->21) = 21.
     # (Old +2 shifted 中 to col 16 -> \t jumped to 24 -> width 27!)
     data = {
         "键a": [_RawRepr("中\t文")],
         "很长的第二个键名用来展开外层": 1,
     }
-    rendered_20 = pretty_repr(data, max_width=20)
-    assert "    '键a': [中\t文]," in rendered_20
+    rendered_21 = pretty_repr(data, max_width=21)
+    assert "    '键a': [中\t文]," in rendered_21
 
-    rendered_19 = pretty_repr(data, max_width=19)
-    assert "    '键a': [中\t文]," not in rendered_19
-    assert "    '键a': [" in rendered_19
+    rendered_20 = pretty_repr(data, max_width=20)
+    assert "    '键a': [中\t文]," not in rendered_20
+    assert "    '键a': [" in rendered_20
 
 
 def test_line_check_length_applies_suffix_to_last_line_of_multiline_node() -> None:
-    """For multiline nodes, suffix affects the last line's width, not the first line's."""
-    # Line 1: "    [12345" (10 cells), Line 2: "67]," (4 cells).
-    line_first_wide = _Line(
-        whitespace="    ",
-        node=traverse([_RawRepr("12345\n67")]),
-        suffix=", ",
-        last=False,
-    )
-    assert line_first_wide.check_length(10) is True
-    assert line_first_wide.check_length(9) is False
+    """For multiline nodes, suffix affects the last line's width uniformly for last=False/True."""
+    # Line 1: "    [12345" (10 cells), Line 2: "67], " (5 cells).
+    for is_last in (False, True):
+        line_first_wide = _Line(
+            whitespace="    ",
+            node=traverse([_RawRepr("12345\n67")]),
+            suffix=", ",
+            last=is_last,
+        )
+        assert line_first_wide.check_length(10) is True
+        assert line_first_wide.check_length(9) is False
 
-    # Line 1: "    [12" (7 cells), Line 2: "12345678]," (10 cells).
-    line_last_wide = _Line(
-        whitespace="    ",
-        node=traverse([_RawRepr("12\n12345678")]),
-        suffix=", ",
-        last=False,
-    )
-    assert line_last_wide.check_length(10) is True
-    assert line_last_wide.check_length(9) is False
+    # Line 1: "    [12" (7 cells), Line 2: "12345678], " (11 cells).
+    for is_last in (False, True):
+        line_last_wide = _Line(
+            whitespace="    ",
+            node=traverse([_RawRepr("12\n12345678")]),
+            suffix=", ",
+            last=is_last,
+        )
+        assert line_last_wide.check_length(11) is True
+        assert line_last_wide.check_length(10) is False
 
 
 # ---------------------------------------------------------------------------
@@ -813,14 +817,19 @@ def test_node_check_length_long_line_compression_exactness() -> None:
 def test_line_check_length_without_node_and_negative_max_length() -> None:
     """_Line.check_length handles header/footer lines (node=None) and negative limits safely."""
     header_line = _Line(whitespace="    ", text="你好", suffix=", ", last=False)
-    # "    你好," -> 4 + 4 + 1 = 9 cells
-    assert header_line.check_length(9) is True
-    assert header_line.check_length(8) is False
+    # "    你好, " -> 4 + 4 + 2 = 10 cells
+    assert header_line.check_length(10) is True
+    assert header_line.check_length(9) is False
 
     closing_line = _Line(whitespace="    ", text="}", suffix=", ", last=True)
+    # "    }, " -> 4 + 1 + 2 = 7 cells (uniform suffix budgeting regardless of last)
+    assert closing_line.check_length(7) is True
+    assert closing_line.check_length(6) is False
+
+    root_closing_line = _Line(whitespace="    ", text="}", suffix="", last=True)
     # "    }" -> 5 cells
-    assert closing_line.check_length(5) is True
-    assert closing_line.check_length(4) is False
+    assert root_closing_line.check_length(5) is True
+    assert root_closing_line.check_length(4) is False
 
     assert Node(value_repr="").check_length(0, -1) is False
     assert Node(value_repr="a").check_length(0, -1) is False
@@ -1299,3 +1308,354 @@ def test_narrow_base_zwj_linear_scaling_on_repeated_tokens() -> None:
     assert _check_tokens_length(tokens + ["\u2640\ufe0f"], 0, 1) is False
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.5
+
+
+# ---------------------------------------------------------------------------
+# 10. Audit Issue #1: main-parity suffix budgeting & symmetric sibling expansion
+# ---------------------------------------------------------------------------
+
+
+class _AsciiPointPair(NamedTuple):
+    left: tuple[int, int, int]
+    right: tuple[int, int, int]
+
+
+class _AsciiSingleNamedTuple(NamedTuple):
+    items: list[int]
+
+
+@dataclass
+class _AsciiRecord:
+    name: str
+    values: list[int]
+    meta: dict[str, int]
+
+
+@attr.define
+class _AsciiAttrsRecord:
+    first: list[int]
+    second: list[int]
+    hidden: int = attr.field(default=0, repr=False)
+
+
+@rich_repr_auto(angular=True)
+class _AngularSiblingBox:
+    def __init__(self, first: list[int], second: list[int]) -> None:
+        self.first = first
+        self.second = second
+
+    def __rich_repr__(self) -> RichReprResult:
+        yield self.first
+        yield self.second
+
+
+def _main_ascii_pretty_repr(
+    obj: object, *, max_width: int = 80, indent_size: int = 4
+) -> str:
+    """Exact pure-ASCII layout oracle matching main's _Line.check_length budgeting."""
+    root = traverse(obj)
+    lines = [_Line(node=root, is_root=True)]
+    line_no = 0
+    while line_no < len(lines):
+        line = lines[line_no]
+        if line.expandable and not line.expanded:
+            assert line.node is not None
+            total = len(line.whitespace) + cell_len(line.text) + cell_len(line.suffix)
+            fits = True
+            for token in line.node.iter_tokens():
+                total += cell_len(token)
+                if total > max_width:
+                    fits = False
+                    break
+            if not fits:
+                lines[line_no : line_no + 1] = line.expand(indent_size)
+        line_no += 1
+    return "\n".join(str(line) for line in lines)
+
+
+def test_symmetric_sibling_expansion_lists_and_default_width() -> None:
+    """Identical-width siblings expand symmetrically and match main wrap thresholds."""
+    matrix = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+    expected_expanded = (
+        "[\n"
+        "    [\n"
+        "        1,\n"
+        "        2,\n"
+        "        3\n"
+        "    ],\n"
+        "    [\n"
+        "        4,\n"
+        "        5,\n"
+        "        6\n"
+        "    ],\n"
+        "    [\n"
+        "        7,\n"
+        "        8,\n"
+        "        9\n"
+        "    ]\n"
+        "]"
+    )
+    expected_collapsed = "[\n    [1, 2, 3],\n    [4, 5, 6],\n    [7, 8, 9]\n]"
+
+    # Inner budget: 4 (indent) + 9 ("[1, 2, 3]") + 2 (", ") = 15 for ALL 3 siblings.
+    assert pretty_repr(matrix, max_width=13) == expected_expanded
+    assert pretty_repr(matrix, max_width=14) == expected_expanded
+    assert pretty_repr(matrix, max_width=15) == expected_collapsed
+
+    # Default max_width=80: inner budget = 4 + 76 + 2 = 82 for BOTH siblings.
+    long_pair = [["a" * 72], ["b" * 72]]
+    expected_pair_expanded = (
+        "[\n"
+        "    [\n"
+        f"        '{'a' * 72}'\n"
+        "    ],\n"
+        "    [\n"
+        f"        '{'b' * 72}'\n"
+        "    ]\n"
+        "]"
+    )
+    expected_pair_collapsed = "[\n" f"    ['{'a' * 72}'],\n" f"    ['{'b' * 72}']\n" "]"
+    assert pretty_repr(long_pair, max_width=80) == expected_pair_expanded
+    assert pretty_repr(long_pair, max_width=81) == expected_pair_expanded
+    assert pretty_repr(long_pair, max_width=82) == expected_pair_collapsed
+
+
+def test_pure_ascii_differential_parity_with_main_across_widths() -> None:
+    """Zero diffs vs main across pure-ASCII nested containers and widths 1..60."""
+    corpus: list[object] = [
+        [[1, 2, 3], [4, 5, 6], [7, 8, 9]],
+        [[[1, 2], [3, 4]], [[5, 6], [7, 8]]],
+        {"a": {"x": 1, "y": 2}, "b": {"x": 3, "y": 4}},
+        {"first": [1, 2, 3], "second": [4, 5, 6], "third": [7, 8, 9]},
+        ((1, 2, 3), (4, 5, 6), (7, 8, 9)),
+        ([1, 2, 3],),
+        ((1,), (2,), (3,)),
+        _AsciiPointPair(left=(1, 2, 3), right=(4, 5, 6)),
+        _AsciiSingleNamedTuple(items=[1, 2, 3]),
+        _AsciiRecord(name="alpha", values=[1, 2, 3], meta={"x": 1, "y": 2}),
+        [
+            _AsciiRecord(name="a", values=[1, 2], meta={"k": 1}),
+            _AsciiRecord(name="b", values=[3, 4], meta={"k": 2}),
+        ],
+        _AngularSiblingBox([1, 2, 3], [4, 5, 6]),
+        [{"a": 1, "b": 2}, {"c": 3, "d": 4}, {"e": 5, "f": 6}],
+        _AsciiAttrsRecord(first=[1, 2, 3], second=[4, 5, 6]),
+        [
+            _AsciiAttrsRecord(first=[1, 2], second=[3, 4]),
+            _AsciiAttrsRecord(first=[5, 6], second=[7, 8]),
+        ],
+        {1, 2, 3, 4},
+        frozenset({(1, 2), (3, 4)}),
+        deque([[1, 2, 3], [4, 5, 6]], maxlen=5),
+        defaultdict(list, {"a": [1, 2], "b": [3, 4]}),
+        Counter({"alpha": 3, "beta": 2}),
+    ]
+    for indent_size in (2, 4):
+        for width in range(1, 61):
+            for sample in corpus:
+                actual = pretty_repr(sample, max_width=width, indent_size=indent_size)
+                expected = _main_ascii_pretty_repr(
+                    sample, max_width=width, indent_size=indent_size
+                )
+                assert actual == expected, (
+                    f"Mismatch vs main for {sample!r} at width={width}, "
+                    f"indent_size={indent_size}:\nactual:\n{actual}\nexpected:\n{expected}"
+                )
+
+
+def test_suffix_counted_uniformly_after_node_preserving_tab_stops() -> None:
+    """Full suffix is yielded after node tokens so tabs are unshifted and last=True matches."""
+    # "    [a\tb]" reaches col 10 (a at col 5->6, \t->8, b->9, ]->10), then suffix ", " -> 12.
+    # (Pre-node +2 would shift a to col 7->8 and \t to col 16 -> wrong 18!)
+    for is_last in (False, True):
+        line_ab = _Line(
+            whitespace="    ",
+            node=traverse([_RawRepr("a\tb")]),
+            suffix=", ",
+            last=is_last,
+        )
+        assert line_ab.check_length(12) is True
+        assert line_ab.check_length(11) is False
+
+    # Reverse tab-shift case: "    [abc\td]" reaches col 18 (abc->8, \t->16, d->17, ]->18),
+    # then suffix ", " -> 20 (pre-node +2 would under-measure as 18!).
+    for is_last in (False, True):
+        line_abcd = _Line(
+            whitespace="    ",
+            node=traverse([_RawRepr("abc\td")]),
+            suffix=", ",
+            last=is_last,
+        )
+        assert line_abcd.check_length(20) is True
+        assert line_abcd.check_length(19) is False
+
+    # End-to-end symmetric tabbed siblings: both expand at 11 and stay collapsed at 12.
+    tabbed_pair = [[_RawRepr("a\tb")], [_RawRepr("c\td")]]
+    assert pretty_repr(tabbed_pair, max_width=12) == ("[\n    [a\tb],\n    [c\td]\n]")
+    assert pretty_repr(tabbed_pair, max_width=11) == (
+        "[\n    [\n        a\tb\n    ],\n    [\n        c\td\n    ]\n]"
+    )
+
+    # Custom suffixes with ANSI, CJK, and tabs are measured after node tokens cleanly.
+    ansi_suffix_line = _Line(
+        whitespace="    ",
+        node=traverse(["ab"]),
+        suffix="\x1b[31m, \x1b[0m",
+        last=True,
+    )
+    # "    ['ab']" (10) + visible ", " (2) = 12 (not 21 from raw ANSI bytes).
+    assert ansi_suffix_line.check_length(12) is True
+    assert ansi_suffix_line.check_length(11) is False
+
+    cjk_suffix_line = _Line(
+        whitespace="    ",
+        node=traverse(["ab"]),
+        suffix="， ",
+        last=True,
+    )
+    # "    ['ab']" (10) + "， " (3) = 13.
+    assert cjk_suffix_line.check_length(13) is True
+    assert cjk_suffix_line.check_length(12) is False
+
+    tab_suffix_line = _Line(
+        whitespace="    ",
+        node=traverse([_RawRepr("a\tb")]),
+        suffix="\t",
+        last=False,
+    )
+    # "    [a\tb]" (10) + "\t" (->16) = 16.
+    assert tab_suffix_line.check_length(16) is True
+    assert tab_suffix_line.check_length(15) is False
+
+
+def test_symmetric_siblings_and_measure_consistency_for_cjk_ansi_osc_zwj_cr_and_margin() -> (
+    None
+):
+    """CJK, ANSI, OSC8, ZWJ+VS16, CR, and margin keep symmetric siblings and measure parity."""
+    # Symmetric CJK siblings: inner budget = 4 + 16 + 2 = 22.
+    cjk_pair = [["你好", "世界"], ["中文", "测试"]]
+    assert pretty_repr(cjk_pair, max_width=22) == (
+        "[\n    ['你好', '世界'],\n    ['中文', '测试']\n]"
+    )
+    assert pretty_repr(cjk_pair, max_width=21) == (
+        "[\n"
+        "    [\n"
+        "        '你好',\n"
+        "        '世界'\n"
+        "    ],\n"
+        "    [\n"
+        "        '中文',\n"
+        "        '测试'\n"
+        "    ]\n"
+        "]"
+    )
+
+    # Symmetric ANSI SGR siblings: inner budget = 4 + 6 + 2 = 12.
+    ansi_pair = [
+        [_RawRepr("\x1b[32m你好\x1b[0m")],
+        [_RawRepr("\x1b[33m世界\x1b[0m")],
+    ]
+    assert pretty_repr(ansi_pair, max_width=12) == (
+        "[\n    [\x1b[32m你好\x1b[0m],\n    [\x1b[33m世界\x1b[0m]\n]"
+    )
+    assert pretty_repr(ansi_pair, max_width=11).count("\n") == 7
+
+    # Symmetric OSC 8 hyperlink siblings: inner budget = 4 + 6 + 2 = 12.
+    osc_pair = [
+        [_RawRepr("\x1b]8;;https://example.com\x1b\\点击\x1b]8;;\x1b\\")],
+        [_RawRepr("\x1b]8;;https://example.org\x1b\\打开\x1b]8;;\x1b\\")],
+    ]
+    assert pretty_repr(osc_pair, max_width=12).count("\n") == 3
+    assert pretty_repr(osc_pair, max_width=11).count("\n") == 7
+
+    # Symmetric unqualified narrow-base ZWJ+VS16 siblings: inner budget = 4 + 4 + 2 = 10.
+    zwj_pair = [
+        [_RawRepr("\U0001f575\u200d\u2640\ufe0f")],
+        [_RawRepr("\u26f9\u200d\u2642\ufe0f")],
+    ]
+    assert pretty_repr(zwj_pair, max_width=10).count("\n") == 3
+    assert pretty_repr(zwj_pair, max_width=9).count("\n") == 7
+
+    # Symmetric CR siblings (2 elements so the second sibling exercises last=True end-to-end):
+    # after \r, "你好], " has width 4 + 1 + 2 = 7 for both last=False and last=True.
+    for is_last in (False, True):
+        cr_line = _Line(
+            whitespace="    ",
+            node=traverse([_RawRepr("very_long_prefix\r你好")]),
+            suffix=", ",
+            last=is_last,
+        )
+        assert cr_line.check_length(7) is True
+        assert cr_line.check_length(6) is False
+
+    cr_pair: list[object] = [
+        [_RawRepr("very_long_prefix\r你好")],
+        [_RawRepr("another_long_prefix\r世界")],
+    ]
+    assert pretty_repr(cr_pair, max_width=7) == (
+        "[\n    [very_long_prefix\r你好],\n    [another_long_prefix\r世界]\n]"
+    )
+    assert pretty_repr(cr_pair, max_width=6).count("\n") == 7
+    assert pretty_repr(cr_pair, max_width=5).count("\n") == 7
+
+    # Symmetric multiline siblings: last line "12345678], " budgets 11 for both last=False/True.
+    multiline_pair: list[object] = [
+        [_RawRepr("12\n12345678")],
+        [_RawRepr("34\n87654321")],
+    ]
+    assert pretty_repr(multiline_pair, max_width=11) == (
+        "[\n    [12\n12345678],\n    [34\n87654321]\n]"
+    )
+    assert pretty_repr(multiline_pair, max_width=10).count("\n") == 9
+    assert pretty_repr(multiline_pair, max_width=9).count("\n") == 9
+
+    # Explicit Pretty.__rich_measure__ + margin boundary checks on symmetric siblings.
+    matrix = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+    console_15 = _make_console(width=15)
+    pretty_fit = Pretty(matrix, margin=0)
+    assert Measurement.get(console_15, console_15.options, pretty_fit) == Measurement(
+        14, 14
+    )
+    assert _rendered_line_widths(console_15, pretty_fit) == [1, 14, 14, 13, 1]
+
+    for console_width, margin in ((14, 0), (13, 0), (15, 1), (15, 2)):
+        console_tight = _make_console(width=console_width)
+        pretty_expanded = Pretty(matrix, margin=margin)
+        assert Measurement.get(
+            console_tight, console_tight.options, pretty_expanded
+        ) == Measurement(10, 10)
+        assert max(_rendered_line_widths(console_tight, pretty_expanded)) == 10
+
+    panel_margin = Panel.fit(Pretty(matrix, margin=1), box=_make_square_box())
+    console_19 = _make_console(width=19)
+    assert Measurement.get(console_19, console_19.options, panel_margin) == Measurement(
+        14, 14
+    )
+    panel_lines = _render_plain_lines(console_19, panel_margin)
+    assert all(cell_len(line) == 14 for line in panel_lines)
+
+    # Pretty.__rich_measure__ and __rich_console__ stay consistent with margin across all samples.
+    samples: list[object] = [
+        matrix,
+        [["a" * 72], ["b" * 72]],
+        cjk_pair,
+        ansi_pair,
+        osc_pair,
+        zwj_pair,
+        cr_pair,
+        multiline_pair,
+        [[_RawRepr("a\tb")], [_RawRepr("c\td")]],
+    ]
+    for width in (14, 22, 80):
+        console = _make_console(width=width)
+        for margin in (0, 4, 8):
+            for indent_guides in (False, True):
+                for sample in samples:
+                    pretty = Pretty(sample, margin=margin, indent_guides=indent_guides)
+                    measured = Measurement.get(console, console.options, pretty)
+                    widths = _rendered_line_widths(console, pretty)
+                    max_rendered = max(widths) if widths else 0
+                    assert 0 <= measured.minimum <= measured.maximum <= width
+                    assert max_rendered <= measured.maximum
+                    if measured.maximum < width:
+                        assert max_rendered == measured.maximum

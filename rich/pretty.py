@@ -1064,17 +1064,15 @@ class _Line:
         return bool(self.node is not None and self.node.children)
 
     def _iter_tokens(self) -> Iterable[str]:
-        """Generate rendered tokens for this line in output order."""
+        """Generate tokens for length checking in output order, keeping full suffix."""
         if self.whitespace:
             yield self.whitespace
         if self.text:
             yield self.text
         if self.node is not None:
             yield from self.node.iter_tokens()
-        if not self.last:
-            rendered_suffix = self.suffix.rstrip()
-            if rendered_suffix:
-                yield rendered_suffix
+        if self.suffix:
+            yield self.suffix
 
     def check_length(self, max_length: int) -> bool:
         """Check this line fits within a given number of cells."""
