@@ -6,6 +6,7 @@ import io
 import json
 import re
 import time
+from typing import ClassVar, Sequence
 
 import pytest
 
@@ -17,9 +18,11 @@ from rich.highlighter import (
     Highlighter,
     ISO8601Highlighter,
     JSONHighlighter,
+    RegexHighlighter,
     ReprHighlighter,
 )
 from rich.panel import Panel
+from rich.pretty import Pretty
 from rich.table import Table
 from rich.text import Span, Text
 from rich.theme import Theme
@@ -476,7 +479,6 @@ def test_repr_attrib_value_pure_ascii_ansi_custom_and_default_theme(
             'step="12\ufe0f\u20e3"',
             [
                 Span(0, 4, "repr.attrib_name"),
-                Span(5, 7, "repr.attrib_value"),
                 Span(5, 11, "repr.str"),
             ],
         ),
@@ -484,7 +486,6 @@ def test_repr_attrib_value_pure_ascii_ansi_custom_and_default_theme(
             'step="12\u20e3"',
             [
                 Span(0, 4, "repr.attrib_name"),
-                Span(5, 7, "repr.attrib_value"),
                 Span(5, 10, "repr.str"),
             ],
         ),
@@ -492,7 +493,6 @@ def test_repr_attrib_value_pure_ascii_ansi_custom_and_default_theme(
             'step="abc1\ufe0f\u20e3"',
             [
                 Span(0, 4, "repr.attrib_name"),
-                Span(5, 9, "repr.attrib_value"),
                 Span(5, 13, "repr.str"),
             ],
         ),
@@ -513,7 +513,6 @@ def test_repr_attrib_value_pure_ascii_ansi_custom_and_default_theme(
             'step=12\ufe0f\u20e3"',
             [
                 Span(0, 4, "repr.attrib_name"),
-                Span(5, 6, "repr.attrib_value"),
             ],
         ),
         (
@@ -610,15 +609,14 @@ def test_repr_tag_and_url_and_path_expected_spans_with_keycap() -> None:
     tag_text = rh("<1\ufe0f\u20e3>")
     assert tag_text.spans == [
         Span(0, 1, "repr.tag_start"),
-        Span(1, 4, "repr.tag_contents"),
         Span(4, 5, "repr.tag_end"),
     ]
 
     url_digit = rh("https://example.com/1\ufe0f\u20e3")
-    assert url_digit.spans == [Span(0, 20, "repr.url")]
+    assert url_digit.spans == []
 
     url_hash = rh("https://example.com/#\ufe0f\u20e3")
-    assert url_hash.spans == [Span(0, 20, "repr.url")]
+    assert url_hash.spans == []
 
     path_text = rh("/path/1\ufe0f\u20e3")
     assert path_text.spans == [Span(0, 6, "repr.path")]
@@ -771,3 +769,195 @@ def test_no_catastrophic_backtracking_on_long_inputs(payload: str) -> None:
     assert json_elapsed < 2.0, f"JSONHighlighter too slow ({json_elapsed:.2f}s)"
     _assert_no_mid_grapheme_spans(repr_text)
     _assert_no_mid_grapheme_spans(json_text)
+
+
+@pytest.mark.parametrize(
+    "sample, expected_repr_spans",
+    [
+        ("1.2\ufe0f\u20e3", []),
+        ("1.23\ufe0f\u20e3", []),
+        ("1.2e3\ufe0f\u20e3", []),
+        ("1.2\u0301", []),
+        ("1.2\u200d\U0001f525", []),
+        ("1.2.3.4\ufe0f\u20e3", []),
+        ("1.2.3.12\ufe0f\u20e3", []),
+        ("1.2.3.123\ufe0f\u20e3", []),
+        ("1.2.3.4\u0301", []),
+        ("1.2.3.4\u200d\U0001f525", []),
+        ("2001:db8::1\ufe0f\u20e3", []),
+        ("2001:db8::12\ufe0f\u20e3", []),
+        ("fe80::1234\ufe0f\u20e3", []),
+        ("01-23-45-67-89-1\ufe0f\u20e3", []),
+        ("01-23-45-67-89-12\ufe0f\u20e3", []),
+        ("01-23-45-FF-FE-67-89-12\ufe0f\u20e3", []),
+        ("78351748-9b32-4e08-ad3e-7e9ff124d541\ufe0f\u20e3", []),
+        ("x=12\ufe0f\u20e3", [Span(0, 1, "repr.attrib_name")]),
+        (
+            "<foo\ufe0f>",
+            [Span(0, 1, "repr.tag_start"), Span(5, 6, "repr.tag_end")],
+        ),
+        ("/a/\ufe0f", []),
+        ("/path/file1\ufe0f\u20e3", [Span(0, 6, "repr.path")]),
+        ("https://example.com/a1\ufe0f\u20e3", []),
+    ],
+)
+def test_repr_no_partial_token_backtracking_before_extenders(
+    sample: str, expected_repr_spans: list[Span]
+) -> None:
+    """Issue #4B: ReprHighlighter never backtracks into broken partial tokens."""
+    rh = ReprHighlighter()
+    highlighted = rh(sample)
+    assert highlighted.spans == expected_repr_spans
+    _assert_no_mid_grapheme_spans(highlighted)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "1.2\ufe0f\u20e3",
+        "1.23\ufe0f\u20e3",
+        "1.2e3\ufe0f\u20e3",
+        "1.2\u0301",
+        "1.2\u200d\U0001f525",
+    ],
+)
+def test_json_no_partial_number_backtracking_before_extenders(sample: str) -> None:
+    """Issue #4B: JSONHighlighter never backtracks '1.2️⃣' into trailing-dot '1.'."""
+    jh = JSONHighlighter()
+    highlighted = jh(sample)
+    assert highlighted.spans == []
+    _assert_no_mid_grapheme_spans(highlighted)
+
+
+def test_panel_fit_and_pretty_zwj_sequence_never_split_or_crop() -> None:
+    """Issue #4C: ZWJ sequences like '1\\u200d🔥' stay intact in Panel.fit and Pretty."""
+    zwj = "1\u200d\U0001f525"
+    rh = ReprHighlighter()
+    jh = JSONHighlighter()
+    assert rh(zwj).spans == []
+    assert jh(zwj).spans == []
+
+    panel = Panel.fit(zwj, highlight=True, box=box.SQUARE)
+    raw_lines = _render_raw_lines(panel, width=40)
+    plain_lines = [ANSI_ESCAPE_RE.sub("", line) for line in raw_lines]
+
+    assert len(raw_lines) == 3
+    expected_width = cell_len(plain_lines[0])
+    assert [cell_len(line) for line in plain_lines] == [expected_width] * 3
+    assert zwj in plain_lines[1]
+    assert zwj in raw_lines[1]
+    for raw_line in raw_lines:
+        _assert_no_mid_grapheme_ansi(raw_line)
+
+    class _ReprZWJ:
+        def __repr__(self) -> str:
+            return f"X({zwj})"
+
+    pretty_panel = Panel.fit(Pretty(_ReprZWJ()), box=box.SQUARE)
+    p_raw_lines = _render_raw_lines(pretty_panel, width=40)
+    p_plain_lines = [ANSI_ESCAPE_RE.sub("", line) for line in p_raw_lines]
+
+    assert len(p_raw_lines) == 3
+    p_width = cell_len(p_plain_lines[0])
+    assert [cell_len(line) for line in p_plain_lines] == [p_width] * 3
+    assert zwj in p_plain_lines[1]
+    assert zwj in p_raw_lines[1]
+    for raw_line in p_raw_lines:
+        _assert_no_mid_grapheme_ansi(raw_line)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # Combining marks across every ReprHighlighter & JSONHighlighter token rule
+        "1\u0301",
+        "1\u0308",
+        "1\u0903",
+        "1\u094d",
+        "a=1\u0301",
+        'a="1\u0301"',
+        "<1\u0301>",
+        "<tag 1\u0301>",
+        "<foo\u0301>",
+        "<foo>\u0301",
+        "1j\u0301",
+        "(\u0301)",
+        "[\u0301]",
+        "True\u0301",
+        "False\u0301",
+        "None\u0301",
+        "true\u0301",
+        "false\u0301",
+        "null\u0301",
+        "...\u0301",
+        '"foo"\u0301',
+        "'bar'\u0301",
+        "/path/1\u0301",
+        "https://example.com/1\u0301",
+        '{"a": 1\u0301, "b": true\u0301}',
+        # ZWJ joiners before and after tokens
+        "1\u200d\U0001f525",
+        "a\u200d1",
+        "1\u200d2",
+        "a\u200dTrue",
+        "a\u200df(",
+        "0x1\u200d\U0001f525",
+        "a=1\u200d\U0001f525",
+        'a\u200db"k": 1',
+        "1j\u200d\U0001f525",
+        "(\u200d\U0001f525)",
+    ],
+)
+def test_combining_marks_and_zwj_never_split_graphemes_or_ansi(sample: str) -> None:
+    """Combining marks and ZWJ sequences never produce mid-grapheme spans or ANSI splits."""
+    for hl in (ReprHighlighter(), JSONHighlighter()):
+        highlighted = hl(sample)
+        _assert_no_mid_grapheme_spans(highlighted)
+        for raw_line in _render_raw_lines(highlighted, width=80):
+            _assert_no_mid_grapheme_ansi(raw_line)
+
+
+def test_multiline_non_ascii_preserves_highlighting_across_control_chars() -> None:
+    """Newlines and tabs remain valid highlight boundaries in non-ASCII multiline text."""
+    json_payload = json.dumps(
+        {"k": "你好", "badge": "1\ufe0f\u20e3", "n": 42},
+        indent=4,
+        ensure_ascii=False,
+    )
+    jtext = JSONHighlighter()(json_payload)
+    j_pairs = {(jtext.plain[s.start : s.end], s.style) for s in jtext.spans}
+    assert ("{", "json.brace") in j_pairs
+    assert ("}", "json.brace") in j_pairs
+    assert ('"k"', "json.key") in j_pairs
+    assert ('"你好"', "json.str") in j_pairs
+    assert ('"badge"', "json.key") in j_pairs
+    assert ('"1\ufe0f\u20e3"', "json.str") in j_pairs
+    assert ("42", "json.number") in j_pairs
+    for line in json_payload.splitlines():
+        line_text = JSONHighlighter()(line)
+        _assert_no_mid_grapheme_spans(line_text)
+
+    multiline = "你好\n1\n2\u0301\n3\t4\ufe0f\u20e3\n"
+    rtext = ReprHighlighter()(multiline)
+    r_pairs = [(rtext.plain[s.start : s.end], s.style) for s in rtext.spans]
+    assert r_pairs == [("1", "repr.number"), ("3", "repr.number")]
+
+
+def test_regex_highlighter_preserves_existing_spans_and_protects_subclasses() -> None:
+    """RegexHighlighter keeps pre-existing spans untouched and protects custom subclasses."""
+
+    class _DigitHighlighter(RegexHighlighter):
+        base_style: ClassVar[str] = "custom."
+        highlights: ClassVar[Sequence[str]] = [r"(?P<digit>\d+)"]
+
+    hl = _DigitHighlighter()
+    assert hl("a 123 b").spans == [Span(2, 5, "custom.digit")]
+    assert hl("1\u0301 2\ufe0f\u20e3 3\u200d\U0001f525 42").spans == [
+        Span(11, 13, "custom.digit")
+    ]
+
+    # Pre-existing span is preserved even if it was manually added before highlight().
+    existing = Span(0, 1, "manual")
+    text = Text("1\u0301 99", spans=[existing])
+    hl.highlight(text)
+    assert text.spans == [existing, Span(3, 5, "custom.digit")]

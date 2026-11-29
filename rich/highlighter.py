@@ -2,7 +2,10 @@ import re
 from abc import ABC, abstractmethod
 from typing import ClassVar, Sequence
 
+from .cells import get_character_cell_size, split_graphemes
 from .text import Span, Text
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
 def _combine_regex(*regexes: str) -> str:
@@ -12,6 +15,85 @@ def _combine_regex(*regexes: str) -> str:
         str: New regex with all regexes ORed together.
     """
     return "|".join(regexes)
+
+
+def _may_split_grapheme(plain: str, index: int) -> bool:
+    """Fast O(1) check whether a span boundary at ``index`` may fall mid-grapheme."""
+    if index <= 0 or index >= len(plain):
+        return False
+    char = plain[index]
+    if not char.isascii():
+        codepoint = ord(char)
+        if codepoint >= 0xA0 and (
+            char == "\u200d"
+            or char == "\ufe0f"
+            or get_character_cell_size(char) == 0
+            or (
+                "\U0001f1e6" <= char <= "\U0001f1ff"
+                and "\U0001f1e6" <= plain[index - 1] <= "\U0001f1ff"
+            )
+        ):
+            return True
+    return plain[index - 1] == "\u200d"
+
+
+def _interior_grapheme_offsets(plain: str) -> set[int]:
+    """Return string indices strictly inside multi-codepoint graphemes.
+
+    C0/C1 control characters (such as newlines and tabs) are treated as hard
+    boundaries so multiline text is not merged across line breaks.
+    """
+    interior: set[int] = set()
+    chunk_start = 0
+    for match in _CONTROL_CHARS_RE.finditer(plain):
+        chunk_end = match.start()
+        if chunk_end > chunk_start:
+            chunk = plain[chunk_start:chunk_end]
+            if not chunk.isascii():
+                graphemes, _ = split_graphemes(chunk)
+                for g_start, g_end, _ in graphemes:
+                    if g_end - g_start > 1:
+                        interior.update(
+                            range(chunk_start + g_start + 1, chunk_start + g_end)
+                        )
+        chunk_start = match.end()
+    if chunk_start < len(plain):
+        chunk = plain[chunk_start:] if chunk_start else plain
+        if not chunk.isascii():
+            graphemes, _ = split_graphemes(chunk)
+            for g_start, g_end, _ in graphemes:
+                if g_end - g_start > 1:
+                    interior.update(
+                        range(chunk_start + g_start + 1, chunk_start + g_end)
+                    )
+    return interior
+
+
+def _remove_mid_grapheme_spans(text: Text, start_index: int) -> None:
+    """Drop newly added spans whose start or end falls inside a multi-codepoint grapheme."""
+    spans = text.spans
+    if len(spans) <= start_index:
+        return
+    plain = text.plain
+    if plain.isascii():
+        return
+    interior: set[int] | None = None
+    filtered: list[Span] | None = None
+    for offset in range(start_index, len(spans)):
+        span = spans[offset]
+        if _may_split_grapheme(plain, span.start) or _may_split_grapheme(
+            plain, span.end
+        ):
+            if interior is None:
+                interior = _interior_grapheme_offsets(plain)
+            if span.start in interior or span.end in interior:
+                if filtered is None:
+                    filtered = spans[start_index:offset]
+                continue
+        if filtered is not None:
+            filtered.append(span)
+    if filtered is not None:
+        spans[start_index:] = filtered
 
 
 class Highlighter(ABC):
@@ -72,36 +154,35 @@ class RegexHighlighter(Highlighter):
 
         """
 
+        start_index = len(text.spans)
         highlight_regex = text.highlight_regex
         for re_highlight in self.highlights:
             highlight_regex(re_highlight, style_prefix=self.base_style)
+        _remove_mid_grapheme_spans(text, start_index)
 
 
 class ReprHighlighter(RegexHighlighter):
     """Highlights the text typically produced from ``__repr__`` methods."""
 
     base_style = "repr."
-    # Negative lookahead (?![\ufe0e\ufe0f\u20e3]) prevents splitting keycap
-    # emoji (\u20e3) and variation-selector sequences (\ufe0e/\ufe0f) from
-    # their base characters (0-9, #, *, U+2139).
     highlights: ClassVar[Sequence[str]] = [
-        r"(?P<tag_start><)(?P<tag_name>[-\w.:|]*)(?![\ufe0e\ufe0f\u20e3])(?P<tag_contents>[\w\W]*)(?P<tag_end>>)(?![\ufe0e\ufe0f\u20e3])",
-        r'(?P<attrib_name>[\w_]{1,50})=(?P<attrib_value>"?[\w_]+"?(?![\ufe0e\ufe0f\u20e3]))?',
+        r"(?P<tag_start><)(?P<tag_name>[-\w.:|]*)(?P<tag_contents>[\w\W]*)(?P<tag_end>>)",
+        r'(?P<attrib_name>[\w_]{1,50})=(?P<attrib_value>"?[\w_]+"?)?',
         r"(?P<brace>[][{}()])",
         _combine_regex(
-            r"(?P<ipv4>[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})(?![\ufe0e\ufe0f\u20e3])",
-            r"(?P<ipv6>([A-Fa-f0-9]{1,4}::?){1,7}[A-Fa-f0-9]{1,4})(?![\ufe0e\ufe0f\u20e3])",
-            r"(?P<eui64>(?:[0-9A-Fa-f]{1,2}-){7}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{1,2}:){7}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{4}\.){3}[0-9A-Fa-f]{4})(?![\ufe0e\ufe0f\u20e3])",
-            r"(?P<eui48>(?:[0-9A-Fa-f]{1,2}-){5}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{1,2}:){5}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4})(?![\ufe0e\ufe0f\u20e3])",
-            r"(?P<uuid>[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})(?![\ufe0e\ufe0f\u20e3])",
+            r"(?P<ipv4>[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})",
+            r"(?P<ipv6>([A-Fa-f0-9]{1,4}::?){1,7}[A-Fa-f0-9]{1,4})",
+            r"(?P<eui64>(?:[0-9A-Fa-f]{1,2}-){7}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{1,2}:){7}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{4}\.){3}[0-9A-Fa-f]{4})",
+            r"(?P<eui48>(?:[0-9A-Fa-f]{1,2}-){5}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{1,2}:){5}[0-9A-Fa-f]{1,2}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4})",
+            r"(?P<uuid>[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})",
             r"(?P<call>[\w.]*?)\(",
             r"\b(?P<bool_true>True)\b|\b(?P<bool_false>False)\b|\b(?P<none>None)\b",
             r"(?P<ellipsis>\.\.\.)",
             r"(?P<number_complex>(?<!\w)(?:\-?[0-9]+(?:\.[0-9]*)?(?:e[-+]?\d+?)?)(?:[-+](?:[0-9]+(?:\.[0-9]*)?(?:e[-+]?\d+)?))?j)",
-            r"(?P<number>(?<!\w)\-?[0-9]+(?:\.[0-9]*)?(e[-+]?\d+?)?\b(?![\ufe0e\ufe0f\u20e3])|0x[0-9a-fA-F]*(?![0-9a-fA-F\ufe0e\ufe0f\u20e3]))",
-            r"(?P<path>\B(/[-\w._+]+)*\/)(?P<filename>[-\w._+]*)?(?![\ufe0e\ufe0f\u20e3])",
+            r"(?P<number>(?<!\w)\-?[0-9]+(?:\.[0-9]*)?(e[-+]?\d+?)?\b|0x[0-9a-fA-F]*)",
+            r"(?P<path>\B(/[-\w._+]+)*\/)(?P<filename>[-\w._+]*)?",
             r"(?<![\\\w])(?P<str>b?'''.*?(?<!\\)'''|b?'.*?(?<!\\)'|b?\"\"\".*?(?<!\\)\"\"\"|b?\".*?(?<!\\)\")",
-            r"(?P<url>(file|https|http|ws|wss)://[-0-9a-zA-Z$_+!`(),.?/;:&=%#~@]*)(?![\ufe0e\ufe0f\u20e3])",
+            r"(?P<url>(file|https|http|ws|wss)://[-0-9a-zA-Z$_+!`(),.?/;:&=%#~@]*)",
         ),
     ]
 
@@ -118,7 +199,7 @@ class JSONHighlighter(RegexHighlighter):
         _combine_regex(
             r"(?P<brace>[\{\[\(\)\]\}])",
             r"\b(?P<bool_true>true)\b|\b(?P<bool_false>false)\b|\b(?P<null>null)\b",
-            r"(?P<number>(?<!\w)\-?[0-9]+(?:\.[0-9]*)?(e[\-\+]?\d+?)?\b(?![\ufe0e\ufe0f\u20e3])|0x[0-9a-fA-F]*(?![0-9a-fA-F\ufe0e\ufe0f\u20e3]))",
+            r"(?P<number>(?<!\w)\-?[0-9]+(?:\.[0-9]*)?(e[\-\+]?\d+?)?\b|0x[0-9a-fA-F]*)",
             JSON_STR,
         ),
     ]
@@ -128,6 +209,7 @@ class JSONHighlighter(RegexHighlighter):
 
         # Additional work to handle highlighting JSON keys
         plain = text.plain
+        start_index = len(text.spans)
         append = text.spans.append
         whitespace = self.JSON_WHITESPACE
         for match in re.finditer(self.JSON_STR, plain):
@@ -141,6 +223,7 @@ class JSONHighlighter(RegexHighlighter):
                 elif char in whitespace:
                     continue
                 break
+        _remove_mid_grapheme_spans(text, start_index)
 
 
 class ISO8601Highlighter(RegexHighlighter):
