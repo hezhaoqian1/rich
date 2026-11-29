@@ -1344,7 +1344,7 @@ class _CustomReadOnlyEnv(Mapping[str, str]):
 def test_unicode_version_env_fast_path_skips_encodekey(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Intact os.environ resolves UNICODE_VERSION via _data without calling os.environ.encodekey."""
+    """Intact os.environ resolves UNICODE_VERSION via _data without calling its configured encodekey."""
     if not hasattr(os.environ, "_data") or not hasattr(os.environ, "encodekey"):
         pytest.skip("Platform os.environ does not expose _Environ._data/encodekey")
 
@@ -1357,49 +1357,56 @@ def test_unicode_version_env_fast_path_skips_encodekey(
         calls += 1
         return orig_encodekey(key)
 
-    monkeypatch.setattr(os.environ, "encodekey", spy_encodekey)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(os.environ, "encodekey", spy_encodekey)
+            assert unicode_data._configure_fast_environ(os.environ) is True
+            calls = 0
 
-    # 1. Unset UNICODE_VERSION: zero encodekey calls across all hot entry points
-    assert _resolve_version("auto") == "17.0.0"
-    assert load_unicode_data("auto").unicode_version == "17.0.0"
-    assert get_character_cell_size("🚀") == 2
-    assert cached_cell_len("🚀") == 2
-    assert cell_len("🚀") == 2
-    assert Segment("🚀").split_cells(1) == (Segment(" "), Segment(" "))
-    assert calls == 0
+            # 1. Unset UNICODE_VERSION: zero encodekey calls across all hot entry points
+            assert _resolve_version("auto") == "17.0.0"
+            assert load_unicode_data("auto").unicode_version == "17.0.0"
+            assert get_character_cell_size("🚀") == 2
+            assert cached_cell_len("🚀") == 2
+            assert cell_len("🚀") == 2
+            assert Segment("🚀").split_cells(1) == (Segment(" "), Segment(" "))
+            assert calls == 0
 
-    # 2. Canonical version ("8.0.0") & "latest": zero encodekey calls on reads
-    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
-    calls = 0
-    assert _resolve_version("auto") == "8.0.0"
-    assert load_unicode_data("auto").unicode_version == "8.0.0"
-    assert get_character_cell_size("🚀") == 1
-    assert cached_cell_len("🚀") == 1
-    assert cell_len("🚀") == 1
-    assert Segment("🚀").split_cells(1) == (Segment("🚀"), Segment(""))
-    assert calls == 0
+            # 2. Canonical version ("8.0.0") & "latest": zero encodekey calls on reads
+            mp.setenv("UNICODE_VERSION", "8.0.0")
+            calls = 0
+            assert _resolve_version("auto") == "8.0.0"
+            assert load_unicode_data("auto").unicode_version == "8.0.0"
+            assert get_character_cell_size("🚀") == 1
+            assert cached_cell_len("🚀") == 1
+            assert cell_len("🚀") == 1
+            assert Segment("🚀").split_cells(1) == (Segment("🚀"), Segment(""))
+            assert calls == 0
 
-    monkeypatch.setenv("UNICODE_VERSION", "latest")
-    calls = 0
-    assert _resolve_version("auto") == "17.0.0"
-    assert load_unicode_data("auto").unicode_version == "17.0.0"
-    assert cell_len("🚀") == 2
-    assert calls == 0
+            mp.setenv("UNICODE_VERSION", "latest")
+            calls = 0
+            assert _resolve_version("auto") == "17.0.0"
+            assert unicode_data._get_env_version() == "latest"
+            assert load_unicode_data("auto").unicode_version == "17.0.0"
+            assert cell_len("🚀") == 2
+            assert calls == 0
 
-    # 3. Uncanonicalized ("5.2") and invalid ("bad-ver"): still zero encodekey calls
-    monkeypatch.setenv("UNICODE_VERSION", "5.2")
-    calls = 0
-    assert _resolve_version("auto") == "5.2.0"
-    assert load_unicode_data("auto").unicode_version == "5.2.0"
-    assert cell_len("🇺🇸\u200d🇬🇧") == 3
-    assert calls == 0
+            # 3. Uncanonicalized ("5.2") and invalid ("bad-ver"): still zero encodekey calls
+            mp.setenv("UNICODE_VERSION", "5.2")
+            calls = 0
+            assert _resolve_version("auto") == "5.2.0"
+            assert load_unicode_data("auto").unicode_version == "5.2.0"
+            assert cell_len("🇺🇸\u200d🇬🇧") == 3
+            assert calls == 0
 
-    monkeypatch.setenv("UNICODE_VERSION", "bad-ver")
-    calls = 0
-    assert _resolve_version("auto") == "17.0.0"
-    assert load_unicode_data("auto").unicode_version == "17.0.0"
-    assert cell_len("🚀") == 2
-    assert calls == 0
+            mp.setenv("UNICODE_VERSION", "bad-ver")
+            calls = 0
+            assert _resolve_version("auto") == "17.0.0"
+            assert load_unicode_data("auto").unicode_version == "17.0.0"
+            assert cell_len("🚀") == 2
+            assert calls == 0
+    finally:
+        assert unicode_data._configure_fast_environ(os.environ) is True
 
 
 def test_unicode_version_env_windows_lowercase_and_mock_patch_dict(
@@ -2196,3 +2203,573 @@ def test_unicode_version_env_posix_concurrent_reconfigure_no_corrupted_reads(
     assert errors == []
     assert corrupted == []
     assert sum(read_counts) > 0
+
+
+def test_unicode_version_env_encodekey_monkeypatch_respected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-import os.environ.encodekey patches and deletions are honored on str and bytes _Environ."""
+    env_cls = _require_cpython_environ_class()
+    orig_environ = os.environ
+
+    # 1. Live str-backed os.environ: redirect UNICODE_VERSION -> ALT_UNICODE_VERSION
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    monkeypatch.setenv("ALT_UNICODE_VERSION", "5.2.0")
+    orig_encodekey = os.environ.encodekey
+    spy_calls = 0
+
+    def redirect_encodekey(key: str) -> str | bytes:
+        nonlocal spy_calls
+        spy_calls += 1
+        if key == "UNICODE_VERSION":
+            return orig_encodekey("ALT_UNICODE_VERSION")
+        return orig_encodekey(key)
+
+    with mock.patch.object(os.environ, "encodekey", redirect_encodekey):
+        assert _resolve_version("auto") == "5.2.0"
+        assert unicode_data._get_env_version() == "5.2.0"
+        assert load_unicode_data("auto").unicode_version == "5.2.0"
+        assert cell_len("🇺🇸\u200d🇬🇧") == 3
+        assert spy_calls >= 4
+
+        # Also honored when UNICODE_VERSION itself is unset in _data
+        monkeypatch.delenv("UNICODE_VERSION", raising=False)
+        monkeypatch.setenv("ALT_UNICODE_VERSION", "4.1.0")
+        spy_calls = 0
+        assert _resolve_version("auto") == "4.1.0"
+        assert unicode_data._get_env_version() == "4.1.0"
+        assert load_unicode_data("auto").unicode_version == "4.1.0"
+        assert cell_len("🚀") == 1
+        assert spy_calls >= 4
+
+    # 2. Deleting os.environ.encodekey / _data raises AttributeError (never KeyError) and honors class attrs
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    orig_env_encodekey: object = getattr(os.environ, "encodekey")
+    try:
+        delattr(os.environ, "encodekey")
+        with pytest.raises(AttributeError):
+            _resolve_version("auto")
+        with pytest.raises(AttributeError):
+            unicode_data._get_env_version()
+        with mock.patch.object(
+            env_cls,
+            "encodekey",
+            lambda _self, key: orig_encodekey(
+                "ALT_UNICODE_VERSION" if key == "UNICODE_VERSION" else key
+            ),
+            create=True,
+        ):
+            assert _resolve_version("auto") == "4.1.0"
+            assert unicode_data._get_env_version() == "4.1.0"
+    finally:
+        setattr(os.environ, "encodekey", orig_env_encodekey)
+
+    orig_env_data: object = getattr(os.environ, "_data")
+    try:
+        delattr(os.environ, "_data")
+        with pytest.raises(AttributeError):
+            _resolve_version("auto")
+        with pytest.raises(AttributeError):
+            unicode_data._get_env_version()
+        with mock.patch.object(
+            env_cls,
+            "_data",
+            {orig_encodekey("UNICODE_VERSION"): os.environ.encodevalue("5.2.0")},
+            create=True,
+        ):
+            assert _resolve_version("auto") == "5.2.0"
+            assert unicode_data._get_env_version() == "5.2.0"
+    finally:
+        setattr(os.environ, "_data", orig_env_data)
+
+    # 3. Simulated POSIX bytes-backed _Environ: post-config encodekey patch & deletion
+    raw_data: dict[object, object] = {
+        b"UNICODE_VERSION": b"17.0.0",
+        b"ALT_UNICODE_VERSION": b"8.0.0",
+    }
+    posix_env = _make_simulated_posix_environ(env_cls, raw_data)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "environ", posix_env)
+        try:
+            assert unicode_data._configure_fast_environ(posix_env) is True
+            assert _resolve_version("auto") == "17.0.0"
+
+            posix_calls = 0
+
+            def posix_redirect_encodekey(key: str) -> bytes:
+                nonlocal posix_calls
+                posix_calls += 1
+                if key == "UNICODE_VERSION":
+                    return b"ALT_UNICODE_VERSION"
+                return key.encode("utf-8", "surrogateescape")
+
+            with mock.patch.object(posix_env, "encodekey", posix_redirect_encodekey):
+                assert _resolve_version("auto") == "8.0.0"
+                assert unicode_data._get_env_version() == "8.0.0"
+                assert load_unicode_data("auto").unicode_version == "8.0.0"
+                assert posix_calls >= 3
+
+                del raw_data[b"UNICODE_VERSION"]
+                raw_data[b"ALT_UNICODE_VERSION"] = b"5.2.0"
+                posix_calls = 0
+                assert _resolve_version("auto") == "5.2.0"
+                assert unicode_data._get_env_version() == "5.2.0"
+                assert posix_calls >= 2
+
+            orig_posix_encodekey: object = getattr(posix_env, "encodekey")
+            try:
+                delattr(posix_env, "encodekey")
+                with pytest.raises(AttributeError):
+                    _resolve_version("auto")
+            finally:
+                setattr(posix_env, "encodekey", orig_posix_encodekey)
+        finally:
+            assert unicode_data._configure_fast_environ(orig_environ) is True
+
+
+def test_unicode_version_env_class_descriptors_and_deleted_mapping_get(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Class data descriptors on _Environ/Mapping and deleted Mapping.get + __getattr__ are honored."""
+    env_cls = _require_cpython_environ_class()
+    orig_environ = os.environ
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    monkeypatch.setenv("ALT_UNICODE_VERSION", "4.1.0")
+    raw_key = os.environ.encodekey("UNICODE_VERSION")
+    raw_alt_key = os.environ.encodekey("ALT_UNICODE_VERSION")
+    raw_520 = os.environ.encodevalue("5.2.0")
+    raw_800 = os.environ.encodevalue("8.0.0")
+
+    class _StealthNoneDescriptor:
+        """Data descriptor whose __get__(None, owner) returns None."""
+
+        def __init__(self, value: object) -> None:
+            self._value = value
+            self.calls = 0
+
+        def __get__(self, inst: object, owner: object = None) -> object:
+            if inst is None:
+                return None
+            self.calls += 1
+            return self._value
+
+        def __set__(self, inst: object, value: object) -> None:
+            self._value = value
+
+    class _StealthAttrErrorDescriptor:
+        """Data descriptor whose __get__(None, owner) raises AttributeError."""
+
+        def __init__(self, value: object) -> None:
+            self._value = value
+            self.calls = 0
+
+        def __get__(self, inst: object, owner: object = None) -> object:
+            if inst is None:
+                raise AttributeError("class access blocked")
+            self.calls += 1
+            return self._value
+
+        def __set__(self, inst: object, value: object) -> None:
+            self._value = value
+
+    # 1. property data descriptors on os._Environ and Mapping for _data, encodekey, decodevalue
+    for target_cls in (env_cls, Mapping):
+        data_hits = 0
+
+        def _get_fake_data(_self: object) -> dict[object, object]:
+            nonlocal data_hits
+            data_hits += 1
+            return {raw_key: raw_520}
+
+        with mock.patch.object(
+            target_cls, "_data", property(_get_fake_data), create=True
+        ):
+            data_hits = 0
+            assert _resolve_version("auto") == "5.2.0"
+            assert data_hits == 1
+            assert unicode_data._get_env_version() == "5.2.0"
+            assert load_unicode_data("auto").unicode_version == "5.2.0"
+
+        enc_hits = 0
+
+        def _get_fake_encodekey(_self: object) -> typing.Callable[[str], object]:
+            nonlocal enc_hits
+            enc_hits += 1
+            return lambda k: raw_alt_key if k == "UNICODE_VERSION" else raw_key
+
+        with mock.patch.object(
+            target_cls, "encodekey", property(_get_fake_encodekey), create=True
+        ):
+            enc_hits = 0
+            assert _resolve_version("auto") == "4.1.0"
+            assert enc_hits == 1
+            assert unicode_data._get_env_version() == "4.1.0"
+            assert load_unicode_data("auto").unicode_version == "4.1.0"
+
+        dec_hits = 0
+
+        def _get_fake_decodevalue(_self: object) -> typing.Callable[[object], str]:
+            nonlocal dec_hits
+            dec_hits += 1
+            return lambda _v: "8.0.0"
+
+        with mock.patch.object(
+            target_cls, "decodevalue", property(_get_fake_decodevalue), create=True
+        ):
+            dec_hits = 0
+            assert _resolve_version("auto") == "8.0.0"
+            assert dec_hits == 1
+            assert unicode_data._get_env_version() == "8.0.0"
+            assert load_unicode_data("auto").unicode_version == "8.0.0"
+
+    # 2. Stealth None-returning and AttributeError-raising data descriptors on os._Environ & Mapping
+    for target_cls in (env_cls, Mapping):
+        stealth_data = _StealthNoneDescriptor({raw_key: raw_800})
+        with mock.patch.object(target_cls, "_data", stealth_data, create=True):
+            assert _resolve_version("auto") == "8.0.0"
+            assert stealth_data.calls == 1
+            assert unicode_data._get_env_version() == "8.0.0"
+
+        stealth_enc = _StealthNoneDescriptor(
+            lambda k: raw_alt_key if k == "UNICODE_VERSION" else raw_key
+        )
+        with mock.patch.object(target_cls, "encodekey", stealth_enc, create=True):
+            assert _resolve_version("auto") == "4.1.0"
+            assert stealth_enc.calls == 1
+            assert unicode_data._get_env_version() == "4.1.0"
+
+        stealth_dec = _StealthNoneDescriptor(lambda _v: "5.2.0")
+        with mock.patch.object(target_cls, "decodevalue", stealth_dec, create=True):
+            assert _resolve_version("auto") == "5.2.0"
+            assert stealth_dec.calls == 1
+            assert unicode_data._get_env_version() == "5.2.0"
+
+    attr_err_data = _StealthAttrErrorDescriptor({raw_key: raw_520})
+    with mock.patch.object(env_cls, "_data", attr_err_data, create=True):
+        assert _resolve_version("auto") == "5.2.0"
+        assert attr_err_data.calls == 1
+        assert unicode_data._get_env_version() == "5.2.0"
+
+    # 3. Pre-import _configure_fast_environ rejects class descriptors on _data/encodekey/decodevalue
+    try:
+        for attr in ("_data", "encodekey", "decodevalue"):
+            with mock.patch.object(
+                Mapping, attr, _StealthNoneDescriptor({}), create=True
+            ):
+                assert unicode_data._configure_fast_environ(orig_environ) is False
+    finally:
+        assert unicode_data._configure_fast_environ(orig_environ) is True
+
+    # 4. Deleting Mapping.get when os._Environ.__getattr__ supplies get never crashes with AttributeError
+    orig_mapping_get = Mapping.get
+
+    def _fallback_getattr(_self: object, name: str) -> object:
+        if name == "get":
+            return lambda key, default=None: (
+                "5.2.0" if key == "UNICODE_VERSION" else default
+            )
+        raise AttributeError(name)
+
+    with mock.patch.object(env_cls, "__getattr__", _fallback_getattr, create=True):
+        try:
+            delattr(Mapping, "get")
+            assert os.environ.get("UNICODE_VERSION", "17.0.0") == "5.2.0"
+            assert _resolve_version("auto") == "5.2.0"
+            assert unicode_data._get_env_version() == "5.2.0"
+            assert load_unicode_data("auto").unicode_version == "5.2.0"
+            assert cell_len("🇺🇸\u200d🇬🇧") == 3
+        finally:
+            setattr(Mapping, "get", orig_mapping_get)
+
+
+def test_unicode_version_env_canonicalize_false_latest_and_full_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_read_env_version(False) returns 'latest' when UNICODE_VERSION='latest' and matches fallback for all values."""
+    env_cls = _require_cpython_environ_class()
+    orig_environ = os.environ
+
+    # 1. Explicit regression check for UNICODE_VERSION="latest"
+    monkeypatch.setenv("UNICODE_VERSION", "latest")
+    assert unicode_data._read_env_version(False) == "latest"
+    assert unicode_data._get_env_version() == "latest"
+    assert unicode_data._read_env_version(True) == "17.0.0"
+    assert _resolve_version("auto") == "17.0.0"
+    assert load_unicode_data("auto").unicode_version == "17.0.0"
+
+    # 2. Full parity sweep on live os.environ
+    test_values: tuple[str | None, ...] = (
+        None,
+        "",
+        "latest",
+        *UNICODE_VERSIONS,
+        "15.0",
+        "15.0.0 ",
+        " 8.0.0",
+        "auto",
+        "invalid",
+        "99.0.0",
+    )
+    for env_value in test_values:
+        if env_value is None:
+            monkeypatch.delenv("UNICODE_VERSION", raising=False)
+        else:
+            monkeypatch.setenv("UNICODE_VERSION", env_value)
+        assert unicode_data._read_env_version(
+            False
+        ) == unicode_data._fallback_read_env_version(False)
+        assert unicode_data._read_env_version(
+            True
+        ) == unicode_data._fallback_read_env_version(True)
+
+    # 3. Full parity sweep on simulated POSIX bytes-backed _Environ
+    raw_data: dict[object, object] = {}
+    posix_env = _make_simulated_posix_environ(env_cls, raw_data)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "environ", posix_env)
+        try:
+            assert unicode_data._configure_fast_environ(posix_env) is True
+            for env_value in test_values:
+                if env_value is None:
+                    raw_data.pop(b"UNICODE_VERSION", None)
+                else:
+                    raw_data[b"UNICODE_VERSION"] = env_value.encode(
+                        "utf-8", "surrogateescape"
+                    )
+                assert unicode_data._read_env_version(
+                    False
+                ) == unicode_data._fallback_read_env_version(False)
+                assert unicode_data._read_env_version(
+                    True
+                ) == unicode_data._fallback_read_env_version(True)
+            raw_data[b"UNICODE_VERSION"] = b"latest"
+            assert unicode_data._read_env_version(False) == "latest"
+            assert unicode_data._read_env_version(True) == "17.0.0"
+        finally:
+            assert unicode_data._configure_fast_environ(orig_environ) is True
+
+
+def test_unicode_data_load_invalid_flood_never_evicts_canonical_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flooding 50,000 distinct invalid version strings never evicts hot canonical versions from _load."""
+    load_unicode_data.cache_clear()
+    assert load_unicode_data.cache_info().currsize == 0
+
+    # Warm two hot canonical versions
+    assert load_unicode_data("17.0.0").unicode_version == "17.0.0"
+    assert load_unicode_data("8.0.0").unicode_version == "8.0.0"
+    info_after_warm = load_unicode_data.cache_info()
+    assert info_after_warm.currsize == 2
+    misses_after_warm = info_after_warm.misses
+
+    # Flood 50,000 distinct invalid strings across load(), _load(), and _resolve_version()
+    for i in range(50_000):
+        bad = f"bad_version_{i}"
+        assert load_unicode_data(bad).unicode_version == "17.0.0"
+        assert unicode_data._load(bad).unicode_version == "17.0.0"
+        assert _resolve_version(bad) == "17.0.0"
+
+    # Also flood via UNICODE_VERSION env var + load("auto")
+    for i in range(100):
+        monkeypatch.setenv("UNICODE_VERSION", f"env_invalid_{i}")
+        assert load_unicode_data("auto").unicode_version == "17.0.0"
+
+    # Hot canonical versions MUST still be cached with ZERO new misses and currsize <= 21
+    assert load_unicode_data("17.0.0").unicode_version == "17.0.0"
+    assert load_unicode_data("8.0.0").unicode_version == "8.0.0"
+    info_after_flood = load_unicode_data.cache_info()
+    assert info_after_flood.misses == misses_after_warm
+    assert info_after_flood.currsize == 2
+    assert info_after_flood.maxsize == 64
+
+    # Even loading all 21 versions + uncanonical forms + invalid strings never exceeds 21 entries
+    for version in UNICODE_VERSIONS:
+        assert load_unicode_data(version).unicode_version == version
+    for extra in ("latest", "15.0", "8.0", "5.2", "99.0.0", "0.1", "not-a-version"):
+        load_unicode_data(extra)
+    final_info = load_unicode_data.cache_info()
+    assert final_info.currsize == len(UNICODE_VERSIONS) == 21
+    assert final_info.maxsize == 64
+
+
+def test_unicode_version_env_decodevalue_keyerror_returns_latest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """KeyError raised by a patched os.environ.decodevalue falls back to latest on str and bytes _Environ."""
+    env_cls = _require_cpython_environ_class()
+    orig_environ = os.environ
+
+    # 1. Live os.environ (str-backed on Windows, bytes-backed on POSIX): KeyError -> "17.0.0"
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    str_only_520: dict[object, str] = {"5.2.0": "5.2.0"}
+    with mock.patch.object(os.environ, "decodevalue", str_only_520.__getitem__):
+        assert os.environ.get("UNICODE_VERSION", "17.0.0") == "17.0.0"
+        assert unicode_data._read_env_version(True) == "17.0.0"
+        assert unicode_data._read_env_version(False) == "17.0.0"
+        assert _resolve_version("auto") == "17.0.0"
+        assert unicode_data._get_env_version() == "17.0.0"
+        assert load_unicode_data("auto").unicode_version == "17.0.0"
+
+    raw_520 = os.environ.encodevalue("5.2.0")
+    native_only_520: dict[object, str] = {raw_520: "5.2.0"}
+    orig_encodekey = os.environ.encodekey
+    with mock.patch.object(os.environ, "decodevalue", native_only_520.__getitem__):
+        # Missing raw value -> KeyError caught -> "17.0.0"
+        assert unicode_data._read_env_version(True) == "17.0.0"
+        assert unicode_data._read_env_version(False) == "17.0.0"
+        # Also when encodekey is patched (non-fast-data branch)
+        with mock.patch.object(
+            os.environ, "encodekey", lambda key: orig_encodekey(key)
+        ):
+            assert unicode_data._read_env_version(True) == "17.0.0"
+            assert unicode_data._read_env_version(False) == "17.0.0"
+        # Present raw value -> decoded normally
+        monkeypatch.setenv("UNICODE_VERSION", "5.2.0")
+        assert unicode_data._read_env_version(True) == "5.2.0"
+        assert unicode_data._read_env_version(False) == "5.2.0"
+
+    # 2. Simulated POSIX bytes-backed _Environ: KeyError from decodevalue -> "17.0.0"
+    raw_data: dict[object, object] = {b"UNICODE_VERSION": b"8.0.0"}
+    posix_env = _make_simulated_posix_environ(env_cls, raw_data)
+    bytes_only_520: dict[object, str] = {b"5.2.0": "5.2.0"}
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "environ", posix_env)
+        try:
+            assert unicode_data._configure_fast_environ(posix_env) is True
+            with mock.patch.object(
+                posix_env, "decodevalue", bytes_only_520.__getitem__
+            ):
+                assert os.environ.get("UNICODE_VERSION", "17.0.0") == "17.0.0"
+                assert unicode_data._read_env_version(True) == "17.0.0"
+                assert unicode_data._read_env_version(False) == "17.0.0"
+                assert _resolve_version("auto") == "17.0.0"
+                assert unicode_data._get_env_version() == "17.0.0"
+                assert load_unicode_data("auto").unicode_version == "17.0.0"
+
+                raw_data[b"UNICODE_VERSION"] = b"5.2.0"
+                assert unicode_data._read_env_version(True) == "5.2.0"
+                assert unicode_data._read_env_version(False) == "5.2.0"
+        finally:
+            assert unicode_data._configure_fast_environ(orig_environ) is True
+
+
+@pytest.mark.parametrize("attr", ["_data", "encodekey", "decodevalue"])
+def test_unicode_version_env_descriptor_keyerror_returns_latest(
+    monkeypatch: pytest.MonkeyPatch,
+    attr: str,
+) -> None:
+    """KeyError raised by os._Environ._data/encodekey/decodevalue property descriptors returns '17.0.0'."""
+    env_cls = _require_cpython_environ_class()
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+
+    def _raise_key_error(_self: object) -> object:
+        raise KeyError("boom")
+
+    with mock.patch.object(env_cls, attr, property(_raise_key_error), create=True):
+        assert os.environ.get("UNICODE_VERSION", "17.0.0") == "17.0.0"
+        assert unicode_data._read_env_version(True) == "17.0.0"
+        assert unicode_data._read_env_version(False) == "17.0.0"
+        assert _resolve_version("auto") == "17.0.0"
+        assert unicode_data._get_env_version() == "17.0.0"
+        assert load_unicode_data("auto").unicode_version == "17.0.0"
+
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    with mock.patch.object(env_cls, attr, property(_raise_key_error), create=True):
+        assert os.environ.get("UNICODE_VERSION", "17.0.0") == "17.0.0"
+        assert unicode_data._read_env_version(True) == "17.0.0"
+        assert unicode_data._read_env_version(False) == "17.0.0"
+
+
+def test_unicode_version_env_replaced_instance_dict_honors_patched_get(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replacing os.environ.__dict__ with a dict containing or later patched with 'get' is honored."""
+    _require_cpython_environ_class()
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    orig_dict: dict[str, object] = os.environ.__dict__
+
+    # 1. Replace __dict__ directly with a copy containing "get"
+    direct_calls = 0
+
+    def _direct_get(key: str, default: str | None = None) -> str | None:
+        nonlocal direct_calls
+        direct_calls += 1
+        if key == "UNICODE_VERSION":
+            return "5.2.0"
+        return default
+
+    try:
+        os.environ.__dict__ = {**orig_dict, "get": _direct_get}
+        assert _resolve_version("auto") == "5.2.0"
+        assert unicode_data._get_env_version() == "5.2.0"
+        assert unicode_data._read_env_version(True) == "5.2.0"
+        assert unicode_data._read_env_version(False) == "5.2.0"
+        assert load_unicode_data("auto").unicode_version == "5.2.0"
+        assert cell_len("🇺🇸\u200d🇬🇧") == 3
+        assert direct_calls >= 6
+    finally:
+        os.environ.__dict__ = orig_dict
+
+    # 2. Replace __dict__ with dict(orig_dict) then mock.patch.object(os.environ, "get", ...)
+    patched_calls = 0
+
+    def _patched_get(key: str, default: str | None = None) -> str | None:
+        nonlocal patched_calls
+        patched_calls += 1
+        if key == "UNICODE_VERSION":
+            return "4.1.0"
+        return default
+
+    try:
+        os.environ.__dict__ = dict(orig_dict)
+        with mock.patch.object(os.environ, "get", _patched_get):
+            assert _resolve_version("auto") == "4.1.0"
+            assert unicode_data._get_env_version() == "4.1.0"
+            assert unicode_data._read_env_version(True) == "4.1.0"
+            assert unicode_data._read_env_version(False) == "4.1.0"
+            assert load_unicode_data("auto").unicode_version == "4.1.0"
+            assert cell_len("🚀") == 1
+            assert patched_calls >= 6
+    finally:
+        os.environ.__dict__ = orig_dict
+
+    assert _resolve_version("auto") == "17.0.0"
+
+
+def test_unicode_version_env_get_descriptor_class_access_runtime_error_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Descriptor on os._Environ.get raising RuntimeError on class access falls back cleanly."""
+    env_cls = _require_cpython_environ_class()
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+
+    class _InstanceOnlyGetDescriptor:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __get__(
+            self, inst: object, owner: object = None
+        ) -> typing.Callable[[str, str | None], str | None]:
+            if inst is None:
+                raise RuntimeError("instance only")
+
+            def _get(key: str, default: str | None = None) -> str | None:
+                self.calls += 1
+                if key == "UNICODE_VERSION":
+                    return "5.2.0"
+                return default
+
+            return _get
+
+    desc = _InstanceOnlyGetDescriptor()
+    with mock.patch.object(env_cls, "get", desc):
+        assert os.environ.get("UNICODE_VERSION", "17.0.0") == "5.2.0"
+        desc.calls = 0
+        assert _resolve_version("auto") == "5.2.0"
+        assert unicode_data._get_env_version() == "5.2.0"
+        assert unicode_data._read_env_version(True) == "5.2.0"
+        assert unicode_data._read_env_version(False) == "5.2.0"
+        assert load_unicode_data("auto").unicode_version == "5.2.0"
+        assert cell_len("🇺🇸\u200d🇬🇧") == 3
+        assert desc.calls >= 6

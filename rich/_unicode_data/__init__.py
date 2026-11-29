@@ -23,6 +23,21 @@ if TYPE_CHECKING:
         def cache_clear(self) -> None: ...
         def cache_parameters(self) -> _CacheParameters: ...
 
+    class _CachedInternalLoad(Protocol):
+        def __call__(self, unicode_version: str) -> CellTable: ...
+        def cache_info(self) -> _CacheInfo: ...
+        def cache_clear(self) -> None: ...
+        def cache_parameters(self) -> _CacheParameters: ...
+
+    class _Indexable(Protocol):
+        def __getitem__(self, key: object) -> object: ...
+
+    class _EnvironInstance(Protocol):
+        __dict__: dict[str, object]
+        _data: _Indexable
+        encodekey: Callable[[str], object]
+        decodevalue: Callable[[object], str]
+
     class _EnvironType(Protocol):
         get: object
         __getitem__: object
@@ -77,27 +92,58 @@ def _parse_version(version: str) -> tuple[int, int, int]:
     return triple
 
 
-@lru_cache(maxsize=64)
-def _load(unicode_version: str) -> CellTable:
-    if unicode_version == "latest":
-        version = _LATEST_VERSION
-    else:
-        try:
-            version_numbers = _parse_version(unicode_version)
-        except ValueError:
-            version_numbers = _parse_version(_LATEST_VERSION)
-        major, minor, patch = version_numbers
-        version = f"{major}.{minor}.{patch}"
-        if version not in VERSION_SET:
-            insert_position = bisect.bisect_left(VERSION_ORDER, version_numbers)
-            version = VERSIONS[max(0, insert_position - 1)]
+def _canonicalize_version(unicode_version: str) -> str:
+    """Resolve any non-'auto' version string to a canonical version in VERSIONS."""
+    resolved = _CANONICAL_VERSIONS_GET(unicode_version)
+    if resolved is not None:
+        return resolved
+    try:
+        version_numbers = _parse_version(unicode_version)
+    except ValueError:
+        return _LATEST_VERSION
+    major, minor, patch = version_numbers
+    version = f"{major}.{minor}.{patch}"
+    if version in VERSION_SET:
+        return version
+    insert_position = bisect.bisect_left(VERSION_ORDER, version_numbers)
+    return VERSIONS[max(0, insert_position - 1)]
 
+
+@lru_cache(maxsize=64)
+def _load_canonical(version: str) -> CellTable:
     version_path_component = version.replace(".", "-")
     module_name = f".unicode{version_path_component}"
     module = import_module(module_name, "rich._unicode_data")
     if TYPE_CHECKING:
         assert isinstance(module.cell_table, CellTable)
     return module.cell_table
+
+
+if TYPE_CHECKING:
+
+    def _with_internal_load_cache(
+        fn: Callable[[str], CellTable],
+    ) -> _CachedInternalLoad: ...
+
+    def _with_load_cache(fn: Callable[[str], CellTable]) -> _CachedLoad: ...
+
+else:
+
+    def _with_internal_load_cache(fn):
+        setattr(fn, "cache_info", _load_canonical.cache_info)
+        setattr(fn, "cache_clear", _load_canonical.cache_clear)
+        setattr(fn, "cache_parameters", _load_canonical.cache_parameters)
+        return fn
+
+    _with_load_cache = _with_internal_load_cache
+
+
+@_with_internal_load_cache
+def _load(unicode_version: str) -> CellTable:
+    resolved = _CANONICAL_VERSIONS_GET(unicode_version)
+    if resolved is None:
+        resolved = _canonicalize_version(unicode_version)
+    return _load_canonical(resolved)
 
 
 def _normalized_module_files(*module_names: str) -> frozenset[str]:
@@ -139,15 +185,20 @@ def _is_unmodified_stdlib_method(
         return False
 
 
+def _read_from_env(env: Mapping[str, str], canonicalize: bool) -> str:
+    """Read UNICODE_VERSION via ``env.get`` and optionally canonicalize it."""
+    value = env.get("UNICODE_VERSION", _LATEST_VERSION)
+    if canonicalize:
+        resolved = _CANONICAL_VERSIONS_GET(value)
+        if resolved is not None:
+            return resolved
+        return _canonicalize_version(value)
+    return value
+
+
 def _fallback_read_env_version(canonicalize: bool = True) -> str:
     """Read UNICODE_VERSION via ``os.environ.get`` (safe fallback)."""
-    value = os.environ.get("UNICODE_VERSION", _LATEST_VERSION)
-    if canonicalize:
-        try:
-            return _CANONICAL_VERSIONS[value]
-        except KeyError:
-            return _load(value).unicode_version
-    return value
+    return _read_from_env(os.environ, canonicalize)
 
 
 _read_env_version: _EnvVersionReader = _fallback_read_env_version
@@ -169,6 +220,18 @@ def _configure_fast_environ(env: object) -> bool:
     if getattr(env_cls, "__getattr__", None) is not None:
         _read_env_version = _fallback_read_env_version
         return False
+
+    for base in env_cls.__mro__:
+        base_dict = base.__dict__
+        if (
+            "__getattr__" in base_dict
+            or (base is not object and "__getattribute__" in base_dict)
+            or "_data" in base_dict
+            or "encodekey" in base_dict
+            or "decodevalue" in base_dict
+        ):
+            _read_env_version = _fallback_read_env_version
+            return False
 
     env_dict: object = getattr(env, "__dict__", None)
     if type(env_dict) is not dict or "get" in env_dict:
@@ -198,15 +261,18 @@ def _configure_fast_environ(env: object) -> bool:
         _read_env_version = _fallback_read_env_version
         return False
 
-    data: object = getattr(env, "_data", None)
-    if type(data) is not dict or env_dict.get("_data") is not data:
+    data: object = env_dict.get("_data")
+    if type(data) is not dict or getattr(env, "_data", None) is not data:
         _read_env_version = _fallback_read_env_version
         return False
 
     encodekey: object = getattr(env, "encodekey", None)
     encodevalue: object = getattr(env, "encodevalue", None)
     decodevalue: object = getattr(env, "decodevalue", None)
-    if env_dict.get("decodevalue") is not decodevalue:
+    if (
+        env_dict.get("encodekey") is not encodekey
+        or env_dict.get("decodevalue") is not decodevalue
+    ):
         _read_env_version = _fallback_read_env_version
         return False
     if not (callable(encodekey) and callable(encodevalue) and callable(decodevalue)):
@@ -240,68 +306,76 @@ def _configure_fast_environ(env: object) -> bool:
         if type(decoded_latest) is not str or decoded_latest != "latest":
             _read_env_version = _fallback_read_env_version
             return False
-        raw_map[encoded_latest] = _LATEST_VERSION
     except Exception:
         _read_env_version = _fallback_read_env_version
         return False
 
+    orig_env_typed = cast("_EnvironInstance", env)
     env_cls_typed = cast("_EnvironType", env_cls)
     env_dict_typed = cast("dict[str, object]", env_dict)
     env_data = cast("dict[object, object]", data)
+    orig_encodekey = cast("Callable[[str], object]", encodekey)
     orig_decode = cast("Callable[[object], str]", decodevalue)
 
     def _fast_read_env_version(
         canonicalize: bool = True,
         orig_env: object = env,
+        orig_env_attrs: _EnvironInstance = orig_env_typed,
         env_cls_obj: type[object] = env_cls,
         env_cls_attrs: _EnvironType = env_cls_typed,
         env_dict_ref: dict[str, object] = env_dict_typed,
         env_data_ref: dict[object, object] = env_data,
         env_key_obj: object = env_key,
+        encoded_latest_obj: object = encoded_latest,
         raw_type_obj: type[object] = raw_type,
+        orig_encodekey_fn: Callable[[str], object] = orig_encodekey,
         orig_decode_fn: Callable[[object], str] = orig_decode,
         raw_map_ref: dict[object, str] = raw_map,
         orig_get_fn: object = env_get,
         orig_getitem_fn: object = env_getitem,
     ) -> str:
         current_env = os.environ
-        if (
-            current_env is orig_env
-            and type(current_env) is env_cls_obj
-            and "get" not in env_dict_ref
-            and env_cls_attrs.get is orig_get_fn
-            and env_cls_attrs.__getitem__ is orig_getitem_fn
-            and env_cls_attrs.__getattribute__ is _OBJECT_GETATTRIBUTE
-        ):
+        if current_env is orig_env and type(current_env) is env_cls_obj:
             try:
-                if env_dict_ref["_data"] is env_data_ref:
+                if (
+                    env_cls_attrs.get is not orig_get_fn
+                    or env_cls_attrs.__getitem__ is not orig_getitem_fn
+                    or env_cls_attrs.__getattribute__ is not _OBJECT_GETATTRIBUTE
+                    or orig_env_attrs.__dict__ is not env_dict_ref
+                    or "get" in env_dict_ref
+                ):
+                    return _read_from_env(current_env, canonicalize)
+            except Exception:
+                return _read_from_env(current_env, canonicalize)
+
+            try:
+                data = orig_env_attrs._data
+                encodekey_fn = orig_env_attrs.encodekey
+                if data is env_data_ref and encodekey_fn is orig_encodekey_fn:
                     if env_key_obj not in env_data_ref:
                         return _LATEST_VERSION
                     raw = env_data_ref[env_key_obj]
-                    if (
-                        type(raw) is raw_type_obj
-                        and env_dict_ref["decodevalue"] is orig_decode_fn
-                    ):
+                    decode_fn = orig_env_attrs.decodevalue
+                    if decode_fn is orig_decode_fn and type(raw) is raw_type_obj:
+                        if raw == encoded_latest_obj:
+                            return _LATEST_VERSION if canonicalize else "latest"
                         try:
                             return raw_map_ref[raw]
                         except KeyError:
                             pass
-                        value = orig_decode_fn(raw)
-                        if canonicalize:
-                            try:
-                                return _CANONICAL_VERSIONS[value]
-                            except KeyError:
-                                return _load(value).unicode_version
-                        return value
+                    value = decode_fn(raw)
+                else:
+                    raw = data[encodekey_fn("UNICODE_VERSION")]
+                    value = orig_env_attrs.decodevalue(raw)
             except KeyError:
-                pass
-        value = current_env.get("UNICODE_VERSION", _LATEST_VERSION)
-        if canonicalize:
-            try:
-                return _CANONICAL_VERSIONS[value]
-            except KeyError:
-                return _load(value).unicode_version
-        return value
+                return _LATEST_VERSION
+            if canonicalize:
+                resolved = _CANONICAL_VERSIONS_GET(value)
+                if resolved is not None:
+                    return resolved
+                return _canonicalize_version(value)
+            return value
+        return _read_from_env(current_env, canonicalize)
 
     _read_env_version = _fast_read_env_version
     return True
@@ -322,20 +396,7 @@ def _resolve_version(unicode_version: str) -> str:
     resolved = _CANONICAL_VERSIONS_GET(unicode_version)
     if resolved is not None:
         return resolved
-    return _load(unicode_version).unicode_version
-
-
-if TYPE_CHECKING:
-
-    def _with_load_cache(fn: Callable[[str], CellTable]) -> _CachedLoad: ...
-
-else:
-
-    def _with_load_cache(fn):
-        setattr(fn, "cache_info", _load.cache_info)
-        setattr(fn, "cache_clear", _load.cache_clear)
-        setattr(fn, "cache_parameters", _load.cache_parameters)
-        return fn
+    return _canonicalize_version(unicode_version)
 
 
 @_with_load_cache
@@ -347,5 +408,10 @@ def load(unicode_version: str = "auto") -> CellTable:
 
     """
     if unicode_version == "auto":
-        unicode_version = _read_env_version(False)
-    return _load(unicode_version)
+        unicode_version = _read_env_version()
+    else:
+        resolved = _CANONICAL_VERSIONS_GET(unicode_version)
+        unicode_version = (
+            resolved if resolved is not None else _canonicalize_version(unicode_version)
+        )
+    return _load_canonical(unicode_version)
