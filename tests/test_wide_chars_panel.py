@@ -9,12 +9,14 @@ import pytest
 from rich import box
 from rich.align import AlignMethod
 from rich.cells import cell_len
-from rich.console import Console
+from rich.console import Console, OverflowMethod
 from rich.measure import Measurement
 from rich.padding import PaddingDimensions
 from rich.panel import Panel
+from rich.segment import Segment
+from rich.style import Style
 from rich.table import Table
-from rich.text import Text
+from rich.text import Span, Text
 
 LONG_CJK_TITLE = "很长的中文标题测试用于验证固定宽度面板不会被撑宽 🚀"
 LONG_CJK_SUBTITLE = "很长的中文副标题测试用于验证底部边框宽度一致 🔥"
@@ -451,3 +453,595 @@ def test_panel_explicit_overflow_ellipsis_on_title_and_subtitle_preserved() -> N
     assert "👍🏽" not in lines[2]
     assert title_ell.overflow == "ellipsis"
     assert subtitle_ell.overflow == "ellipsis"
+
+
+@pytest.mark.parametrize("box_style", [box.SQUARE, box.ROUNDED])
+def test_panel_narrow_width_5_ascii_title_and_subtitle_unpad_instead_of_blank_notch(
+    box_style: box.Box,
+) -> None:
+    """At width=5, single-cell titles/subtitles unpad to fit instead of rendering blank notches."""
+    console = _make_console(width=40)
+    panel = Panel("x", box=box_style, title="A", subtitle="B", width=5)
+    console.print(panel)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 3
+    assert [cell_len(line) for line in lines] == [5, 5, 5]
+    assert (
+        lines[0]
+        == f"{box_style.top_left}{box_style.top}A{box_style.top}{box_style.top_right}"
+    )
+    assert (
+        lines[2]
+        == f"{box_style.bottom_left}{box_style.bottom}B{box_style.bottom}{box_style.bottom_right}"
+    )
+
+
+@pytest.mark.parametrize(
+    "label,expected_visible",
+    [
+        ("中文", "中"),
+        ("，。", "，"),
+        ("1️⃣", "1️⃣"),
+        ("👍🏽", "👍🏽"),
+        ("☝🏽", "☝🏽"),
+        ("👨‍👩‍👧‍👦", "👨‍👩‍👧‍👦"),
+        ("🇨🇳", "🇨🇳"),
+        ("🚀", "🚀"),
+    ],
+)
+def test_panel_narrow_width_6_wide_char_title_and_subtitle_unpad_to_visible_glyph(
+    label: str, expected_visible: str
+) -> None:
+    """At width=6, 2-cell CJK/punctuation/emoji titles and subtitles unpad instead of blank notches."""
+    console = _make_console(width=40)
+    panel = Panel("x", box=box.SQUARE, title=label, subtitle=label, width=6)
+    console.print(panel)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 3
+    assert [cell_len(line) for line in lines] == [6, 6, 6]
+    assert lines[0] == f"┌─{expected_visible}─┐"
+    assert lines[2] == f"└─{expected_visible}─┘"
+
+
+@pytest.mark.parametrize("label", ["中文", "，。", "1️⃣", "👍🏽", "👨‍👩‍👧‍👦", "🚀"])
+def test_panel_narrow_width_5_two_cell_title_and_subtitle_emit_solid_borders(
+    label: str,
+) -> None:
+    """At width=5 (1 cell available), 2-cell titles/subtitles emit solid borders instead of blank notches."""
+    console = _make_console(width=40)
+    panel = Panel("x", box=box.SQUARE, title=label, subtitle=label, width=5)
+    console.print(panel)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 3
+    assert [cell_len(line) for line in lines] == [5, 5, 5]
+    assert lines[0] == "┌───┐"
+    assert lines[2] == "└───┘"
+
+
+def test_panel_narrow_ellipsis_title_and_subtitle_unpad_and_solid_fallback() -> None:
+    """Ellipsis titles/subtitles unpad at narrow widths (e.g. w=7 -> ┌─中…─┐) and emit solid borders when no char fits."""
+    title_cjk = Text("中文标题", overflow="ellipsis")
+    subtitle_cjk = Text("中文副标题", overflow="ellipsis")
+
+    # w=7 (3 cells available): unpads to "中…" instead of ghost-space "  …"
+    con_7 = _make_console(width=40)
+    con_7.print(
+        Panel("x", box=box.SQUARE, title=title_cjk, subtitle=subtitle_cjk, width=7)
+    )
+    lines_7 = con_7.export_text(styles=False).splitlines()
+    assert lines_7[0] == "┌─中…─┐"
+    assert lines_7[2] == "└─中…─┘"
+    assert [cell_len(line) for line in lines_7] == [7, 7, 7]
+
+    # w=6 (2 cells) and w=5 (1 cell): 2-cell char + ellipsis cannot fit -> solid borders
+    for width, expected_top, expected_bottom in (
+        (6, "┌────┐", "└────┘"),
+        (5, "┌───┐", "└───┘"),
+    ):
+        con_narrow = _make_console(width=40)
+        con_narrow.print(
+            Panel(
+                "x",
+                box=box.SQUARE,
+                title=title_cjk,
+                subtitle=subtitle_cjk,
+                width=width,
+            )
+        )
+        narrow_lines = con_narrow.export_text(styles=False).splitlines()
+        assert narrow_lines[0] == expected_top
+        assert narrow_lines[2] == expected_bottom
+        assert [cell_len(line) for line in narrow_lines] == [width, width, width]
+
+    # w=8 (4 cells): padded " 中…" keeps visible content -> unchanged padded behavior
+    con_8 = _make_console(width=40)
+    con_8.print(
+        Panel("x", box=box.SQUARE, title=title_cjk, subtitle=subtitle_cjk, width=8)
+    )
+    lines_8 = con_8.export_text(styles=False).splitlines()
+    assert lines_8[0] == "┌─ 中…─┐"
+    assert lines_8[2] == "└─ 中…─┘"
+    assert [cell_len(line) for line in lines_8] == [8, 8, 8]
+
+    # Short titles that fit unpadded under overflow="ellipsis" do not get erased into "…" / " …"
+    con_short = _make_console(width=40)
+    con_short.print(
+        Panel(
+            "x",
+            box=box.SQUARE,
+            title=Text("A", overflow="ellipsis"),
+            subtitle=Text("B", overflow="ellipsis"),
+            width=5,
+        )
+    )
+    short_lines = con_short.export_text(styles=False).splitlines()
+    assert short_lines[0] == "┌─A─┐"
+    assert short_lines[2] == "└─B─┘"
+
+    con_single_cjk = _make_console(width=40)
+    con_single_cjk.print(
+        Panel(
+            "x",
+            box=box.SQUARE,
+            title=Text("中", overflow="ellipsis"),
+            subtitle=Text("文", overflow="ellipsis"),
+            width=6,
+        )
+    )
+    single_cjk_lines = con_single_cjk.export_text(styles=False).splitlines()
+    assert single_cjk_lines[0] == "┌─中─┐"
+    assert single_cjk_lines[2] == "└─文─┘"
+
+    assert title_cjk.overflow == "ellipsis"
+    assert subtitle_cjk.overflow == "ellipsis"
+
+
+def test_panel_narrow_unpad_preserves_styles_spans_and_solid_border_style() -> None:
+    """Unpadded narrow titles/subtitles keep Text.style, markup spans, and panel/border styles intact."""
+    # 1. Text.style + panel background + border_style
+    con_style = _make_console(width=40)
+    panel_style = Panel(
+        "x",
+        box=box.SQUARE,
+        style="on blue",
+        border_style="yellow",
+        title=Text("中文", style="red"),
+        subtitle=Text("副题", style="green bold"),
+        width=6,
+    )
+    rendered_lines = con_style.render_lines(panel_style, con_style.options, pad=False)
+    expected_border = Style.parse("yellow on blue")
+    assert rendered_lines[0] == [
+        Segment("┌─", expected_border),
+        Segment("中", Style.parse("red on blue")),
+        Segment("─┐", expected_border),
+    ]
+    assert rendered_lines[2] == [
+        Segment("└─", expected_border),
+        Segment("副", Style.parse("green bold on blue")),
+        Segment("─┘", expected_border),
+    ]
+
+    # 2. Inner markup spans remain aligned to index 0 after unpadding (not shifted by +1)
+    con_spans = _make_console(width=40)
+    panel_spans = Panel(
+        "x",
+        box=box.SQUARE,
+        title="[bold cyan]中文[/][magenta]标题[/]",
+        subtitle="[bold green]副[/][yellow]题[/]",
+        width=6,
+    )
+    span_lines = con_spans.render_lines(panel_spans, con_spans.options, pad=False)
+    title_seg = span_lines[0][1]
+    subtitle_seg = span_lines[2][1]
+    assert title_seg.text == "中"
+    assert title_seg.style == Style.parse("bold cyan")
+    assert subtitle_seg.text == "副"
+    assert subtitle_seg.style == Style.parse("bold green")
+
+    # 3. Solid fallback at width=5 carries border_style cleanly
+    con_solid = _make_console(width=40)
+    panel_solid = Panel(
+        "x",
+        box=box.SQUARE,
+        style="on blue",
+        border_style="yellow",
+        title=Text("中文", style="red"),
+        subtitle=Text("中文", style="green"),
+        width=5,
+    )
+    solid_lines = con_solid.render_lines(panel_solid, con_solid.options, pad=False)
+    assert solid_lines[0] == [Segment("┌───┐", expected_border)]
+    assert solid_lines[2] == [Segment("└───┘", expected_border)]
+
+
+def test_panel_narrow_edge_cases_whitespace_ellipsis_literal_ignore_and_fit() -> None:
+    """Explicit whitespace, literal '…', overflow='ignore', and Panel.fit behave cleanly at narrow widths."""
+    # Explicit whitespace-only title keeps its space notch at both normal and narrow widths
+    con_ws_wide = _make_console(width=40)
+    con_ws_wide.print(Panel("x", box=box.SQUARE, title=" ", width=10))
+    ws_wide = con_ws_wide.export_text(styles=False).splitlines()
+    assert ws_wide[0] == "┌──   ───┐"
+
+    con_ws_narrow = _make_console(width=40)
+    con_ws_narrow.print(Panel("x", box=box.SQUARE, title=" ", width=5))
+    ws_narrow = con_ws_narrow.export_text(styles=False).splitlines()
+    assert ws_narrow[0] == "┌─ ─┐"
+
+    con_ws_ell = _make_console(width=40)
+    con_ws_ell.print(
+        Panel("x", box=box.SQUARE, title=Text(" ", overflow="ellipsis"), width=5)
+    )
+    ws_ell = con_ws_ell.export_text(styles=False).splitlines()
+    assert ws_ell[0] == "┌─ ─┐"
+
+    # Literal "…" and "……" are never erased into solid borders and preserve spans
+    con_lit_5 = _make_console(width=40)
+    lit_ellipsis = Text("…", overflow="ellipsis", spans=[Span(0, 1, "bold red")])
+    lit_lines_5 = con_lit_5.render_lines(
+        Panel("x", box=box.SQUARE, title=lit_ellipsis, width=5),
+        con_lit_5.options,
+        pad=False,
+    )
+    assert "".join(seg.text for seg in lit_lines_5[0]) == "┌─…─┐"
+    assert lit_lines_5[0][1].text == "…"
+    assert lit_lines_5[0][1].style == Style.parse("bold red")
+
+    con_lit_crop_6 = _make_console(width=40)
+    con_lit_crop_6.print(Panel("x", box=box.SQUARE, title="…", width=6))
+    assert con_lit_crop_6.export_text(styles=False).splitlines()[0] == "┌─ …─┐"
+
+    con_double_ell_5 = _make_console(width=40)
+    con_double_ell_5.print(
+        Panel("x", box=box.SQUARE, title=Text("……", overflow="ellipsis"), width=5)
+    )
+    assert con_double_ell_5.export_text(styles=False).splitlines()[0] == "┌─…─┐"
+
+    con_double_ell_6 = _make_console(width=40)
+    con_double_ell_6.print(
+        Panel("x", box=box.SQUARE, title=Text("……", overflow="ellipsis"), width=6)
+    )
+    assert con_double_ell_6.export_text(styles=False).splitlines()[0] == "┌─……─┐"
+
+    # overflow="ignore" still unpads at w=6 and falls back to solid at w=5 without mutating caller Text
+    title_ign = Text("中文", overflow="ignore")
+    subtitle_ign = Text("副题", overflow="ignore")
+    con_ign_6 = _make_console(width=40)
+    con_ign_6.print(
+        Panel("x", box=box.SQUARE, title=title_ign, subtitle=subtitle_ign, width=6)
+    )
+    ign_6 = con_ign_6.export_text(styles=False).splitlines()
+    assert ign_6[0] == "┌─中─┐"
+    assert ign_6[2] == "└─副─┘"
+
+    con_ign_5 = _make_console(width=40)
+    con_ign_5.print(
+        Panel("x", box=box.SQUARE, title=title_ign, subtitle=subtitle_ign, width=5)
+    )
+    ign_5 = con_ign_5.export_text(styles=False).splitlines()
+    assert ign_5[0] == "┌───┐"
+    assert ign_5[2] == "└───┘"
+    assert title_ign.overflow == "ignore"
+    assert subtitle_ign.overflow == "ignore"
+
+    # Normal padded widths remain untouched (w=7 with padded visible content)
+    con_norm_7 = _make_console(width=40)
+    con_norm_7.print(Panel("x", box=box.SQUARE, title="A", subtitle="中文", width=7))
+    norm_7 = con_norm_7.export_text(styles=False).splitlines()
+    assert norm_7[0] == "┌─ A ─┐"
+    assert norm_7[2] == "└─ 中─┘"
+
+    # Panel.fit on narrow Console(width=5/6/7) also unpads / solid-falls-back cleanly
+    con_fit_5 = _make_console(width=5)
+    con_fit_5.print(Panel.fit("x", box=box.SQUARE, title="中文", subtitle="A"))
+    fit_5 = con_fit_5.export_text(styles=False).splitlines()
+    assert fit_5[0] == "┌───┐"
+    assert fit_5[2] == "└─A─┘"
+
+    con_fit_6 = _make_console(width=6)
+    con_fit_6.print(Panel.fit("x", box=box.SQUARE, title="中文", subtitle="1️⃣"))
+    fit_6 = con_fit_6.export_text(styles=False).splitlines()
+    assert fit_6[0] == "┌─中─┐"
+    assert fit_6[2] == "└─1️⃣─┘"
+
+    # Zero-width prefix before CJK never fools surviving-content detection
+    con_zwsp_6 = _make_console(width=40)
+    con_zwsp_6.print(Panel("x", box=box.SQUARE, title="\u200b中文", width=6))
+    assert con_zwsp_6.export_text(styles=False).splitlines()[0] == "┌─\u200b中─┐"
+
+    con_zwsp_5 = _make_console(width=40)
+    con_zwsp_5.print(Panel("x", box=box.SQUARE, title="\u200b中文", width=5))
+    assert con_zwsp_5.export_text(styles=False).splitlines()[0] == "┌───┐"
+
+    con_zwsp_ell_7 = _make_console(width=40)
+    con_zwsp_ell_7.print(
+        Panel(
+            "x",
+            box=box.SQUARE,
+            title=Text("\u200b中文标题", overflow="ellipsis"),
+            width=7,
+        )
+    )
+    assert con_zwsp_ell_7.export_text(styles=False).splitlines()[0] == "┌─\u200b中…─┐"
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize("overflow", ["crop", "ellipsis", "fold", "ignore"])
+def test_panel_border_width_and_no_blank_notch_invariant_widths_1_to_20(
+    align: AlignMethod, overflow: OverflowMethod
+) -> None:
+    """Across widths 1..20, Panel borders always have exact width and never render erased blank/ghost-ellipsis notches."""
+    samples = (
+        "A",
+        "Hello",
+        "中文",
+        "中文标题",
+        "，。！？",
+        "1️⃣2️⃣",
+        "👍🏽",
+        "☝🏽",
+        "👨‍👩‍👧‍👦",
+        "🇺🇸\u200d🇬🇧",
+    )
+    for sample in samples:
+        title = Text(sample, overflow=overflow)
+        subtitle = Text(sample, overflow=overflow)
+        for width in range(1, 21):
+            console = _make_console(width=width)
+            panel = Panel(
+                "x",
+                box=box.SQUARE,
+                title=title,
+                title_align=align,
+                subtitle=subtitle,
+                subtitle_align=align,
+                padding=0,
+            )
+            console.print(panel)
+            lines = console.export_text(styles=False).splitlines()
+            assert lines
+            assert all(
+                cell_len(line) == width for line in lines
+            ), f"width={width}, sample={sample!r}, align={align}, overflow={overflow}, lines={lines!r}"
+            if width >= 5:
+                for border, left_corner, edge, right_corner in (
+                    (lines[0], "┌", "─", "┐"),
+                    (lines[-1], "└", "─", "┘"),
+                ):
+                    assert border.startswith(left_corner) and border.endswith(
+                        right_corner
+                    )
+                    inner = border[1:-1]
+                    if inner != edge * (width - 2):
+                        # Strip border chrome ("─") from the border interior; real content must remain
+                        content = inner.strip(edge)
+                        stripped = content.strip()
+                        assert (
+                            stripped != ""
+                        ), f"Blank notch at width={width}, sample={sample!r}, border={border!r}"
+                        assert (
+                            stripped != "…"
+                        ), f"Ghost ellipsis notch at width={width}, sample={sample!r}, border={border!r}"
+        assert title.overflow == overflow
+        assert subtitle.overflow == overflow
+
+
+def test_panel_narrow_zero_width_trapped_spaces_do_not_mask_erasure() -> None:
+    """Zero-width chars wrapping spaces (e.g. ZWSP/LRM) cannot fool surviving-content detection."""
+    # w=7 (3 cells): unpadded "\u200b \u200b中文" -> "\u200b \u200b中" fits visibly instead of blank notch
+    con_7 = _make_console(width=40)
+    con_7.print(
+        Panel(
+            "x",
+            box=box.SQUARE,
+            title="\u200b \u200b中文",
+            subtitle="\u200b \u200b中文",
+            width=7,
+        )
+    )
+    lines_7 = con_7.export_text(styles=False).splitlines()
+    assert lines_7[0] == "┌─\u200b \u200b中─┐"
+    assert lines_7[2] == "└─\u200b \u200b中─┘"
+
+    # w=6 (2 cells): neither padded nor unpadded can fit "中" -> solid borders instead of blank notch
+    con_6 = _make_console(width=40)
+    con_6.print(
+        Panel(
+            "x",
+            box=box.SQUARE,
+            title="\u200b \u200b中文",
+            subtitle="\u200b \u200b中文",
+            width=6,
+        )
+    )
+    lines_6 = con_6.export_text(styles=False).splitlines()
+    assert lines_6[0] == "┌────┐"
+    assert lines_6[2] == "└────┘"
+
+    # w=8 (4 cells) with overflow="ellipsis": unpads to "\u200b \u200b中…" instead of ghost ellipsis
+    con_8 = _make_console(width=40)
+    con_8.print(
+        Panel(
+            "x",
+            box=box.SQUARE,
+            title=Text("\u200b \u200b中文标题", overflow="ellipsis"),
+            subtitle=Text("\u200b \u200b中文副标题", overflow="ellipsis"),
+            width=8,
+        )
+    )
+    lines_8 = con_8.export_text(styles=False).splitlines()
+    assert lines_8[0] == "┌─\u200b \u200b中…─┐"
+    assert lines_8[2] == "└─\u200b \u200b中…─┘"
+
+    # BiDi LTR mark wrapping space before CJK also unpads cleanly
+    con_lrm = _make_console(width=40)
+    con_lrm.print(Panel("x", box=box.SQUARE, title="\u200e \u200e中文", width=7))
+    assert con_lrm.export_text(styles=False).splitlines()[0] == "┌─\u200e \u200e中─┐"
+
+
+@pytest.mark.parametrize("raw_title", ["\u0301", "\u200b", "\u200d", "\ufe0f"])
+@pytest.mark.parametrize("overflow", ["crop", "ellipsis"])
+def test_panel_narrow_zero_cell_only_title_and_subtitle_emit_solid_borders(
+    raw_title: str, overflow: OverflowMethod
+) -> None:
+    """Zero-cell-only titles/subtitles never corrupt border chrome or emit blank notches at width=5."""
+    console = _make_console(width=40)
+    panel = Panel(
+        "x",
+        box=box.SQUARE,
+        title=Text(raw_title, overflow=overflow),
+        subtitle=Text(raw_title, overflow=overflow),
+        width=5,
+    )
+    console.print(panel)
+    lines = console.export_text(styles=False).splitlines()
+    assert lines[0] == "┌───┐"
+    assert lines[2] == "└───┘"
+    assert [cell_len(line) for line in lines] == [5, 5, 5]
+
+
+def test_panel_narrow_empty_markup_title_and_subtitle_emit_solid_borders() -> None:
+    """Markup that renders to 0 cells emits solid borders at width=5 instead of blank notches."""
+    console = _make_console(width=40)
+    panel = Panel(
+        "x",
+        box=box.SQUARE,
+        title="[red][/red]",
+        subtitle="[bold][/bold]",
+        width=5,
+    )
+    console.print(panel)
+    lines = console.export_text(styles=False).splitlines()
+    assert lines[0] == "┌───┐"
+    assert lines[2] == "└───┘"
+
+
+def test_panel_narrow_leading_whitespace_literal_ellipsis_never_fakes_truncation_ellipsis() -> (
+    None
+):
+    """Leading-whitespace literal '…' titles emit solid borders when '…' cannot fit, and keep spans when it fits."""
+    # " …" at w=5 (1 cell): leading space consumes the cell -> solid border (matches crop)
+    styled_space_ell = Text(" …", overflow="ellipsis", spans=[Span(1, 2, "bold red")])
+    con_5 = _make_console(width=40)
+    con_5.print(
+        Panel(
+            "x",
+            box=box.SQUARE,
+            title=styled_space_ell,
+            subtitle=styled_space_ell,
+            width=5,
+        )
+    )
+    lines_5 = con_5.export_text(styles=False).splitlines()
+    assert lines_5[0] == "┌───┐"
+    assert lines_5[2] == "└───┘"
+
+    # " … " at w=5 -> solid border; at w=6 -> keeps styled literal "…"
+    styled_padded_ell = Text(" … ", overflow="ellipsis", spans=[Span(1, 2, "bold red")])
+    con_pad_5 = _make_console(width=40)
+    con_pad_5.print(Panel("x", box=box.SQUARE, title=styled_padded_ell, width=5))
+    assert con_pad_5.export_text(styles=False).splitlines()[0] == "┌───┐"
+
+    con_pad_6 = _make_console(width=40)
+    pad_6_segs = con_pad_6.render_lines(
+        Panel("x", box=box.SQUARE, title=styled_padded_ell, width=6),
+        con_pad_6.options,
+        pad=False,
+    )[0]
+    assert "".join(seg.text for seg in pad_6_segs) == "┌─ …─┐"
+    assert pad_6_segs[2] == Segment("…", Style.parse("bold red"))
+
+    # "     …" (5 leading spaces + "…") across w=5..9 -> solid borders; w=10 -> fits unpadded
+    for width in range(5, 10):
+        con_far = _make_console(width=40)
+        con_far.print(
+            Panel(
+                "x",
+                box=box.SQUARE,
+                title=Text("     …", overflow="ellipsis"),
+                width=width,
+            )
+        )
+        assert (
+            con_far.export_text(styles=False).splitlines()[0]
+            == f"┌{'─' * (width - 2)}┐"
+        )
+
+    con_far_10 = _make_console(width=40)
+    con_far_10.print(
+        Panel("x", box=box.SQUARE, title=Text("     …", overflow="ellipsis"), width=10)
+    )
+    assert con_far_10.export_text(styles=False).splitlines()[0] == "┌─     …─┐"
+
+    # Fullwidth space + "…": w=5,6 -> solid borders; w=7 -> fits unpadded
+    for width in (5, 6):
+        con_fw = _make_console(width=40)
+        con_fw.print(
+            Panel(
+                "x",
+                box=box.SQUARE,
+                title=Text("\u3000…", overflow="ellipsis"),
+                width=width,
+            )
+        )
+        assert (
+            con_fw.export_text(styles=False).splitlines()[0] == f"┌{'─' * (width - 2)}┐"
+        )
+    con_fw_7 = _make_console(width=40)
+    con_fw_7.print(
+        Panel("x", box=box.SQUARE, title=Text("\u3000…", overflow="ellipsis"), width=7)
+    )
+    assert con_fw_7.export_text(styles=False).splitlines()[0] == "┌─\u3000…─┐"
+
+
+def test_panel_subclass_unpadded_title_and_subtitle_behave_cleanly() -> None:
+    """Panel subclasses overriding _title/_subtitle without .pad(1) still truncate and fall back cleanly."""
+
+    class _UnpaddedPanel(Panel):
+        @property
+        def _title(self) -> Text | None:
+            if self.title is None:
+                return None
+            text = (
+                Text.from_markup(self.title)
+                if isinstance(self.title, str)
+                else self.title.copy()
+            )
+            text.end = ""
+            text.no_wrap = True
+            return text
+
+        @property
+        def _subtitle(self) -> Text | None:
+            if self.subtitle is None:
+                return None
+            text = (
+                Text.from_markup(self.subtitle)
+                if isinstance(self.subtitle, str)
+                else self.subtitle.copy()
+            )
+            text.end = ""
+            text.no_wrap = True
+            return text
+
+    for width, expected_top, expected_bottom in (
+        (5, "┌───┐", "└───┘"),
+        (6, "┌─中─┐", "└────┘"),
+        (7, "┌─中 ─┐", "└─中…─┘"),
+    ):
+        console = _make_console(width=40)
+        panel = _UnpaddedPanel(
+            "x",
+            box=box.SQUARE,
+            title="中文",
+            subtitle=Text("中文副标题", overflow="ellipsis"),
+            width=width,
+        )
+        console.print(panel)
+        lines = console.export_text(styles=False).splitlines()
+        assert lines[0] == expected_top
+        assert lines[2] == expected_bottom
+        assert [cell_len(line) for line in lines] == [width, width, width]

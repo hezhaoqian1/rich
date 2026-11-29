@@ -2,16 +2,35 @@ from typing import TYPE_CHECKING
 
 from .align import AlignMethod
 from .box import ROUNDED, Box
-from .cells import cell_len
+from .cells import cell_len, set_cell_size
 from .jupyter import JupyterMixin
 from .measure import Measurement, measure_renderables
 from .padding import Padding, PaddingDimensions
 from .segment import Segment
 from .style import Style, StyleType
-from .text import Text, TextType
+from .text import Span, Text, TextType
 
 if TYPE_CHECKING:
     from .console import Console, ConsoleOptions, RenderableType, RenderResult
+
+
+def _unpad_text(text: Text) -> Text:
+    """Return a copy of text with one leading and one trailing pad space removed."""
+    unpadded = text.blank_copy(text.plain[1:-1])
+    max_offset = len(unpadded.plain)
+    spans: list[Span] = []
+    for start, end, span_style in text.spans:
+        new_start = max(0, start - 1)
+        new_end = min(max_offset, end - 1)
+        if new_start < new_end:
+            spans.append(Span(new_start, new_end, span_style))
+    unpadded.spans = spans
+    return unpadded
+
+
+def _has_visible_content(text: str) -> bool:
+    """Return True if text contains at least one non-whitespace visible cell."""
+    return cell_len("".join(text.split())) > 0
 
 
 class Panel(JupyterMixin):
@@ -158,7 +177,7 @@ class Panel(JupyterMixin):
 
         def align_text(
             text: Text, width: int, align: str, character: str, style: Style
-        ) -> Text:
+        ) -> Text | None:
             """Gets new aligned text.
 
             Args:
@@ -169,14 +188,69 @@ class Panel(JupyterMixin):
                 style (Style): Border style
 
             Returns:
-                Text: New text instance
+                Text | None: New text instance, or None if no visible text fits.
             """
-            text = text.copy()
-            if text.overflow == "ignore":
-                text.overflow = "crop"
-            text.justify = None
-            text.truncate(width)
-            excess_space = width - cell_len(text.plain)
+
+            def truncate_candidate(candidate: Text) -> tuple[Text, bool]:
+                truncated = candidate.copy()
+                if truncated.overflow == "ignore":
+                    truncated.overflow = "crop"
+                truncated.justify = None
+                ellipsis_truncated = (
+                    truncated.overflow == "ellipsis"
+                    and cell_len(truncated.plain) > width
+                )
+                truncated.truncate(width)
+                return truncated, ellipsis_truncated
+
+            def has_surviving_content(plain: str, ellipsis_truncated: bool) -> bool:
+                prefix = plain[:-1] if ellipsis_truncated else plain
+                return _has_visible_content(prefix)
+
+            padded_plain = text.plain
+            padded_length = cell_len(padded_plain)
+            if padded_length <= width:
+                text = text.copy()
+                if text.overflow == "ignore":
+                    text.overflow = "crop"
+                text.justify = None
+                excess_space = width - padded_length
+            else:
+                can_unpad = (
+                    len(padded_plain) >= 2
+                    and padded_plain[0] == " "
+                    and padded_plain[-1] == " "
+                )
+                raw_plain = padded_plain[1:-1] if can_unpad else padded_plain
+                if cell_len(raw_plain) == 0:
+                    return None
+
+                raw_has_visible = _has_visible_content(raw_plain)
+                raw_is_ellipsis_only = raw_has_visible and not _has_visible_content(
+                    raw_plain.replace("…", "")
+                )
+
+                aligned, ellipsis_truncated = truncate_candidate(text)
+                padded_erased = (
+                    raw_has_visible or ellipsis_truncated
+                ) and not has_surviving_content(aligned.plain, ellipsis_truncated)
+                if padded_erased and can_unpad:
+                    aligned, ellipsis_truncated = truncate_candidate(_unpad_text(text))
+
+                if raw_has_visible:
+                    ignore_ellipsis = (
+                        ellipsis_truncated
+                        and raw_is_ellipsis_only
+                        and _has_visible_content(set_cell_size(raw_plain, width))
+                    )
+                    if not has_surviving_content(
+                        aligned.plain, ellipsis_truncated and not ignore_ellipsis
+                    ):
+                        return None
+
+                text = aligned
+                excess_space = width - cell_len(text.plain)
+
             if text.style:
                 text.stylize(console.get_style(text.style))
 
@@ -240,21 +314,24 @@ class Panel(JupyterMixin):
         if title_text is None or width <= 4:
             yield Segment(box.get_top([width - 2]), border_style)
         else:
-            title_text = align_text(
+            aligned_title = align_text(
                 title_text,
                 width - 4,
                 self.title_align,
                 box.top,
                 border_style,
             )
-            yield Segment(box.top_left + box.top, border_style)
-            yield from console.render(
-                title_text,
-                child_options.update(
-                    width=width - 4, justify="default", overflow="crop"
-                ),
-            )
-            yield Segment(box.top + box.top_right, border_style)
+            if aligned_title is None:
+                yield Segment(box.get_top([width - 2]), border_style)
+            else:
+                yield Segment(box.top_left + box.top, border_style)
+                yield from console.render(
+                    aligned_title,
+                    child_options.update(
+                        width=width - 4, justify="default", overflow="crop"
+                    ),
+                )
+                yield Segment(box.top + box.top_right, border_style)
 
         yield new_line
         for line in lines:
@@ -266,21 +343,24 @@ class Panel(JupyterMixin):
         if subtitle_text is None or width <= 4:
             yield Segment(box.get_bottom([width - 2]), border_style)
         else:
-            subtitle_text = align_text(
+            aligned_subtitle = align_text(
                 subtitle_text,
                 width - 4,
                 self.subtitle_align,
                 box.bottom,
                 border_style,
             )
-            yield Segment(box.bottom_left + box.bottom, border_style)
-            yield from console.render(
-                subtitle_text,
-                child_options.update(
-                    width=width - 4, justify="default", overflow="crop"
-                ),
-            )
-            yield Segment(box.bottom + box.bottom_right, border_style)
+            if aligned_subtitle is None:
+                yield Segment(box.get_bottom([width - 2]), border_style)
+            else:
+                yield Segment(box.bottom_left + box.bottom, border_style)
+                yield from console.render(
+                    aligned_subtitle,
+                    child_options.update(
+                        width=width - 4, justify="default", overflow="crop"
+                    ),
+                )
+                yield Segment(box.bottom + box.bottom_right, border_style)
 
         yield new_line
 
