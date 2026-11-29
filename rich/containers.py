@@ -1,4 +1,3 @@
-from itertools import zip_longest
 from typing import TYPE_CHECKING, Iterable, Iterator, TypeVar, overload
 
 if TYPE_CHECKING:
@@ -12,10 +11,15 @@ if TYPE_CHECKING:
     )
     from .text import Text
 
-from .cells import cell_len
+from .cells import cell_len, split_graphemes
 from .measure import Measurement
 
 T = TypeVar("T")
+
+
+def _is_control_char(character: str) -> bool:
+    codepoint = ord(character)
+    return codepoint < 0x20 or 0x7F <= codepoint < 0xA0
 
 
 class Renderables:
@@ -133,22 +137,58 @@ class Lines:
                     break
                 line.rstrip()
                 plain = line.plain
-                leading_len = len(plain) - len(plain.lstrip(" "))
-                if leading_len == len(plain):
-                    continue
                 tokens: list[Text] = []
-                if " " not in plain[leading_len:]:
+                words: list[Text] | None = None
+                words_size = 0
+                if " " in plain:
+                    if plain.isascii():
+                        leading_len = len(plain) - len(plain.lstrip(" "))
+                        if " " in plain[leading_len:]:
+                            if leading_len:
+                                leading, body = line.divide([leading_len])
+                                tokens.append(leading)
+                            else:
+                                body = line
+                            words = list(body.split(" "))
+                            words_size = leading_len + (
+                                sum(len(word.plain) for word in words)
+                                if plain.isprintable()
+                                else sum(cell_len(word.plain) for word in words)
+                            )
+                    else:
+                        grapheme_spans, total_width = split_graphemes(plain)
+                        leading_len = 0
+                        for start, end, _ in grapheme_spans:
+                            if plain[start] == " ":
+                                if end - start == 1:
+                                    leading_len += 1
+                                    continue
+                                if _is_control_char(plain[start + 1]):
+                                    leading_len = start + 1
+                            break
+                        space_offsets = [
+                            start
+                            for start, end, _ in grapheme_spans[leading_len:]
+                            if plain[start] == " "
+                            and (end - start == 1 or _is_control_char(plain[start + 1]))
+                        ]
+                        if space_offsets:
+                            divide_offsets: list[int] = (
+                                [leading_len] if leading_len else []
+                            )
+                            for offset in space_offsets:
+                                divide_offsets.append(offset)
+                                divide_offsets.append(offset + 1)
+                            parts = line.divide(divide_offsets)
+                            if leading_len:
+                                tokens.append(parts[0])
+                                words = parts[1::2]
+                            else:
+                                words = parts[0::2]
+                            words_size = total_width - len(space_offsets)
+                if words is None:
                     tokens.append(line)
                 else:
-                    if leading_len:
-                        leading, body = line.divide([leading_len])
-                        tokens.append(leading)
-                    else:
-                        body = line
-                    words = body.split(" ")
-                    words_size = leading_len + sum(
-                        cell_len(word.plain) for word in words
-                    )
                     num_spaces = len(words) - 1
                     spaces = [1 for _ in range(num_spaces)]
                     index = 0
@@ -157,13 +197,13 @@ class Lines:
                             spaces[len(spaces) - index - 1] += 1
                             num_spaces += 1
                             index = (index + 1) % len(spaces)
-                    for index, (word, next_word) in enumerate(
-                        zip_longest(words, words[1:])
-                    ):
+                    for index, word in enumerate(words):
                         tokens.append(word)
                         if index < len(spaces):
                             style = word.get_style_at_offset(console, -1)
-                            next_style = next_word.get_style_at_offset(console, 0)
+                            next_style = words[index + 1].get_style_at_offset(
+                                console, 0
+                            )
                             space_style = style if style == next_style else line.style
                             tokens.append(Text(" " * spaces[index], style=space_style))
                 self[line_index] = Text(

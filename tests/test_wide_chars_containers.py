@@ -10,6 +10,7 @@ from rich import box
 from rich.cells import cell_len
 from rich.console import Console
 from rich.containers import Lines
+from rich.control import STRIP_CONTROL_CODES
 from rich.style import Style
 from rich.table import Table
 from rich.text import Span, Text
@@ -263,7 +264,9 @@ def test_full_justify_all_spaces_and_leading_plus_trailing_spaces() -> None:
         "   单个缩进词",
         "last",
     ]
-    assert lines[1].spans == []
+    assert lines[1].style == ""
+    assert lines[1].spans == [Span(0, 0, "bold red")]
+    assert list(lines[1].render(console, end="")) == []
     assert cell_len(lines[2].plain) == 16
     assert cell_len(lines[3].plain) == 16
 
@@ -349,3 +352,340 @@ def test_full_justify_indented_tabs_internal_gaps_and_base_style_only() -> None:
     single_line = Lines([Text("  缩进 中文")])
     single_line.justify(console, 20, justify="full")
     assert [line.plain for line in single_line] == ["  缩进 中文"]
+
+
+def test_full_justify_styled_empty_and_whitespace_only_lines_normalize_style() -> None:
+    """Empty and whitespace-only non-final lines normalize base style via Text.join and keep metadata."""
+    console = _make_console(width=12)
+    metadata_line = Text(
+        "  \u3000  ",
+        style="on red",
+        spans=[Span(0, 5, "italic")],
+        overflow="ellipsis",
+        justify="full",
+        no_wrap=True,
+        end="",
+        tab_size=4,
+    )
+    lines = Lines(
+        [
+            Text(""),
+            Text("", style="on red"),
+            Text("    "),
+            Text("    ", style="on red"),
+            metadata_line,
+            Text("\u3000\u3000"),
+            Text("\u00a0\u00a0"),
+            Text("\t\t"),
+            Text("c"),
+        ]
+    )
+    lines.justify(console, 12, justify="full")
+
+    assert [line.plain for line in lines] == ["", "", "", "", "", "", "", "", "c"]
+    for idx in (0, 2, 5, 6, 7):
+        assert lines[idx].style == ""
+        assert lines[idx].spans == []
+    for idx in (1, 3, 4):
+        assert lines[idx].style == ""
+        assert lines[idx].spans == [Span(0, 0, "on red")]
+        assert list(lines[idx].render(console, end="")) == []
+
+    normalized = lines[4]
+    assert normalized is not metadata_line
+    assert normalized.overflow == "ellipsis"
+    assert normalized.justify == "full"
+    assert normalized.no_wrap is True
+    assert normalized.end == ""
+    assert normalized.tab_size == 4
+
+
+def test_full_justify_leading_spaces_followed_by_combining_mark_or_zwj() -> None:
+    """Leading-space split backs off before combining marks, ZWJ, VS16, or zero-width extenders."""
+    console = _make_console(width=12)
+    lines = Lines(
+        [
+            Text(
+                "  \u0301 a b",
+                style="bold red",
+                spans=[Span(0, 3, "not bold blue")],
+            ),
+            Text(
+                "  \u0301 a b",
+                style="bold red",
+                spans=[Span(0, 1, "not bold green"), Span(1, 3, "not bold blue")],
+            ),
+            Text("  \u200d🔥 a b"),
+            Text(
+                " \u0301 a b",
+                style="bold red",
+                spans=[Span(0, 2, "not bold blue")],
+            ),
+            Text(" \u200d🔥 a b"),
+            Text(
+                "  \ufe0f a b",
+                style="bold red",
+                spans=[Span(0, 3, "not bold blue")],
+            ),
+            Text(
+                "  \u200b a b",
+                style="bold red",
+                spans=[Span(0, 3, "not bold blue")],
+            ),
+            Text("last"),
+        ]
+    )
+    lines.justify(console, 12, justify="full")
+
+    assert lines[0].plain == "  \u0301    a    b"
+    assert cell_len(lines[0].plain) == 12
+    assert [(seg.text, seg.style) for seg in lines[0].render(console, end="")] == [
+        (" ", Style.parse("not bold blue")),
+        (" \u0301", Style.parse("not bold blue")),
+        ("    ", Style.parse("bold red")),
+        ("a", Style.parse("bold red")),
+        ("    ", Style.parse("bold red")),
+        ("b", Style.parse("bold red")),
+    ]
+
+    assert lines[1].plain == "  \u0301    a    b"
+    assert cell_len(lines[1].plain) == 12
+    assert [(seg.text, seg.style) for seg in lines[1].render(console, end="")] == [
+        (" ", Style.parse("not bold green")),
+        (" \u0301", Style.parse("not bold blue")),
+        ("    ", Style.parse("bold red")),
+        ("a", Style.parse("bold red")),
+        ("    ", Style.parse("bold red")),
+        ("b", Style.parse("bold red")),
+    ]
+
+    assert lines[2].plain == "  \u200d🔥    a    b"
+    assert cell_len(lines[2].plain) == 12
+
+    assert lines[3].plain == " \u0301    a     b"
+    assert cell_len(lines[3].plain) == 12
+    assert [(seg.text, seg.style) for seg in lines[3].render(console, end="")] == [
+        (" \u0301", Style.parse("not bold blue")),
+        ("    ", Style.parse("bold red")),
+        ("a", Style.parse("bold red")),
+        ("     ", Style.parse("bold red")),
+        ("b", Style.parse("bold red")),
+    ]
+
+    assert lines[4].plain == " \u200d🔥    a     b"
+    assert cell_len(lines[4].plain) == 12
+
+    assert lines[5].plain == "  \ufe0f    a    b"
+    assert cell_len(lines[5].plain) == 12
+    assert [(seg.text, seg.style) for seg in lines[5].render(console, end="")] == [
+        (" ", Style.parse("not bold blue")),
+        (" \ufe0f", Style.parse("not bold blue")),
+        ("    ", Style.parse("bold red")),
+        ("a", Style.parse("bold red")),
+        ("    ", Style.parse("bold red")),
+        ("b", Style.parse("bold red")),
+    ]
+
+    assert lines[6].plain == "  \u200b    a    b"
+    assert cell_len(lines[6].plain) == 12
+    assert [(seg.text, seg.style) for seg in lines[6].render(console, end="")] == [
+        (" ", Style.parse("not bold blue")),
+        (" \u200b", Style.parse("not bold blue")),
+        ("    ", Style.parse("bold red")),
+        ("a", Style.parse("bold red")),
+        ("    ", Style.parse("bold red")),
+        ("b", Style.parse("bold red")),
+    ]
+
+    assert lines[7].plain == "last"
+
+
+def test_full_justify_combining_or_zwj_single_word_and_internal_spaces() -> None:
+    """Single-word and internal-space combining/ZWJ clusters never split mid-grapheme or lose width."""
+    console = _make_console(width=12)
+    lines = Lines(
+        [
+            Text("  \u0301ab"),
+            Text("  \u200d🔥ab"),
+            Text("  \u0301"),
+            Text("  \u200d🔥"),
+            Text("a \u200d🔥 b"),
+            Text("a  \u200d🔥 b"),
+            Text("last"),
+        ]
+    )
+    lines.justify(console, 12, justify="full")
+
+    assert lines[0].plain == "  \u0301ab"
+    assert lines[1].plain == "  \u200d🔥ab"
+    assert lines[2].plain == "  \u0301"
+    assert lines[3].plain == "  \u200d🔥"
+    assert lines[4].plain == "a \u200d🔥         b"
+    assert cell_len(lines[4].plain) == 12
+    assert lines[5].plain == "a     \u200d🔥     b"
+    assert cell_len(lines[5].plain) == 12
+    assert lines[6].plain == "last"
+
+
+def test_full_justify_ascii_control_characters_preserve_space_boundaries() -> None:
+    """ASCII lines with surviving C0/DEL control characters justify all space boundaries and keep indent."""
+    console = _make_console(width=12)
+    lines = Lines(
+        [
+            Text("a \tfoo"),
+            Text("a \x00foo"),
+            Text("a \x1bfoo"),
+            Text("a \nfoo"),
+            Text("a \x7ffoo"),
+            Text("a \t b"),
+            Text("a \x00 b"),
+            Text("a  \t b"),
+            Text(
+                "  \t a b",
+                style="bold red",
+                spans=[Span(0, 2, "not bold green"), Span(2, 3, "not bold blue")],
+            ),
+            Text(
+                "  \t a b",
+                style="bold red",
+                spans=[Span(0, 3, "not bold blue")],
+            ),
+            Text("last"),
+        ]
+    )
+    lines.justify(console, 12, justify="full")
+
+    assert lines[0].plain == "a        \tfoo"
+    assert cell_len(lines[0].plain) == 12
+    assert lines[1].plain == "a        \x00foo"
+    assert cell_len(lines[1].plain) == 12
+    assert lines[2].plain == "a        \x1bfoo"
+    assert cell_len(lines[2].plain) == 12
+    assert lines[3].plain == "a        \nfoo"
+    assert cell_len(lines[3].plain) == 12
+    assert lines[4].plain == "a        \x7ffoo"
+    assert cell_len(lines[4].plain) == 12
+    assert lines[5].plain == "a     \t     b"
+    assert cell_len(lines[5].plain) == 12
+    assert lines[6].plain == "a     \x00     b"
+    assert cell_len(lines[6].plain) == 12
+    assert lines[7].plain == "a      \t    b"
+    assert cell_len(lines[7].plain) == 12
+
+    assert lines[8].plain == "  \t    a    b"
+    assert cell_len(lines[8].plain) == 12
+    assert [(seg.text, seg.style) for seg in lines[8].render(console, end="")] == [
+        ("  ", Style.parse("not bold green")),
+        ("\t", Style.parse("not bold blue")),
+        ("    ", Style.parse("bold red")),
+        ("a", Style.parse("bold red")),
+        ("    ", Style.parse("bold red")),
+        ("b", Style.parse("bold red")),
+    ]
+
+    assert lines[9].plain == "  \t    a    b"
+    assert cell_len(lines[9].plain) == 12
+    assert [(seg.text, seg.style) for seg in lines[9].render(console, end="")] == [
+        ("  ", Style.parse("not bold blue")),
+        ("\t", Style.parse("not bold blue")),
+        ("    ", Style.parse("bold red")),
+        ("a", Style.parse("bold red")),
+        ("    ", Style.parse("bold red")),
+        ("b", Style.parse("bold red")),
+    ]
+
+    assert lines[10].plain == "last"
+
+
+def test_full_justify_non_ascii_control_characters_and_zwj_hybrids() -> None:
+    """Non-ASCII lines with C0/DEL/C1 controls and control+ZWJ sequences justify space boundaries accurately."""
+    console = _make_console(width=18)
+    lines = Lines(
+        [
+            Text("中文 \t测试"),
+            Text("中文 \x00测试"),
+            Text("中文 \x80测试"),
+            Text("中文  \t 测试"),
+            Text(" \x80中文"),
+            Text("last"),
+        ]
+    )
+    lines.justify(console, 16, justify="full")
+
+    assert lines[0].plain == "中文        \t测试"
+    assert cell_len(lines[0].plain) == 16
+    assert lines[1].plain == "中文        \x00测试"
+    assert cell_len(lines[1].plain) == 16
+    assert lines[2].plain == "中文        \x80测试"
+    assert cell_len(lines[2].plain) == 16
+    assert lines[3].plain == "中文     \t   测试"
+    assert cell_len(lines[3].plain) == 16
+    assert lines[4].plain == " \x80中文"
+    assert lines[5].plain == "last"
+
+    zwj_lines = Lines(
+        [
+            Text("中文 \t\u200d🔥 测试"),
+            Text(
+                "  \t\u200d🔥 中文 测试",
+                style="bold red",
+                spans=[Span(0, 2, "not bold green"), Span(2, 5, "not bold blue")],
+            ),
+            Text(
+                "  \x80 中文 测试",
+                style="bold red",
+                spans=[Span(0, 2, "not bold green"), Span(2, 3, "not bold blue")],
+            ),
+            Text("last"),
+        ]
+    )
+    zwj_lines.justify(console, 18, justify="full")
+
+    assert zwj_lines[0].plain == "中文     \t\u200d🔥     测试"
+    assert cell_len(zwj_lines[0].plain) == 18
+
+    assert zwj_lines[1].plain == "  \t\u200d🔥    中文    测试"
+    assert cell_len(zwj_lines[1].plain) == 18
+    assert [(seg.text, seg.style) for seg in zwj_lines[1].render(console, end="")] == [
+        ("  ", Style.parse("not bold green")),
+        ("\t\u200d🔥", Style.parse("not bold blue")),
+        ("    ", Style.parse("bold red")),
+        ("中文", Style.parse("bold red")),
+        ("    ", Style.parse("bold red")),
+        ("测试", Style.parse("bold red")),
+    ]
+
+    assert zwj_lines[2].plain == "  \x80    中文    测试"
+    assert cell_len(zwj_lines[2].plain) == 18
+    assert [(seg.text, seg.style) for seg in zwj_lines[2].render(console, end="")] == [
+        ("  ", Style.parse("not bold green")),
+        ("\x80", Style.parse("not bold blue")),
+        ("    ", Style.parse("bold red")),
+        ("中文", Style.parse("bold red")),
+        ("    ", Style.parse("bold red")),
+        ("测试", Style.parse("bold red")),
+    ]
+
+    assert zwj_lines[3].plain == "last"
+
+
+def test_full_justify_all_c0_del_c1_control_codes_space_boundaries() -> None:
+    """Every surviving C0/DEL and C1 control code preserves space boundaries for both ASCII and CJK lines."""
+    console = _make_console(width=16)
+    surviving_ascii = [
+        chr(cp) for cp in (*range(0x20), 0x7F) if cp not in STRIP_CONTROL_CODES
+    ]
+    c1_controls = [chr(cp) for cp in range(0x80, 0xA0)]
+    assert len(surviving_ascii) == 28
+    assert len(c1_controls) == 32
+
+    for ctrl in (*surviving_ascii, *c1_controls):
+        ascii_lines = Lines([Text(f"a {ctrl}foo"), Text("last")])
+        ascii_lines.justify(console, 12, justify="full")
+        assert ascii_lines[0].plain == f"a        {ctrl}foo"
+        assert cell_len(ascii_lines[0].plain) == 12
+
+        cjk_lines = Lines([Text(f"中文 {ctrl}测试"), Text("last")])
+        cjk_lines.justify(console, 16, justify="full")
+        assert cjk_lines[0].plain == f"中文        {ctrl}测试"
+        assert cell_len(cjk_lines[0].plain) == 16
