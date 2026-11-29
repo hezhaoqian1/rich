@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import functools
 import io
+import os
 import random
 import re
+import subprocess
+import sys
 from collections.abc import Callable, Iterable
+from types import FunctionType, SimpleNamespace
+from typing import cast
 
 import pytest
 
+import rich
 from rich import box
 from rich.align import Align, VerticalAlignMethod
 from rich.cells import cell_len, split_graphemes
@@ -26,7 +33,7 @@ from rich.measure import Measurement
 from rich.padding import Padding, PaddingDimensions
 from rich.panel import Panel
 from rich.pretty import Pretty
-from rich.segment import Segment
+from rich.segment import ControlType, Segment
 from rich.style import Style, StyleType
 from rich.table import Column, Table, _Cell
 from rich.text import Text
@@ -2677,3 +2684,1487 @@ def test_table_rich_measure_width_dependent_uncollapsed_zero_collapse_and_mixed_
     cmc_uncoll.add_row("x")
     assert cmc_uncoll.__rich_measure__(con20, con20.options) == Measurement(9, 9)
     assert cmc_uncoll.seen_widths == [18, 7]
+
+
+@pytest.mark.parametrize("padding", [(0, 0), (0, 1), (1, 1)])
+def test_table_custom_console_render_lines_override_shapes_cells_and_borders(
+    padding: PaddingDimensions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overridden or monkeypatched Console.render_lines falls back to set_shape so borders stay intact."""
+
+    def _make_pair(
+        *, show_header: bool = False, show_footer: bool = False
+    ) -> tuple[Table, _SlowPathTable]:
+        fast = Table(
+            box=box.SQUARE,
+            padding=padding,
+            show_header=show_header,
+            show_footer=show_footer,
+        )
+        slow = _SlowPathTable(
+            box=box.SQUARE,
+            padding=padding,
+            show_header=show_header,
+            show_footer=show_footer,
+        )
+        for tbl in (fast, slow):
+            tbl.add_column("A", footer="FA", width=7, vertical="middle")
+            tbl.add_column("B", footer="FB", width=4, vertical="bottom")
+            tbl.add_row("x", "ok")
+        return fast, slow
+
+    def _assert_same_console_cls(
+        console_cls: type[Console],
+        *,
+        show_header: bool = False,
+        show_footer: bool = False,
+    ) -> list[str]:
+        fast, slow = _make_pair(show_header=show_header, show_footer=show_footer)
+        con_fast = console_cls(
+            file=io.StringIO(),
+            width=40,
+            height=40,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=False,
+            highlight=False,
+            _environ={},
+        )
+        con_slow = console_cls(
+            file=io.StringIO(),
+            width=40,
+            height=40,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=False,
+            highlight=False,
+            _environ={},
+        )
+        fast_segs = list(con_fast.render(fast))
+        slow_segs = list(con_slow.render(slow))
+        assert fast_segs == slow_segs
+        rendered_lines = [
+            "".join(seg.text for seg in line) for line in Segment.split_lines(fast_segs)
+        ]
+        assert rendered_lines
+        expected_width = cell_len(rendered_lines[0])
+        assert all(cell_len(line) == expected_width for line in rendered_lines)
+        return rendered_lines
+
+    class _OversizedAsciiConsole(Console):
+        def render_lines(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+            *,
+            style: Style | None = None,
+            pad: bool = True,
+            new_lines: bool = False,
+        ) -> list[list[Segment]]:
+            return [[Segment("BLOWOUT_WAY_TOO_LONG_1234567890", style)]]
+
+    class _OversizedWideCJKConsole(Console):
+        def render_lines(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+            *,
+            style: Style | None = None,
+            pad: bool = True,
+            new_lines: bool = False,
+        ) -> list[list[Segment]]:
+            return [[Segment("中文测试超长内容🚀", style)]]
+
+    class _UndersizedMultiLineConsole(Console):
+        def render_lines(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+            *,
+            style: Style | None = None,
+            pad: bool = True,
+            new_lines: bool = False,
+        ) -> list[list[Segment]]:
+            if isinstance(renderable, Padding) and renderable.renderable == "x":
+                return [[Segment("hi", style)], [Segment("中", style)]]
+            if renderable == "x":
+                return [[Segment("hi", style)], [Segment("中", style)]]
+            return [[Segment("a", style)]]
+
+    ascii_lines = _assert_same_console_cls(_OversizedAsciiConsole)
+    assert "BLOWOUT_WAY_TOO_LONG" not in "\n".join(ascii_lines)
+    cjk_lines = _assert_same_console_cls(
+        _OversizedWideCJKConsole, show_header=True, show_footer=True
+    )
+    assert all(not line.startswith(DANGLING_PREFIXES) for line in cjk_lines)
+    _assert_same_console_cls(_UndersizedMultiLineConsole, show_header=True)
+
+    # Instance-monkeypatched console.render_lines
+    con_mp_fast = _make_console(40)
+    con_mp_slow = _make_console(40)
+
+    def _mp_render_lines(
+        renderable: RenderableType,
+        options: ConsoleOptions | None = None,
+        *,
+        style: Style | None = None,
+        pad: bool = True,
+        new_lines: bool = False,
+    ) -> list[list[Segment]]:
+        return [[Segment("MONKEYPATCH_BLOWOUT_中文🚀999999", style)]]
+
+    monkeypatch.setattr(con_mp_fast, "render_lines", _mp_render_lines)
+    monkeypatch.setattr(con_mp_slow, "render_lines", _mp_render_lines)
+    assert "render_lines" in con_mp_fast.__dict__
+
+    fast_mp, slow_mp = _make_pair()
+    mp_fast_segs = list(con_mp_fast.render(fast_mp))
+    mp_slow_segs = list(con_mp_slow.render(slow_mp))
+    assert mp_fast_segs == mp_slow_segs
+    mp_lines = [
+        "".join(seg.text for seg in line) for line in Segment.split_lines(mp_fast_segs)
+    ]
+    assert mp_lines
+    assert len({cell_len(line) for line in mp_lines}) == 1
+
+
+def test_table_custom_console_render_and_get_style_overrides_bypass_direct_render(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overridden or monkeypatched Console.render and Console.get_style match slow-path Table._render."""
+
+    # 1. Subclass overriding Console.render inspecting Padding wrapper
+    class _InspectPaddingRenderConsole(Console):
+        def render(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+        ) -> Iterable[Segment]:
+            if isinstance(renderable, Padding):
+                yield Segment("SAW_PADDING")
+                return
+            yield from super().render(renderable, options)
+
+    fast_p = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+    slow_p = _SlowPathTable(box=box.SQUARE, padding=(0, 1), show_header=False)
+    for tbl in (fast_p, slow_p):
+        tbl.add_column("A", width=7)
+        tbl.add_column("B", width=4)
+        tbl.add_row("x", "ok")
+
+    con_p1 = _InspectPaddingRenderConsole(
+        file=io.StringIO(),
+        width=40,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    con_p2 = _InspectPaddingRenderConsole(
+        file=io.StringIO(),
+        width=40,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    segs_p1 = list(con_p1.render(fast_p))
+    segs_p2 = list(con_p2.render(slow_p))
+    assert segs_p1 == segs_p2
+    assert "SAW_PADDI" in "".join(seg.text for seg in segs_p1)
+
+    # 2. Subclass overriding Console.render that yields even when options.max_width < 1
+    class _AlwaysYieldRenderConsole(Console):
+        def render(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+        ) -> Iterable[Segment]:
+            if renderable == "TRIGGER":
+                yield Segment("XYZ")
+                return
+            yield from super().render(renderable, options)
+
+    fast_z = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+    slow_z = _SlowPathTable(box=box.SQUARE, padding=(0, 1), show_header=False)
+    for tbl in (fast_z, slow_z):
+        tbl.add_column("A")
+        tbl.add_column("B")
+        tbl.add_row("TRIGGER", "ok")
+
+    con_z1 = _AlwaysYieldRenderConsole(
+        file=io.StringIO(),
+        width=5,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    con_z2 = _AlwaysYieldRenderConsole(
+        file=io.StringIO(),
+        width=5,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    assert list(con_z1.render(fast_z)) == list(con_z2.render(slow_z))
+
+    # 3. Instance-monkeypatched console.render
+    con_mr1 = _make_console(40)
+    con_mr2 = _make_console(40)
+    orig_render = Console.render
+
+    def _make_mp_render(
+        con: Console,
+    ) -> Callable[[RenderableType, ConsoleOptions | None], Iterable[Segment]]:
+        def _mp_render(
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+        ) -> Iterable[Segment]:
+            if isinstance(renderable, Padding):
+                yield Segment("INST_PAD")
+                return
+            yield from orig_render(con, renderable, options)
+
+        return _mp_render
+
+    monkeypatch.setattr(con_mr1, "render", _make_mp_render(con_mr1))
+    monkeypatch.setattr(con_mr2, "render", _make_mp_render(con_mr2))
+    assert list(con_mr1.render(fast_p)) == list(con_mr2.render(slow_p))
+
+    # 4. Subclass and instance-monkeypatched Console.get_style (row_styles + cell styles)
+    class _AlternatingStyleConsole(Console):
+        def __init__(self) -> None:
+            super().__init__(
+                file=io.StringIO(),
+                width=40,
+                force_terminal=True,
+                legacy_windows=False,
+                color_system="truecolor",
+                markup=False,
+                highlight=False,
+                _environ={},
+            )
+            self._tick = 0
+
+        def get_style(
+            self, name: StyleType, *, default: StyleType | None = None
+        ) -> Style:
+            if name == "row_tok":
+                self._tick += 1
+                return Style(bgcolor="red" if self._tick % 2 else "blue")
+            return super().get_style(name, default=default)
+
+    fast_gs = Table(
+        box=box.SQUARE, padding=(0, 1), row_styles=["row_tok"], show_header=False
+    )
+    slow_gs = _SlowPathTable(
+        box=box.SQUARE, padding=(0, 1), row_styles=["row_tok"], show_header=False
+    )
+    for tbl in (fast_gs, slow_gs):
+        tbl.add_column("A", width=6)
+        tbl.add_row("r0")
+        tbl.add_row("r1")
+
+    con_gs1 = _AlternatingStyleConsole()
+    con_gs2 = _AlternatingStyleConsole()
+    segs_gs1 = [
+        seg
+        for seg in fast_gs._render(con_gs1, con_gs1.options, [8])
+        if isinstance(seg, Segment)
+    ]
+    segs_gs2 = [
+        seg
+        for seg in slow_gs._render(con_gs2, con_gs2.options, [8])
+        if isinstance(seg, Segment)
+    ]
+    assert segs_gs1 == segs_gs2
+    assert con_gs1._tick == 2
+    assert con_gs2._tick == 2
+    assert next(seg for seg in segs_gs1 if "r0" in seg.text).style == Style(
+        bgcolor="red"
+    )
+    assert next(seg for seg in segs_gs1 if "r1" in seg.text).style == Style(
+        bgcolor="blue"
+    )
+
+    con_mgs1 = _make_console(40)
+    con_mgs2 = _make_console(40)
+    orig_get_style = Console.get_style
+
+    def _make_mp_get_style(
+        con: Console,
+    ) -> tuple[Callable[..., Style], list[int]]:
+        calls = [0]
+
+        def _mp_get_style(
+            name: StyleType, *, default: StyleType | None = None
+        ) -> Style:
+            if name == "row_tok":
+                calls[0] += 1
+                return Style(bgcolor="green" if calls[0] % 2 else "magenta")
+            return orig_get_style(con, name, default=default)
+
+        return _mp_get_style, calls
+
+    mp_gs1, calls_mgs1 = _make_mp_get_style(con_mgs1)
+    mp_gs2, calls_mgs2 = _make_mp_get_style(con_mgs2)
+    monkeypatch.setattr(con_mgs1, "get_style", mp_gs1)
+    monkeypatch.setattr(con_mgs2, "get_style", mp_gs2)
+    segs_mgs1 = [
+        seg
+        for seg in fast_gs._render(con_mgs1, con_mgs1.options, [8])
+        if isinstance(seg, Segment)
+    ]
+    segs_mgs2 = [
+        seg
+        for seg in slow_gs._render(con_mgs2, con_mgs2.options, [8])
+        if isinstance(seg, Segment)
+    ]
+    assert segs_mgs1 == segs_mgs2
+    assert calls_mgs1[0] == 2
+    assert calls_mgs2[0] == 2
+    assert next(seg for seg in segs_mgs1 if "r0" in seg.text).style == Style(
+        bgcolor="green"
+    )
+    assert next(seg for seg in segs_mgs1 if "r1" in seg.text).style == Style(
+        bgcolor="magenta"
+    )
+
+
+def test_table_direct_render_overflow_ignore_custom_renderables_and_narrow_widths_parity() -> (
+    None
+):
+    """Unmodified Console direct-render matches slow path for overflow='ignore', custom oversized cells, links, and narrow widths."""
+
+    class _OversizedRenderable:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            yield Segment(self._text)
+
+        def __rich_measure__(
+            self, console: Console, options: ConsoleOptions
+        ) -> Measurement:
+            return Measurement(1, 3)
+
+    class _ControlOversizedRenderable:
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            yield Segment("", control=[(ControlType.BELL,)])
+            yield Segment("中文测试超长内容🚀")
+            yield Segment("", control=[(ControlType.BELL,)])
+            yield Segment("\n")
+            yield Segment("AB")
+            yield Segment("", control=[(ControlType.BELL,)])
+
+        def __rich_measure__(
+            self, console: Console, options: ConsoleOptions
+        ) -> Measurement:
+            return Measurement(2, 5)
+
+    class _CustomStyle(Style):
+        pass
+
+    def _norm_segments(
+        segments: list[Segment],
+    ) -> list[tuple[str, object, object]]:
+        seen_links: dict[str, int] = {}
+        normalized: list[tuple[str, object, object]] = []
+        for seg in segments:
+            st = seg.style
+            if st is not None and st.link:
+                lid = seen_links.setdefault(st._link_id, len(seen_links))
+                st_key: object = (
+                    type(st),
+                    st.color,
+                    st.bgcolor,
+                    st.bold,
+                    st.italic,
+                    st.link,
+                    lid,
+                )
+            else:
+                st_key = (type(st) if st is not None else None, st)
+            normalized.append((seg.text, st_key, seg.control))
+        return normalized
+
+    # 1. overflow="ignore" (str, Text, CJK/emoji straddling clip boundary, padded & unpadded)
+    for padding in ((0, 0), (0, 1), (1, 1)):
+        for pad_edge in (True, False):
+            for collapse_padding in (False, True):
+                for cell_a in (
+                    "X" * 30,
+                    "中文测试超长内容🚀",
+                    Text("X" * 30, overflow="ignore"),
+                    Text("中文测试超长内容🚀", overflow="ignore", no_wrap=True),
+                    _OversizedRenderable("X" * 30),
+                    _OversizedRenderable("中文测试超长内容🚀"),
+                    _ControlOversizedRenderable(),
+                ):
+                    fast = Table(
+                        box=box.SQUARE,
+                        padding=padding,
+                        pad_edge=pad_edge,
+                        collapse_padding=collapse_padding,
+                        show_header=True,
+                        show_footer=True,
+                    )
+                    slow = _SlowPathTable(
+                        box=box.SQUARE,
+                        padding=padding,
+                        pad_edge=pad_edge,
+                        collapse_padding=collapse_padding,
+                        show_header=True,
+                        show_footer=True,
+                    )
+                    for tbl in (fast, slow):
+                        tbl.add_column(
+                            "A",
+                            footer="FA",
+                            width=7,
+                            overflow="ignore",
+                            no_wrap=True,
+                        )
+                        tbl.add_column("B", footer="FB", vertical="bottom")
+                        tbl.add_row(cell_a, "ok")
+
+                    con1 = _make_console(40)
+                    con2 = _make_console(40)
+                    s1 = list(con1.render(fast))
+                    s2 = list(con2.render(slow))
+                    assert _norm_segments(s1) == _norm_segments(s2)
+                    lines = [
+                        "".join(seg.text for seg in line)
+                        for line in Segment.split_lines(s1)
+                    ]
+                    assert lines
+                    expected_w = cell_len(lines[0])
+                    assert all(cell_len(line) == expected_w for line in lines)
+
+    # 2. Direct _render across width=0, inner_width=0 (pad_left+pad_right >= width), links, Style subclasses
+    for col_style in (
+        "",
+        "red",
+        Style(color="cyan", link="https://example.com"),
+        _CustomStyle(color="green"),
+    ):
+        for padding in ((0, 0), (0, 1), (1, 1), (0, 2)):
+            for widths in ([0, 5], [1, 5], [2, 5], [1, 1], [0, 0]):
+                fast_n = Table(box=box.SQUARE, padding=padding, show_header=False)
+                slow_n = _SlowPathTable(
+                    box=box.SQUARE, padding=padding, show_header=False
+                )
+                for tbl in (fast_n, slow_n):
+                    tbl.add_column("A", style=col_style, overflow="ignore")
+                    tbl.add_column("B", style="blue")
+                    tbl.add_row(_OversizedRenderable("中文测试超长内容🚀"), "ok")
+                con_n1 = _make_console(30)
+                con_n2 = _make_console(30)
+                sn1 = [
+                    seg
+                    for seg in fast_n._render(con_n1, con_n1.options, widths)
+                    if isinstance(seg, Segment)
+                ]
+                sn2 = [
+                    seg
+                    for seg in slow_n._render(con_n2, con_n2.options, widths)
+                    if isinstance(seg, Segment)
+                ]
+                assert _norm_segments(sn1) == _norm_segments(sn2)
+
+    # 3. pad_edge=False zeroing all 4 pads on a linked multi-line cell keeps exact OSC-8 link_id parity
+    link_style = Style(color="cyan", link="https://example.com")
+    fast_lp = Table(
+        box=box.SQUARE,
+        padding=(0, 1),
+        pad_edge=False,
+        show_header=False,
+        show_edge=False,
+    )
+    slow_lp = _SlowPathTable(
+        box=box.SQUARE,
+        padding=(0, 1),
+        pad_edge=False,
+        show_header=False,
+        show_edge=False,
+    )
+    for tbl in (fast_lp, slow_lp):
+        tbl.add_column("A", width=5, style=link_style, overflow="fold")
+        tbl.add_row("X" * 12)
+    con_lp1 = _make_console(20)
+    con_lp2 = _make_console(20)
+    assert _norm_segments(list(con_lp1.render(fast_lp))) == _norm_segments(
+        list(con_lp2.render(slow_lp))
+    )
+
+
+def test_table_class_level_and_pre_import_console_monkeypatch_bypass_direct_render(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Class-level and pre-import monkeypatching of Console methods (incl. @functools.wraps) disables fast paths."""
+    orig_render_lines = Console.render_lines
+    orig_render = Console.render
+    orig_get_style = Console.get_style
+    orig_render_str = Console.render_str
+
+    # 1. Class-level monkeypatch of Console.render_lines (plain + @functools.wraps)
+    for use_wraps in (False, True):
+        for padding in ((0, 0), (0, 1), (1, 1)):
+
+            def _cls_render_lines(
+                self: Console,
+                renderable: RenderableType,
+                options: ConsoleOptions | None = None,
+                *,
+                style: Style | None = None,
+                pad: bool = True,
+                new_lines: bool = False,
+            ) -> list[list[Segment]]:
+                return [[Segment("CLASS_BLOWOUT_中文🚀1234567890", style)]]
+
+            patched_rl = (
+                functools.wraps(orig_render_lines)(_cls_render_lines)
+                if use_wraps
+                else _cls_render_lines
+            )
+            with monkeypatch.context() as mp:
+                mp.setattr(Console, "render_lines", patched_rl)
+                fast = Table(box=box.SQUARE, padding=padding, show_header=False)
+                slow = _SlowPathTable(
+                    box=box.SQUARE, padding=padding, show_header=False
+                )
+                for tbl in (fast, slow):
+                    tbl.add_column("A", width=6)
+                    tbl.add_column("B", width=4)
+                    tbl.add_row("x", "ok")
+                con1 = _make_console(40)
+                con2 = _make_console(40)
+                s1 = list(con1.render(fast))
+                s2 = list(con2.render(slow))
+                assert s1 == s2
+                rendered_lines = [
+                    "".join(seg.text for seg in line)
+                    for line in Segment.split_lines(s1)
+                ]
+                assert rendered_lines
+                assert "CLASS_BLOWOUT_中文🚀1234567890" not in "\n".join(rendered_lines)
+                assert len({cell_len(line) for line in rendered_lines}) == 1
+
+    # 2. Class-level monkeypatch of Console.render (plain + @functools.wraps)
+    for use_wraps in (False, True):
+
+        def _cls_render(
+            self: Console,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+        ) -> Iterable[Segment]:
+            if isinstance(renderable, Padding):
+                yield Segment("CLS_SAW_PADDING")
+                return
+            yield from orig_render(self, renderable, options)
+
+        patched_r = (
+            functools.wraps(orig_render)(_cls_render) if use_wraps else _cls_render
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(Console, "render", patched_r)
+            fast_r = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+            slow_r = _SlowPathTable(box=box.SQUARE, padding=(0, 1), show_header=False)
+            for tbl in (fast_r, slow_r):
+                tbl.add_column("A", width=10)
+                tbl.add_row("x")
+            con_r1 = _make_console(40)
+            con_r2 = _make_console(40)
+            sr1 = list(con_r1.render(fast_r))
+            sr2 = list(con_r2.render(slow_r))
+            assert sr1 == sr2
+            assert "CLS_SAW_PA" in "".join(seg.text for seg in sr1)
+
+    # 3. Class-level monkeypatch of Console.get_style (plain + @functools.wraps)
+    for use_wraps in (False, True):
+        calls = [0]
+
+        def _cls_get_style(
+            self: Console,
+            name: StyleType,
+            *,
+            default: StyleType | None = None,
+        ) -> Style:
+            if name == "row_tok":
+                calls[0] += 1
+                return Style(bgcolor="red" if calls[0] % 2 else "blue")
+            return orig_get_style(self, name, default=default)
+
+        patched_gs = (
+            functools.wraps(orig_get_style)(_cls_get_style)
+            if use_wraps
+            else _cls_get_style
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(Console, "get_style", patched_gs)
+            fast_gs = Table(
+                box=box.SQUARE,
+                padding=(0, 1),
+                row_styles=["row_tok"],
+                show_header=False,
+            )
+            slow_gs = _SlowPathTable(
+                box=box.SQUARE,
+                padding=(0, 1),
+                row_styles=["row_tok"],
+                show_header=False,
+            )
+            for tbl in (fast_gs, slow_gs):
+                tbl.add_column("A", width=6)
+                tbl.add_row("r0")
+                tbl.add_row("r1")
+            con_g1 = _make_console(40)
+            con_g2 = _make_console(40)
+            calls[0] = 0
+            sg1 = [
+                seg
+                for seg in fast_gs._render(con_g1, con_g1.options, [8])
+                if isinstance(seg, Segment)
+            ]
+            fast_ticks = calls[0]
+            calls[0] = 0
+            sg2 = [
+                seg
+                for seg in slow_gs._render(con_g2, con_g2.options, [8])
+                if isinstance(seg, Segment)
+            ]
+            slow_ticks = calls[0]
+            assert sg1 == sg2
+            assert fast_ticks == 2
+            assert slow_ticks == 2
+            assert next(seg for seg in sg1 if "r0" in seg.text).style == Style(
+                bgcolor="red"
+            )
+            assert next(seg for seg in sg1 if "r1" in seg.text).style == Style(
+                bgcolor="blue"
+            )
+
+    # 4. Class-level monkeypatch of Console.render_str disables str measurement fast path
+    def _cls_render_str(
+        self: Console,
+        text: str,
+        *,
+        style: StyleType = "",
+        justify: JustifyMethod | None = None,
+        overflow: OverflowMethod | None = None,
+        emoji: bool | None = None,
+        markup: bool | None = None,
+        highlight: bool | None = None,
+        highlighter: HighlighterType | None = None,
+    ) -> Text:
+        if text == "x":
+            return Text("EXPANDED_WIDE_TEXT", justify=justify, overflow=overflow)
+        return orig_render_str(
+            self,
+            text,
+            style=style,
+            justify=justify,
+            overflow=overflow,
+            emoji=emoji,
+            markup=markup,
+            highlight=highlight,
+            highlighter=highlighter,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Console, "render_str", functools.wraps(orig_render_str)(_cls_render_str)
+        )
+        fast_rs = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+        slow_rs = _SlowPathTable(box=box.SQUARE, padding=(0, 1), show_header=False)
+        for tbl in (fast_rs, slow_rs):
+            tbl.add_column("A")
+            tbl.add_row("x")
+        con_rs = _make_console(40)
+        m_fast = fast_rs.__rich_measure__(con_rs, con_rs.options)
+        m_slow = slow_rs.__rich_measure__(con_rs, con_rs.options)
+        assert m_fast == m_slow
+        assert m_fast == Measurement(22, 22)
+
+    # 5. Subclass overriding __getattribute__ to intercept render_lines
+    class _CustomGetAttributeConsole(Console):
+        def __getattribute__(self, name: str) -> object:
+            if name == "render_lines":
+
+                def _intercept(
+                    renderable: RenderableType,
+                    options: ConsoleOptions | None = None,
+                    *,
+                    style: Style | None = None,
+                    pad: bool = True,
+                    new_lines: bool = False,
+                ) -> list[list[Segment]]:
+                    return [[Segment("GETATTR_BLOWOUT_9999999999", style)]]
+
+                return _intercept
+            return object.__getattribute__(self, name)
+
+    fast_ga = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+    slow_ga = _SlowPathTable(box=box.SQUARE, padding=(0, 1), show_header=False)
+    for tbl in (fast_ga, slow_ga):
+        tbl.add_column("A", width=6)
+        tbl.add_row("x")
+    con_ga1 = _CustomGetAttributeConsole(
+        file=io.StringIO(),
+        width=40,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    con_ga2 = _CustomGetAttributeConsole(
+        file=io.StringIO(),
+        width=40,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    s_ga1 = list(con_ga1.render(fast_ga))
+    s_ga2 = list(con_ga2.render(slow_ga))
+    assert s_ga1 == s_ga2
+    ga_lines = [
+        "".join(seg.text for seg in line) for line in Segment.split_lines(s_ga1)
+    ]
+    assert ga_lines
+    assert len({cell_len(line) for line in ga_lines}) == 1
+
+    # 6. Pre-import monkeypatching with @functools.wraps in a fresh Python subprocess
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(rich.__file__)))
+    pre_import_script = """
+import functools, io, sys
+sys.path.insert(0, sys.argv[1])
+from rich import box
+from rich.cells import cell_len
+from rich.console import Console
+from rich.padding import Padding
+from rich.segment import Segment
+from rich.style import Style
+
+assert "rich.table" not in sys.modules
+
+orig_rl = Console.render_lines
+orig_r = Console.render
+orig_gs = Console.get_style
+
+mode = {"rl_blowout": True, "r_pad": False, "gs_tick": 0}
+
+@functools.wraps(orig_rl)
+def patched_rl(self, renderable, options=None, *, style=None, pad=True, new_lines=False):
+    if mode["rl_blowout"]:
+        return [[Segment("PREIMPORT_BLOWOUT_中文🚀1234567890", style)]]
+    return orig_rl(self, renderable, options, style=style, pad=pad, new_lines=new_lines)
+
+@functools.wraps(orig_r)
+def patched_r(self, renderable, options=None):
+    if mode["r_pad"] and isinstance(renderable, Padding):
+        yield Segment("PRE_SAW_PAD")
+        return
+    yield from orig_r(self, renderable, options)
+
+@functools.wraps(orig_gs)
+def patched_gs(self, name, *, default=None):
+    if name == "row_tok":
+        mode["gs_tick"] += 1
+        return Style(bgcolor="red" if mode["gs_tick"] % 2 else "blue")
+    return orig_gs(self, name, default=default)
+
+Console.render_lines = patched_rl
+Console.render = patched_r
+Console.get_style = patched_gs
+
+from rich.table import Table
+
+def mk():
+    return Console(
+        file=io.StringIO(),
+        width=40,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+
+# (a) Pre-import Console.render_lines blowout must be shaped
+t1 = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+t1.add_column("A", width=6)
+t1.add_column("B", width=4)
+t1.add_row("x", "ok")
+c1 = mk()
+segs1 = list(c1.render(t1))
+lines1 = ["".join(s.text for s in line) for line in Segment.split_lines(segs1)]
+assert lines1 and len({cell_len(l) for l in lines1}) == 1, lines1
+assert "PREIMPORT_BLOWOUT_中文🚀1234567890" not in "\\n".join(lines1)
+
+# (b) Pre-import Console.render must see Padding wrapper
+mode["rl_blowout"] = False
+mode["r_pad"] = True
+t2 = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+t2.add_column("A", width=11)
+t2.add_row("x")
+c2 = mk()
+segs2 = list(c2.render(t2))
+assert "PRE_SAW_PAD" in "".join(s.text for s in segs2)
+
+# (c) Pre-import Console.get_style must not cache row styles
+mode["r_pad"] = False
+mode["gs_tick"] = 0
+t3 = Table(box=box.SQUARE, padding=(0, 1), row_styles=["row_tok"], show_header=False)
+t3.add_column("A", width=6)
+t3.add_row("r0")
+t3.add_row("r1")
+c3 = mk()
+segs3 = [s for s in t3._render(c3, c3.options, [8]) if isinstance(s, Segment)]
+assert mode["gs_tick"] == 2, mode["gs_tick"]
+assert next(s for s in segs3 if "r0" in s.text).style == Style(bgcolor="red")
+assert next(s for s in segs3 if "r1" in s.text).style == Style(bgcolor="blue")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", pre_import_script, repo_root],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_table_duck_typed_console_proxies_measure_and_render_without_attribute_error() -> (
+    None
+):
+    """Duck-typed Console proxies (SimpleNamespace, __getattr__, __slots__) measure and render identically."""
+    real_con = _make_console(40)
+
+    ns_proxy = SimpleNamespace(
+        get_style=real_con.get_style,
+        render_lines=real_con.render_lines,
+        render=real_con.render,
+        render_str=real_con.render_str,
+        safe_box=real_con.safe_box,
+        tab_size=real_con.tab_size,
+        options=real_con.options,
+    )
+
+    class _GetAttrConsoleProxy:
+        def __init__(self, inner: Console) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    class _SlotsConsoleProxy:
+        __slots__ = ("_inner",)
+
+        def __init__(self, inner: Console) -> None:
+            self._inner = inner
+
+        @property
+        def safe_box(self) -> bool:
+            return self._inner.safe_box
+
+        @property
+        def tab_size(self) -> int:
+            return self._inner.tab_size
+
+        @property
+        def options(self) -> ConsoleOptions:
+            return self._inner.options
+
+        def get_style(
+            self, name: StyleType, *, default: StyleType | None = None
+        ) -> Style:
+            return self._inner.get_style(name, default=default)
+
+        def render_lines(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+            *,
+            style: Style | None = None,
+            pad: bool = True,
+            new_lines: bool = False,
+        ) -> list[list[Segment]]:
+            return self._inner.render_lines(
+                renderable, options, style=style, pad=pad, new_lines=new_lines
+            )
+
+        def render(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+        ) -> Iterable[Segment]:
+            return self._inner.render(renderable, options)
+
+        def render_str(
+            self,
+            text: str,
+            *,
+            style: StyleType = "",
+            justify: JustifyMethod | None = None,
+            overflow: OverflowMethod | None = None,
+            emoji: bool | None = None,
+            markup: bool | None = None,
+            highlight: bool | None = None,
+            highlighter: HighlighterType | None = None,
+        ) -> Text:
+            return self._inner.render_str(
+                text,
+                style=style,
+                justify=justify,
+                overflow=overflow,
+                emoji=emoji,
+                markup=markup,
+                highlight=highlight,
+                highlighter=highlighter,
+            )
+
+    getattr_proxy = _GetAttrConsoleProxy(real_con)
+    slots_proxy = _SlotsConsoleProxy(real_con)
+    assert not hasattr(slots_proxy, "__dict__")
+
+    table = Table(
+        box=box.SQUARE,
+        padding=(0, 1),
+        row_styles=["dim"],
+        show_header=True,
+        show_footer=True,
+    )
+    table.add_column("A", footer="FA")
+    table.add_column("B", footer="FB", width=6)
+    table.add_row("hello", "world")
+    table.add_row("中文🚀", "ok")
+
+    expected_measure = table.__rich_measure__(real_con, real_con.options)
+    expected_console = list(table.__rich_console__(real_con, real_con.options))
+    expected_render = list(table._render(real_con, real_con.options, [10, 8]))
+
+    for proxy in (ns_proxy, getattr_proxy, slots_proxy):
+        typed_proxy = cast(Console, proxy)
+        assert table.__rich_measure__(typed_proxy, real_con.options) == expected_measure
+        assert (
+            list(table.__rich_console__(typed_proxy, real_con.options))
+            == expected_console
+        )
+        assert (
+            list(table._render(typed_proxy, real_con.options, [10, 8]))
+            == expected_render
+        )
+
+    # Stateful duck-typed SimpleNamespace proxy with alternating get_style must not cache row_styles
+    tick = [0]
+
+    def _stateful_get_style(
+        name: StyleType, *, default: StyleType | None = None
+    ) -> Style:
+        if name == "row_tok":
+            tick[0] += 1
+            return Style(bgcolor="red" if tick[0] % 2 else "blue")
+        return real_con.get_style(name, default=default)
+
+    stateful_ns = SimpleNamespace(
+        get_style=_stateful_get_style,
+        render_lines=real_con.render_lines,
+        render=real_con.render,
+        render_str=real_con.render_str,
+        safe_box=real_con.safe_box,
+        tab_size=real_con.tab_size,
+        options=real_con.options,
+    )
+    tbl_stateful = Table(
+        box=box.SQUARE, padding=(0, 1), row_styles=["row_tok"], show_header=False
+    )
+    tbl_stateful.add_column("A", width=6)
+    tbl_stateful.add_row("r0")
+    tbl_stateful.add_row("r1")
+    segs_stateful = [
+        seg
+        for seg in tbl_stateful._render(
+            cast(Console, stateful_ns), real_con.options, [8]
+        )
+        if isinstance(seg, Segment)
+    ]
+    assert tick[0] == 2
+    assert next(seg for seg in segs_stateful if "r0" in seg.text).style == Style(
+        bgcolor="red"
+    )
+    assert next(seg for seg in segs_stateful if "r1" in seg.text).style == Style(
+        bgcolor="blue"
+    )
+
+
+def test_table_theme_none_override_parity_with_and_without_padding() -> None:
+    """Theme overriding 'none' applies through Padding when padded and matches slow path across all paddings."""
+
+    class _CustomNullStyle(Style):
+        pass
+
+    def _norm_segments(
+        segments: list[Segment],
+    ) -> list[tuple[str, object, object]]:
+        seen_links: dict[str, int] = {}
+        normalized: list[tuple[str, object, object]] = []
+        for seg in segments:
+            st = seg.style
+            if st is not None and (st.link or st._meta):
+                lid = seen_links.setdefault(st._link_id, len(seen_links))
+                st_key: object = (
+                    type(st),
+                    st.color,
+                    st.bgcolor,
+                    st.bold,
+                    st.italic,
+                    st.link,
+                    st._meta,
+                    lid,
+                )
+            else:
+                st_key = (type(st) if st is not None else None, st)
+            normalized.append((seg.text, st_key, seg.control))
+        return normalized
+
+    def _make_themed_console(theme: Theme) -> Console:
+        return Console(
+            file=io.StringIO(),
+            width=40,
+            height=40,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=False,
+            highlight=False,
+            theme=theme,
+            _environ={},
+        )
+
+    themes: list[Theme] = [
+        Theme({"none": "bold red"}),
+        Theme(
+            {"none": Style(color="yellow", bgcolor="blue", link="https://example.com")}
+        ),
+        Theme({"none": Style(meta={"tag": "pad"})}),
+        Theme({"none": _CustomNullStyle()}),
+    ]
+
+    for theme in themes:
+        for padding, pad_edge, two_cols in (
+            ((0, 1), True, True),
+            ((1, 1), True, True),
+            ((0, 1), False, False),
+            ((0, 0), True, True),
+        ):
+            fast = Table(
+                box=box.SQUARE,
+                padding=padding,
+                pad_edge=pad_edge,
+                show_header=False,
+            )
+            slow = _SlowPathTable(
+                box=box.SQUARE,
+                padding=padding,
+                pad_edge=pad_edge,
+                show_header=False,
+            )
+            for tbl in (fast, slow):
+                tbl.add_column("A", width=6)
+                if two_cols:
+                    tbl.add_column("B", width=4)
+                    tbl.add_row("hello", "ok")
+                else:
+                    tbl.add_row("hello")
+
+            con1 = _make_themed_console(theme)
+            con2 = _make_themed_console(theme)
+            s1 = list(con1.render(fast))
+            s2 = list(con2.render(slow))
+            assert _norm_segments(s1) == _norm_segments(s2)
+
+    # Concrete style verification for Theme({"none": "bold red"}) with padding=(0, 1) vs (0, 0)
+    bold_red_theme = Theme({"none": "bold red"})
+    expected_bold_red = Style.parse("bold red")
+
+    t_padded = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+    t_padded.add_column("A", width=6)
+    t_padded.add_row("hello")
+    segs_padded = list(_make_themed_console(bold_red_theme).render(t_padded))
+    hello_seg_padded = next(seg for seg in segs_padded if "hello" in seg.text)
+    assert hello_seg_padded.style == expected_bold_red
+
+    # Non-default table.style (not "none") still checks Theme({"none": ...}) for Padding
+    t_blue_fast = Table(box=box.SQUARE, padding=(0, 1), style="blue", show_header=False)
+    t_blue_slow = _SlowPathTable(
+        box=box.SQUARE, padding=(0, 1), style="blue", show_header=False
+    )
+    for tbl in (t_blue_fast, t_blue_slow):
+        tbl.add_column("A", width=6)
+        tbl.add_row("hello")
+    segs_blue_fast = list(_make_themed_console(bold_red_theme).render(t_blue_fast))
+    segs_blue_slow = list(_make_themed_console(bold_red_theme).render(t_blue_slow))
+    assert segs_blue_fast == segs_blue_slow
+    assert (
+        next(seg for seg in segs_blue_fast if "hello" in seg.text).style
+        == expected_bold_red
+    )
+
+    t_unpadded = Table(box=box.SQUARE, padding=(0, 0), show_header=False)
+    t_unpadded.add_column("A", width=6)
+    t_unpadded.add_row("hello")
+    segs_unpadded = list(_make_themed_console(bold_red_theme).render(t_unpadded))
+    hello_seg_unpadded = next(seg for seg in segs_unpadded if "hello" in seg.text)
+    assert hello_seg_unpadded.style is None or not hello_seg_unpadded.style
+
+    # Concrete style verification for bg + link theme with padding=(0, 1)
+    bg_link_theme = Theme(
+        {"none": Style(color="yellow", bgcolor="blue", link="https://example.com")}
+    )
+    segs_link = list(_make_themed_console(bg_link_theme).render(t_padded))
+    hello_seg_link = next(seg for seg in segs_link if "hello" in seg.text)
+    assert hello_seg_link.style is not None
+    assert hello_seg_link.style.bgcolor == Style.parse("on blue").bgcolor
+    assert hello_seg_link.style.link == "https://example.com"
+
+    # Concrete style verification for push_theme dynamically overriding "none"
+    con_dyn1 = _make_console(40)
+    con_dyn2 = _make_console(40)
+    t_dyn_fast = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+    t_dyn_slow = _SlowPathTable(box=box.SQUARE, padding=(0, 1), show_header=False)
+    for tbl in (t_dyn_fast, t_dyn_slow):
+        tbl.add_column("A", width=6)
+        tbl.add_row("dyn")
+    # Warm up before push_theme
+    assert list(con_dyn1.render(t_dyn_fast)) == list(con_dyn2.render(t_dyn_slow))
+    con_dyn1.push_theme(Theme({"none": "bold green"}))
+    con_dyn2.push_theme(Theme({"none": "bold green"}))
+    segs_dyn1 = list(con_dyn1.render(t_dyn_fast))
+    segs_dyn2 = list(con_dyn2.render(t_dyn_slow))
+    assert segs_dyn1 == segs_dyn2
+    assert next(seg for seg in segs_dyn1 if "dyn" in seg.text).style == Style.parse(
+        "bold green"
+    )
+
+
+@pytest.mark.parametrize(
+    "method_name",
+    ["render_lines", "render", "get_style", "render_str"],
+)
+def test_table_post_warmup_console_code_swap_bypasses_fast_paths(
+    method_name: str,
+) -> None:
+    """Post-warmup in-place Console.<method>.__code__ swap disables Table fast paths."""
+    # Warm up all Table Console method caches with an unmodified Console.
+    warm_table = Table(
+        box=box.SQUARE, padding=(0, 1), row_styles=["dim"], show_header=False
+    )
+    warm_table.add_column("A")
+    warm_table.add_row("warm")
+    warm_con = _make_console(40)
+    _ = warm_table.__rich_measure__(warm_con, warm_con.options)
+    _ = list(warm_con.render(warm_table))
+
+    def _swap_render_lines(
+        self: Console,
+        renderable: RenderableType,
+        options: ConsoleOptions | None = None,
+        *,
+        style: Style | None = None,
+        pad: bool = True,
+        new_lines: bool = False,
+    ) -> list[list[Segment]]:
+        from rich.segment import Segment as _Seg
+
+        return [[_Seg("CODESWAP_BLOWOUT_中文🚀1234567890", style)]]
+
+    def _swap_render(
+        self: Console,
+        renderable: RenderableType,
+        options: ConsoleOptions | None = None,
+    ) -> Iterable[Segment]:
+        from rich.padding import Padding as _Pad
+        from rich.segment import Segment as _Seg
+
+        _options = options or self.options
+        if isinstance(renderable, _Pad):
+            yield _Seg("CODESWAP_SAW_PAD")
+            return
+        rich_console = getattr(renderable, "__rich_console__", None)
+        if rich_console is not None:
+            for item in rich_console(self, _options):
+                if isinstance(item, _Seg):
+                    yield item
+                else:
+                    yield from self.render(item, _options)
+            return
+        if isinstance(renderable, str):
+            yield _Seg(renderable)
+
+    def _swap_get_style(
+        self: Console,
+        name: StyleType,
+        *,
+        default: StyleType | None = None,
+    ) -> Style:
+        from rich.style import Style as _Style
+
+        if isinstance(name, _Style):
+            return name
+        if name == "row_tok":
+            tick = int(getattr(self, "_code_swap_tick", 0)) + 1
+            setattr(self, "_code_swap_tick", tick)
+            return _Style(bgcolor="red" if tick % 2 else "blue")
+        if not name or name == "none":
+            return _Style.null()
+        return self._theme_stack.get(name) or _Style.parse(name)
+
+    def _swap_render_str(
+        self: Console,
+        text: str,
+        *,
+        style: StyleType = "",
+        justify: JustifyMethod | None = None,
+        overflow: OverflowMethod | None = None,
+        emoji: bool | None = None,
+        markup: bool | None = None,
+        highlight: bool | None = None,
+        highlighter: HighlighterType | None = None,
+    ) -> Text:
+        from rich.text import Text as _Text
+
+        if text == "x":
+            return _Text("CODESWAP_WIDE_TEXT", justify=justify, overflow=overflow)
+        return _Text(text, justify=justify, overflow=overflow)
+
+    replacements: dict[str, object] = {
+        "render_lines": _swap_render_lines,
+        "render": _swap_render,
+        "get_style": _swap_get_style,
+        "render_str": _swap_render_str,
+    }
+    target_fn: object = Console.__dict__[method_name]
+    replacement_fn = replacements[method_name]
+    assert isinstance(target_fn, FunctionType)
+    assert isinstance(replacement_fn, FunctionType)
+    orig_code = target_fn.__code__
+    try:
+        target_fn.__code__ = replacement_fn.__code__
+
+        if method_name == "render_lines":
+            fast = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+            slow = _SlowPathTable(box=box.SQUARE, padding=(0, 1), show_header=False)
+            for tbl in (fast, slow):
+                tbl.add_column("A", width=6)
+                tbl.add_column("B", width=4)
+                tbl.add_row("x", "ok")
+            con1 = _make_console(40)
+            con2 = _make_console(40)
+            s1 = list(con1.render(fast))
+            s2 = list(con2.render(slow))
+            assert s1 == s2
+            rendered_lines = [
+                "".join(seg.text for seg in line) for line in Segment.split_lines(s1)
+            ]
+            assert rendered_lines
+            assert "CODESWAP_BLOWOUT_中文🚀1234567890" not in "\n".join(rendered_lines)
+            assert len({cell_len(line) for line in rendered_lines}) == 1
+        elif method_name == "render":
+            fast_r = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+            slow_r = _SlowPathTable(box=box.SQUARE, padding=(0, 1), show_header=False)
+            for tbl in (fast_r, slow_r):
+                tbl.add_column("A", width=16)
+                tbl.add_row("x")
+            con_r1 = _make_console(40)
+            con_r2 = _make_console(40)
+            sr1 = list(con_r1.render(fast_r))
+            sr2 = list(con_r2.render(slow_r))
+            assert sr1 == sr2
+            assert "CODESWAP_SAW_PAD" in "".join(seg.text for seg in sr1)
+        elif method_name == "get_style":
+            fast_gs = Table(
+                box=box.SQUARE,
+                padding=(0, 1),
+                row_styles=["row_tok"],
+                show_header=False,
+            )
+            slow_gs = _SlowPathTable(
+                box=box.SQUARE,
+                padding=(0, 1),
+                row_styles=["row_tok"],
+                show_header=False,
+            )
+            for tbl in (fast_gs, slow_gs):
+                tbl.add_column("A", width=6)
+                tbl.add_row("r0")
+                tbl.add_row("r1")
+            con_g1 = _make_console(40)
+            con_g2 = _make_console(40)
+            sg1 = [
+                seg
+                for seg in fast_gs._render(con_g1, con_g1.options, [8])
+                if isinstance(seg, Segment)
+            ]
+            sg2 = [
+                seg
+                for seg in slow_gs._render(con_g2, con_g2.options, [8])
+                if isinstance(seg, Segment)
+            ]
+            assert sg1 == sg2
+            assert getattr(con_g1, "_code_swap_tick", 0) == 2
+            assert getattr(con_g2, "_code_swap_tick", 0) == 2
+            assert next(seg for seg in sg1 if "r0" in seg.text).style == Style(
+                bgcolor="red"
+            )
+            assert next(seg for seg in sg1 if "r1" in seg.text).style == Style(
+                bgcolor="blue"
+            )
+        else:
+            fast_rs = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+            slow_rs = _SlowPathTable(box=box.SQUARE, padding=(0, 1), show_header=False)
+            for tbl in (fast_rs, slow_rs):
+                tbl.add_column("A")
+                tbl.add_row("x")
+            con_rs1 = _make_console(40)
+            con_rs2 = _make_console(40)
+            m_fast = fast_rs.__rich_measure__(con_rs1, con_rs1.options)
+            m_slow = slow_rs.__rich_measure__(con_rs2, con_rs2.options)
+            assert m_fast == m_slow
+            assert m_fast == Measurement(22, 22)
+            w_fast = fast_rs._calculate_column_widths(con_rs1, con_rs1.options)
+            w_slow = slow_rs._calculate_column_widths(con_rs2, con_rs2.options)
+            assert w_fast == w_slow == [20]
+            srs1 = list(con_rs1.render(fast_rs))
+            srs2 = list(con_rs2.render(slow_rs))
+            assert srs1 == srs2
+            rs_lines = [
+                "".join(seg.text for seg in line) for line in Segment.split_lines(srs1)
+            ]
+            assert rs_lines and cell_len(rs_lines[0]) == 22
+    finally:
+        target_fn.__code__ = orig_code
+
+
+@pytest.mark.parametrize(
+    ("case_name", "none_style"),
+    [
+        ("meta_empty", Style(meta={})),
+        ("from_meta_empty", Style.from_meta({})),
+        ("on_empty", Style.on()),
+        ("link_empty", Style(link="")),
+    ],
+)
+def test_table_theme_none_falsy_non_null_styles_parity(
+    case_name: str,
+    none_style: Style,
+) -> None:
+    """Falsy non-null Style overrides for Theme('none') preserve exact _meta/_link/_link_id on padding segments."""
+    assert not none_style
+    assert type(none_style) is Style
+
+    def _segment_signature(
+        segments: list[Segment],
+    ) -> list[
+        tuple[
+            str,
+            object,
+            type[Style] | None,
+            bytes | None,
+            str | None,
+            str | None,
+        ]
+    ]:
+        return [
+            (
+                seg.text,
+                seg.control,
+                type(seg.style) if seg.style is not None else None,
+                seg.style._meta if seg.style is not None else None,
+                seg.style._link if seg.style is not None else None,
+                seg.style._link_id if seg.style is not None else None,
+            )
+            for seg in segments
+        ]
+
+    theme = Theme({"none": none_style})
+    for table_style in ("none", "", "blue"):
+        for padding in ((0, 1), (1, 1)):
+            fast = Table(
+                box=box.SQUARE,
+                padding=padding,
+                style=table_style,
+                show_header=False,
+            )
+            slow = _SlowPathTable(
+                box=box.SQUARE,
+                padding=padding,
+                style=table_style,
+                show_header=False,
+            )
+            for tbl in (fast, slow):
+                tbl.add_column("A", width=6)
+                tbl.add_column("B", width=4)
+                tbl.add_row("hello", "ok")
+
+            con1 = Console(
+                file=io.StringIO(),
+                width=40,
+                height=40,
+                force_terminal=True,
+                legacy_windows=False,
+                color_system="truecolor",
+                markup=False,
+                highlight=False,
+                theme=theme,
+                _environ={},
+            )
+            con2 = Console(
+                file=io.StringIO(),
+                width=40,
+                height=40,
+                force_terminal=True,
+                legacy_windows=False,
+                color_system="truecolor",
+                markup=False,
+                highlight=False,
+                theme=theme,
+                _environ={},
+            )
+            s1 = list(con1.render(fast))
+            s2 = list(con2.render(slow))
+            assert s1 == s2, case_name
+            assert _segment_signature(s1) == _segment_signature(s2), case_name
+
+            pad_segs = [
+                seg
+                for seg in s1
+                if seg.text
+                and set(seg.text) <= {" "}
+                and seg.style is not None
+                and seg.style._meta == none_style._meta
+                and seg.style._link == none_style._link
+                and seg.style._link_id == none_style._link_id
+            ]
+            assert pad_segs, (case_name, table_style, padding)
