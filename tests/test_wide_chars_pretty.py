@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import random
+import re
 import subprocess
 import sys
 import time
@@ -32,13 +34,15 @@ from rich.pretty import (
     Pretty,
     _check_tokens_length,
     _Line,
+    _measure_plain_line_width,
     _measure_plain_width,
+    _measure_text_rendered_width,
     pretty_repr,
     traverse,
 )
 from rich.repr import RichReprResult, auto as rich_repr_auto
 from rich.table import Table
-from rich.text import Text
+from rich.text import Span, Text
 
 
 def _make_console(width: int = 40, *, tab_size: int = 8) -> Console:
@@ -810,16 +814,9 @@ def test_node_check_length_long_line_compression_exactness() -> None:
             separator="",
             close_brace="",
         )
-        decoded = Text.from_ansi(str(node)).plain
-        if "\t" in decoded:
-            cell_pos = 0
-            parts = decoded.split("\t")
-            for part in parts[:-1]:
-                cell_pos += cell_len(part)
-                cell_pos += 8 - (cell_pos % 8)
-            expected = cell_pos + cell_len(parts[-1])
-        else:
-            expected = cell_len(decoded)
+        decoded_text = Text.from_ansi(str(node))
+        decoded_text.expand_tabs(8)
+        expected = cell_len(decoded_text.plain)
         assert node.check_length(0, expected) is True
         assert node.check_length(0, expected - 1) is False
 
@@ -892,10 +889,26 @@ class _AngularRichRepr:
         yield _RawRepr("你好\x1b\x07")
 
 
+def _expand_tabs_exact(prefix_spaces: int, plain: str, tab_size: int) -> str:
+    """Expand tabs left-to-right to true terminal tab stops after prefix_spaces cells."""
+    if "\t" not in plain:
+        return " " * prefix_spaces + plain
+    if tab_size <= 0:
+        return " " * prefix_spaces + plain.replace("\t", "")
+    out = " " * prefix_spaces
+    parts = plain.split("\t")
+    out += parts[0]
+    for part in parts[1:]:
+        col = cell_len(out)
+        out += " " * (tab_size - (col % tab_size))
+        out += part
+    return out
+
+
 def _reference_tokens_width(
     tokens: list[str], start_length: int = 0, tab_size: int = 8
 ) -> int:
-    """Exact reference width via Text.from_ansi on the joined token stream."""
+    """Exact reference width via Text.from_ansi and terminal tab expansion on the joined stream."""
     full = "".join(tokens)
     max_width = 0
     for index, raw_line in enumerate(full.split("\n")):
@@ -905,19 +918,7 @@ def _reference_tokens_width(
         else:
             line_start = start_length if index == 0 else 0
         plain = Text.from_ansi(raw_line).plain
-        if not plain:
-            width = line_start
-        elif "\t" not in plain:
-            width = line_start + cell_len(plain)
-        elif tab_size <= 0:
-            width = line_start + cell_len(plain.replace("\t", ""))
-        else:
-            width = line_start
-            parts = plain.split("\t")
-            for part in parts[:-1]:
-                width += cell_len(part)
-                width += tab_size - (width % tab_size)
-            width += cell_len(parts[-1])
+        width = cell_len(_expand_tabs_exact(line_start, plain, tab_size))
         if width > max_width:
             max_width = width
     return max_width
@@ -1065,12 +1066,18 @@ def test_bug_d_charset_escape_followed_by_split_ansi_matches_from_ansi(
 
 
 def test_start_length_positive_with_many_zero_width_chars_and_zwj() -> None:
-    """Positive start_length must never fool zero-width segment tracking into ZWJ joining."""
+    """Positive start_length supplies visible prefix cells; start_length=0 does not join ZWJ."""
     tokens = ["\u0301" * 130, "\x00", "\u200d🔧"]
+    # With start_length=0 (no prior visible content), leading zero-width chars cannot join ZWJ.
+    assert _reference_tokens_width(tokens, start_length=0) == 2
+    assert _check_tokens_length(tokens, 0, 2) is True
+    assert _check_tokens_length(tokens, 0, 1) is False
+
+    # With start_length=10 (10 visible cells already on line), ZWJ joins onto prior visible cells.
     expected = _reference_tokens_width(tokens, start_length=10)
-    assert expected == 12
-    assert _check_tokens_length(tokens, 10, 12) is True
-    assert _check_tokens_length(tokens, 10, 11) is False
+    assert expected == 10
+    assert _check_tokens_length(tokens, 10, 10) is True
+    assert _check_tokens_length(tokens, 10, 9) is False
 
     node = Node(
         open_brace="",
@@ -1083,8 +1090,10 @@ def test_start_length_positive_with_many_zero_width_chars_and_zwj() -> None:
         separator="",
         close_brace="",
     )
-    assert node.check_length(10, 12) is True
-    assert node.check_length(10, 11) is False
+    assert node.check_length(0, 2) is True
+    assert node.check_length(0, 1) is False
+    assert node.check_length(10, 10) is True
+    assert node.check_length(10, 9) is False
 
     # Companion visible-prefix ZWJ case: "a" + combining marks + ZWJ joins "🔧" -> 10 + 1 = 11.
     visible_tokens = ["a", "\u0301" * 130, "\u200d", "🔧"]
@@ -1172,6 +1181,7 @@ def test_unqualified_narrow_base_zwj_split_ansi_wrap_and_measure_boundaries(
         f"{sequence[:-1]}\x1b[0m\ufe0f",  # Split before VS16
         f"\x1b[36m{p1}\x1b[0m\x1b[31m{p2[:-1]}\x1b[0m\ufe0f",  # Split both after ZWJ & before VS16
     )
+    console_wide = _make_console(width=20)
     console_fit = _make_console(width=4)
     console_wrap = _make_console(width=3)
 
@@ -1185,17 +1195,23 @@ def test_unqualified_narrow_base_zwj_split_ansi_wrap_and_measure_boundaries(
         assert wrapped.count("\n") == 2
 
         pretty = Pretty(obj, indent_size=1)
+        wide_widths = _rendered_line_widths(console_wide, pretty)
+        expected_single_width = max(wide_widths)
+        assert Measurement.get(
+            console_wide, console_wide.options, pretty
+        ) == Measurement(expected_single_width, expected_single_width)
         assert pretty.__rich_measure__(console_fit, console_fit.options) == Measurement(
-            4, 4
+            expected_single_width, expected_single_width
         )
         assert Measurement.get(console_fit, console_fit.options, pretty) == Measurement(
             4, 4
         )
         assert _rendered_line_widths(console_fit, pretty) == [4]
 
+        expected_wrap_width = expected_single_width - 1
         assert pretty.__rich_measure__(
             console_wrap, console_wrap.options
-        ) == Measurement(3, 3)
+        ) == Measurement(expected_wrap_width, expected_wrap_width)
         assert Measurement.get(
             console_wrap, console_wrap.options, pretty
         ) == Measurement(3, 3)
@@ -1226,6 +1242,7 @@ def test_chained_narrow_base_zwj_split_ansi_wrap_and_measure() -> None:
         "\U0001f575\u200d\u2640\x1b[32m\u200d\u2642\x1b[0m\ufe0f",
         "\u26f9\u200d\x1b[36m\u2640\u200d\x1b[31m\u2642\x1b[0m\ufe0f",
     )
+    console_wide = _make_console(width=20)
     console_fit = _make_console(width=4)
     console_wrap = _make_console(width=3)
 
@@ -1237,13 +1254,18 @@ def test_chained_narrow_base_zwj_split_ansi_wrap_and_measure() -> None:
         assert pretty_repr(obj, max_width=3).count("\n") == 2
 
         pretty = Pretty(obj, indent_size=1)
+        expected_single_width = max(_rendered_line_widths(console_wide, pretty))
+        assert Measurement.get(
+            console_wide, console_wide.options, pretty
+        ) == Measurement(expected_single_width, expected_single_width)
         assert pretty.__rich_measure__(console_fit, console_fit.options) == Measurement(
-            4, 4
+            expected_single_width, expected_single_width
         )
         assert _rendered_line_widths(console_fit, pretty) == [4]
+        expected_wrap_width = expected_single_width - 1
         assert pretty.__rich_measure__(
             console_wrap, console_wrap.options
-        ) == Measurement(3, 3)
+        ) == Measurement(expected_wrap_width, expected_wrap_width)
         assert _rendered_line_widths(console_wrap, pretty) == [1, 3, 1]
 
     chained_tokens = ["\U0001f575\u200d", "\u2640\u200d", "\u2642", "\ufe0f"]
@@ -2272,3 +2294,548 @@ def test_pretty_measure_unmodified_repr_and_null_highlighter_take_fast_path(
             6, 6
         )
     assert _rendered_line_widths(console, p_restored) == [6]
+
+
+# ---------------------------------------------------------------------------
+# 12. Audit Bugs #9, #10, and #12: positive start_length, span-split/override
+#     measurement, and TAB + ZWJ exactness
+# ---------------------------------------------------------------------------
+
+
+def test_pretty_measure_grapheme_split_by_unmodified_repr_highlighter_and_ansi() -> (
+    None
+):
+    """Span boundaries splitting graphemes match rendered Segment width without Panel truncation."""
+    console = _make_console(width=60)
+
+    class _SplitFirstCharHighlighter(Highlighter):
+        def highlight(self, text: Text) -> None:
+            text.stylize("red", 0, 1)
+
+    # Unmodified ReprHighlighter drops mid-grapheme spans (#95), so X(1\u200d🔥) renders at width 4.
+    repr_zwj = _RawRepr("X(1\u200d🔥)")
+    p_zwj = Pretty(repr_zwj)
+    assert Measurement.get(console, console.options, p_zwj) == Measurement(4, 4)
+    assert _rendered_line_widths(console, p_zwj) == [4]
+
+    panel_zwj = Panel.fit(p_zwj, box=_make_square_box())
+    panel_zwj_lines = _render_plain_lines(console, panel_zwj)
+    assert Measurement.get(console, console.options, panel_zwj) == Measurement(8, 8)
+    assert panel_zwj_lines[1] == "│ X(1\u200d🔥) │"
+    assert _rendered_line_widths(console, panel_zwj) == [8, 8, 8]
+
+    # Unmodified ReprHighlighter (#95), ANSI, CR, indent_guides, and custom Highlighter cases.
+    cases: list[tuple[Pretty, int, str]] = [
+        (Pretty(_RawRepr("'a'\u200d🔥")), 3, "'a'\u200d🔥"),
+        (Pretty(_RawRepr("1\u200d🔥")), 1, "1\u200d🔥"),
+        (Pretty(_RawRepr("]\u200d🔥")), 1, "]\u200d🔥"),
+        (Pretty(_RawRepr("\x1b[32mX(1\u200d🔥)\x1b[0m")), 4, "X(1\u200d🔥)"),
+        (Pretty(_RawRepr("ignored\rX(1\u200d🔥)")), 4, "X(1\u200d🔥)"),
+        (
+            Pretty(_RawRepr("\x1b[31m👨\x1b[0m\u200d👩\u200d👧\u200d👦")),
+            4,
+            "👨‍👩‍👧‍👦",
+        ),
+        (
+            Pretty(
+                _RawRepr("    \u200d🔥"),
+                indent_guides=True,
+                highlighter=NullHighlighter(),
+            ),
+            6,
+            "│   \u200d🔥",
+        ),
+        (
+            Pretty(_RawRepr("X(1\u200d🔥)"), highlighter=NullHighlighter()),
+            4,
+            "X(1\u200d🔥)",
+        ),
+        (
+            Pretty(_RawRepr("👨‍👩‍👧‍👦"), highlighter=_SplitFirstCharHighlighter()),
+            4,
+            "👨‍👩‍👧‍👦",
+        ),
+    ]
+    for pretty, expected_width, expected_text in cases:
+        measured = Measurement.get(console, console.options, pretty)
+        widths = _rendered_line_widths(console, pretty)
+        assert measured == Measurement(expected_width, expected_width)
+        assert widths == [expected_width]
+        panel = Panel.fit(pretty, box=_make_square_box())
+        panel_lines = _render_plain_lines(console, panel)
+        assert panel_lines[1] == f"│ {expected_text} │"
+        assert _rendered_line_widths(console, panel) == [
+            expected_width + 4,
+            expected_width + 4,
+            expected_width + 4,
+        ]
+
+    # True mid-grapheme spans that shrink rendered width from 2 cells to 1 cell
+    # via ANSI SGR boundaries and custom Highlighter.stylize.
+    shrink_cases: list[tuple[Pretty, int]] = [
+        (Pretty(_RawRepr("\x1b[31m1\x1b[0m\ufe0f\u20e3")), 1),
+        (Pretty(_RawRepr("\x1b[31m\u261d\x1b[0m\U0001f3fd")), 1),
+        (
+            Pretty(_RawRepr("1\ufe0f\u20e3"), highlighter=_SplitFirstCharHighlighter()),
+            1,
+        ),
+        (
+            Pretty(
+                _RawRepr("\u261d\U0001f3fd"),
+                highlighter=_SplitFirstCharHighlighter(),
+            ),
+            1,
+        ),
+    ]
+    for pretty, expected_width in shrink_cases:
+        assert Measurement.get(console, console.options, pretty) == Measurement(
+            expected_width, expected_width
+        )
+        assert _rendered_line_widths(console, pretty) == [expected_width]
+
+
+def test_pretty_measure_highlights_base_style_and_text_highlight_regex_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Instance/class overrides on highlights, base_style, and Text.highlight_regex are honored."""
+    console = _make_console(width=80)
+
+    class _CountingPattern:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def finditer(self, plain: str) -> list[re.Match[str]]:
+            self.calls += 1
+            return []
+
+    def _forbid_build_pretty_text(
+        self: Pretty,
+        options: ConsoleOptions,
+        *,
+        highlight: bool = True,
+        pretty_str: str | None = None,
+    ) -> Text:
+        raise AssertionError("fast path unexpectedly called _build_pretty_text")
+
+    orig_build_pretty_text = Pretty._build_pretty_text
+    recorded_builds: list[tuple[bool, list[Span]]] = []
+
+    def _spy_build_pretty_text(
+        self: Pretty,
+        options: ConsoleOptions,
+        *,
+        highlight: bool = True,
+        pretty_str: str | None = None,
+    ) -> Text:
+        text = orig_build_pretty_text(
+            self, options, highlight=highlight, pretty_str=pretty_str
+        )
+        recorded_builds.append((highlight, list(text.spans)))
+        return text
+
+    # Baseline: unmodified ReprHighlighter on plain ASCII takes the fast path.
+    with monkeypatch.context() as mp:
+        mp.setattr(Pretty, "_build_pretty_text", _forbid_build_pretty_text)
+        assert Measurement.get(
+            console, console.options, Pretty([1, 2], highlighter=ReprHighlighter())
+        ) == Measurement(6, 6)
+
+    # 1. Instance override on ReprHighlighter.highlights on plain ASCII (has_grapheme_modifier == False).
+    hl_inst = ReprHighlighter()
+    pat_inst = _CountingPattern()
+    setattr(hl_inst, "highlights", [pat_inst])
+    p_inst = Pretty([1, 2], highlighter=hl_inst)
+    assert Measurement.get(console, console.options, p_inst) == Measurement(6, 6)
+    assert pat_inst.calls == 1
+    assert _rendered_line_widths(console, p_inst) == [6]
+    assert pat_inst.calls == 2
+
+    # Deleting instance highlights restores the fast path on plain ASCII/CJK.
+    delattr(hl_inst, "highlights")
+    p_restored = Pretty({"键": "值"}, highlighter=hl_inst)
+    with monkeypatch.context() as mp:
+        mp.setattr(Pretty, "_build_pretty_text", _forbid_build_pretty_text)
+        assert Measurement.get(
+            console, console.options, Pretty([1, 2], highlighter=hl_inst)
+        ) == Measurement(6, 6)
+        assert Measurement.get(console, console.options, p_restored) == Measurement(
+            12, 12
+        )
+
+    # 2. Class reassignment on ReprHighlighter.highlights on plain ASCII.
+    pat_cls = _CountingPattern()
+    with monkeypatch.context() as mp:
+        mp.setattr(ReprHighlighter, "highlights", [pat_cls])
+        p_cls = Pretty([1, 2], highlighter=ReprHighlighter())
+        assert Measurement.get(console, console.options, p_cls) == Measurement(6, 6)
+        assert pat_cls.calls == 1
+        assert _rendered_line_widths(console, p_cls) == [6]
+        assert pat_cls.calls == 2
+
+    # 3. In-place mutation (.append) of ReprHighlighter.highlights on plain ASCII.
+    orig_highlights = list(ReprHighlighter.highlights)
+    try:
+        assert isinstance(ReprHighlighter.highlights, list)
+        with monkeypatch.context() as mp:
+            mp.setattr(Pretty, "_build_pretty_text", _spy_build_pretty_text)
+            recorded_builds.clear()
+            assert Measurement.get(
+                console, console.options, Pretty([1, 2], highlighter=ReprHighlighter())
+            ) == Measurement(6, 6)
+            assert recorded_builds == []
+
+            ReprHighlighter.highlights.append(r"(?P<custom_mut>1)")
+            p_mut = Pretty([1, 2], highlighter=ReprHighlighter())
+            assert Measurement.get(console, console.options, p_mut) == Measurement(6, 6)
+            assert len(recorded_builds) == 1
+            assert recorded_builds[0][0] is True
+            assert any(
+                span.style == "repr.custom_mut" for span in recorded_builds[0][1]
+            )
+            assert _rendered_line_widths(console, p_mut) == [6]
+    finally:
+        assert isinstance(ReprHighlighter.highlights, list)
+        ReprHighlighter.highlights[:] = orig_highlights
+
+    # 4. Class override and in-place mutation on RegexHighlighter.highlights on plain ASCII.
+    pat_regex_cls = _CountingPattern()
+    with monkeypatch.context() as mp:
+        mp.setattr(RegexHighlighter, "highlights", [pat_regex_cls])
+        mp.delattr(ReprHighlighter, "highlights")
+        p_regex_cls = Pretty([1, 2], highlighter=ReprHighlighter())
+        assert Measurement.get(console, console.options, p_regex_cls) == Measurement(
+            6, 6
+        )
+        assert pat_regex_cls.calls == 1
+        assert _rendered_line_widths(console, p_regex_cls) == [6]
+        assert pat_regex_cls.calls == 2
+
+    orig_regex_highlights = list(RegexHighlighter.highlights)
+    try:
+        assert isinstance(RegexHighlighter.highlights, list)
+        with monkeypatch.context() as mp:
+            mp.setattr(Pretty, "_build_pretty_text", _spy_build_pretty_text)
+            recorded_builds.clear()
+            RegexHighlighter.highlights.append(r"(?P<custom_regex_mut>1)")
+            p_regex_mut = Pretty([1, 2], highlighter=ReprHighlighter())
+            assert Measurement.get(
+                console, console.options, p_regex_mut
+            ) == Measurement(6, 6)
+            assert len(recorded_builds) == 1
+            assert recorded_builds[0][0] is True
+    finally:
+        assert isinstance(RegexHighlighter.highlights, list)
+        RegexHighlighter.highlights[:] = orig_regex_highlights
+
+    # 5. Monkeypatching Text.highlight_regex (post-import).
+    def _typed_highlight_regex(
+        self: Text,
+        re_highlight: str | object,
+        style: object = None,
+        *,
+        style_prefix: str = "",
+    ) -> int:
+        if len(self.plain) == 3:
+            self.append("123456789012")
+        return 0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Text, "highlight_regex", _typed_highlight_regex)
+        p_patched = Pretty(123, highlighter=ReprHighlighter())
+        # "123" (3) + "123456789012" (12) = 15 cells.
+        assert Measurement.get(console, console.options, p_patched) == Measurement(
+            15, 15
+        )
+        assert _rendered_line_widths(console, p_patched) == [15]
+
+    # Instance base_style override triggers highlighting during measure.
+    class _SideEffectBaseStyle:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __str__(self) -> str:
+            self.calls += 1
+            return "repr."
+
+    hl_bs = ReprHighlighter()
+    side_bs = _SideEffectBaseStyle()
+    setattr(hl_bs, "base_style", side_bs)
+    p_bs = Pretty([1, 2], highlighter=hl_bs)
+    assert Measurement.get(console, console.options, p_bs) == Measurement(6, 6)
+    assert side_bs.calls > 0
+
+    # 6. Pre-import monkeypatch of Text.highlight_regex verified in a fresh interpreter.
+    import os
+    import rich
+    import rich.pretty as pretty_module
+
+    rich_root = os.path.dirname(os.path.dirname(os.path.abspath(rich.__file__)))
+    expected_pretty_file = os.path.normcase(os.path.abspath(pretty_module.__file__))
+
+    pre_import_text_script = """
+import functools
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from rich.console import Console
+from rich.highlighter import ReprHighlighter
+from rich.measure import Measurement
+from rich.text import Text
+
+orig_hr = Text.highlight_regex
+
+@functools.wraps(orig_hr)
+def wrapped_hr(self, re_highlight, style=None, *, style_prefix=""):
+    if len(self.plain) == 3:
+        self.append("123456789012")
+    return orig_hr(self, re_highlight, style, style_prefix=style_prefix)
+
+Text.highlight_regex = wrapped_hr
+
+import rich.pretty as pretty_mod
+from rich.pretty import Pretty
+
+assert os.path.normcase(os.path.abspath(pretty_mod.__file__)) == sys.argv[2], pretty_mod.__file__
+c = Console(width=80, force_terminal=False)
+p = Pretty(123, highlighter=ReprHighlighter())
+assert c.measure(p) == Measurement(15, 15), c.measure(p)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", pre_import_text_script, rich_root, expected_pretty_file],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_check_tokens_length_positive_start_length_with_leading_zwj_and_modifiers() -> (
+    None
+):
+    """Positive start_length represents visible prefix cells that leading ZWJ can join onto."""
+    # Direct Node.check_length with leading ZWJ emoji.
+    zwj_node = Node(value_repr="\u200d🔥")
+    assert zwj_node.check_length(0, 2) is True
+    assert zwj_node.check_length(0, 1) is False
+    for start_length in (1, 4, 8):
+        assert zwj_node.check_length(start_length, start_length) is True
+        assert zwj_node.check_length(start_length, start_length - 1) is False
+
+    token_cases: list[list[str]] = [
+        ["\u200d🔥"],
+        ["\u200d", "🔥"],
+        ["\u0301", "\u200d🔥"],
+        ["\x1b[31m", "\u200d🔥", "\x1b[0m"],
+        ["\ufe0f"],
+        ["\U0001f3fd"],
+        ["\u200d\u2640\ufe0f"],
+        ["\t\u200d🔥"],
+        ["\u200d\u200d🔥"],
+        ["\x1b]8;;https://example.com\x1b\\", "\u200d🔥", "\x1b]8;;\x1b\\"],
+        ["\n\u200d🔥"],
+        ["\r\u200d🔥"],
+    ]
+    for start_length in (0, 4, 8):
+        for tab_size in (0, 4, 8):
+            for tokens in token_cases:
+                expected = _reference_tokens_width(
+                    tokens, start_length=start_length, tab_size=tab_size
+                )
+                assert (
+                    _check_tokens_length(
+                        tokens, start_length, expected, tab_size=tab_size
+                    )
+                    is True
+                ), f"failed fit for tokens={tokens!r} start={start_length} tab={tab_size} exp={expected}"
+                assert (
+                    _check_tokens_length(
+                        tokens, start_length, expected - 1, tab_size=tab_size
+                    )
+                    is False
+                ), f"failed overflow for tokens={tokens!r} start={start_length} tab={tab_size} exp={expected}"
+
+
+def test_tab_followed_by_zwj_width_in_check_tokens_measure_and_pretty() -> None:
+    """TAB + ZWJ expands consistently in _measure_plain_line_width, _check_tokens_length, and Pretty."""
+    # Direct _measure_plain_line_width & _measure_plain_width exactness vs Text.expand_tabs.
+    line_cases: list[tuple[str, int, int, int]] = [
+        ("a\t\u200d🔥", 0, 8, 8),
+        ("a\t\u200d🔥", 0, 4, 4),
+        ("a\t\u200d🔥", 0, 0, 1),
+        ("[a\t\u200d🔥]", 0, 8, 9),
+        ("\t\u200d🔥", 0, 8, 8),
+        ("a\t\u0301\u200d🔥", 0, 8, 8),
+        ("a\t\u200d\u200d🔥", 0, 8, 10),
+        ("a\t\u200d\t\u200d🔥", 0, 8, 16),
+        ("\u200d🔥", 4, 8, 4),
+        ("\u0301\u200d🔥", 4, 8, 4),
+        ("\u200d🔥", 0, 8, 2),
+        ("a\t\u200d🔥", 4, 8, 8),
+    ]
+    for line, start_length, tab_size, expected in line_cases:
+        expanded = Text(" " * start_length + line)
+        expanded.expand_tabs(tab_size)
+        assert cell_len(expanded.plain) == expected
+        assert _measure_plain_line_width(line, start_length, tab_size) == expected
+
+    assert _measure_plain_width("[a\t\u200d🔥]", tab_size=8) == 9
+    assert _measure_plain_width("a\t\u200d🔥", tab_size=8) == 8
+
+    # pretty_repr([TabZWJ()], max_width=9) stays single-line (no +2 tab-ZWJ bloat).
+    tab_zwj = _RawRepr("a\t\u200d🔥")
+    assert "\n" not in pretty_repr([tab_zwj], max_width=9)
+    assert "\n" in pretty_repr([tab_zwj], max_width=8)
+    assert "\n" not in pretty_repr([tab_zwj], max_width=10)
+
+    # Pretty.__rich_measure__ matches Console.render_lines & Panel.fit never truncates 🔥.
+    for tab_size in (8, 4, 0):
+        console = _make_console(width=60, tab_size=tab_size)
+        for hl in (ReprHighlighter(), NullHighlighter()):
+            for obj in (tab_zwj, [tab_zwj]):
+                pretty = Pretty(obj, highlighter=hl)
+                measured = Measurement.get(console, console.options, pretty)
+                rendered_widths = _rendered_line_widths(console, pretty)
+                assert measured == Measurement(
+                    max(rendered_widths), max(rendered_widths)
+                )
+                panel = Panel.fit(pretty, box=_make_square_box())
+                panel_lines = _render_plain_lines(console, panel)
+                assert "🔥" in panel_lines[1]
+                assert _rendered_line_widths(console, panel) == [
+                    measured.maximum + 4,
+                    measured.maximum + 4,
+                    measured.maximum + 4,
+                ]
+
+
+def test_fuzz_check_tokens_length_and_measure_plain_line_width_no_cr() -> None:
+    """3,600-case randomized no-CR fuzz verifying _check_tokens_length and _measure_plain_line_width."""
+    rng = random.Random(20261129)
+    atoms = (
+        "a",
+        "1",
+        " ",
+        "中",
+        "🔥",
+        "👨",
+        "👩",
+        "\u200d",
+        "\ufe0f",
+        "\U0001f3fd",
+        "\u261d",
+        "\u2764",
+        "\U0001f575",
+        "\u2640",
+        "\u0301",
+        "\x00",
+        "\x07",
+        "\t",
+        "\x1b[31m",
+        "\x1b[0m",
+        "\x1b]8;;https://e\x1b\\",
+        "\x1b]8;;\x1b\\",
+    )
+    mismatches = 0
+    total_cases = 0
+    for _ in range(400):
+        num_tokens = rng.randint(1, 8)
+        tokens = [
+            "".join(rng.choice(atoms) for _ in range(rng.randint(1, 3)))
+            for _ in range(num_tokens)
+        ]
+        # Occasionally include a newline to verify line resets too.
+        if rng.random() < 0.15:
+            tokens.insert(rng.randint(0, len(tokens)), "\n")
+        full = "".join(tokens)
+        decoded_lines = [Text.from_ansi(part).plain for part in full.split("\n")]
+
+        for start_length in (0, 4, 8):
+            for tab_size in (0, 4, 8):
+                total_cases += 1
+                expected = _reference_tokens_width(
+                    tokens, start_length=start_length, tab_size=tab_size
+                )
+                if not _check_tokens_length(
+                    tokens, start_length, expected, tab_size=tab_size
+                ) or _check_tokens_length(
+                    tokens, start_length, expected - 1, tab_size=tab_size
+                ):
+                    mismatches += 1
+                # Also verify _measure_plain_line_width on the first line.
+                first_plain = decoded_lines[0]
+                first_expected = cell_len(
+                    _expand_tabs_exact(start_length, first_plain, tab_size)
+                )
+                if (
+                    _measure_plain_line_width(first_plain, start_length, tab_size)
+                    != first_expected
+                ):
+                    mismatches += 1
+
+    assert total_cases == 3600
+    assert mismatches == 0
+
+
+def test_measure_text_rendered_width_ignores_zero_length_inverted_and_oob_spans() -> (
+    None
+):
+    """Zero-length, inverted, and out-of-bounds spans must not split graphemes in measurement."""
+    console = _make_console(width=60)
+    couple = "👨\u200d👩"
+    couple_len = len(couple)
+
+    class _AppendSpanHighlighter(Highlighter):
+        def __init__(self, span: Span) -> None:
+            self._span = span
+
+        def highlight(self, text: Text) -> None:
+            text.spans.append(self._span)
+
+    # Spans that Text.divide drops (zero-length, inverted, or entirely out-of-bounds)
+    # must leave rendered width at 2, matching Console.render_lines.
+    noop_spans: list[Span] = [
+        Span(1, 1, "red"),
+        Span(2, 1, "red"),
+        Span(-2, 0, "red"),
+        Span(couple_len, couple_len + 5, "red"),
+        Span(couple_len + 2, couple_len + 5, "red"),
+        Span(-5, -2, "red"),
+        Span(-5, couple_len + 5, "red"),
+    ]
+    for span in noop_spans:
+        text = Text(couple)
+        text.spans.append(span)
+        assert _measure_text_rendered_width(text, tab_size=8) == 2
+
+        pretty = Pretty(_RawRepr(couple), highlighter=_AppendSpanHighlighter(span))
+        assert Measurement.get(console, console.options, pretty) == Measurement(2, 2)
+        assert _rendered_line_widths(console, pretty) == [2]
+
+    # Partially out-of-bounds spans that clamp to a non-empty split boundary still
+    # match rendered width 4.
+    splitting_spans: list[Span] = [
+        Span(-5, 1, "red"),
+        Span(1, couple_len + 5, "red"),
+    ]
+    for span in splitting_spans:
+        text = Text(couple)
+        text.spans.append(span)
+        assert _measure_text_rendered_width(text, tab_size=8) == 4
+
+        pretty = Pretty(_RawRepr(couple), highlighter=_AppendSpanHighlighter(span))
+        assert Measurement.get(console, console.options, pretty) == Measurement(4, 4)
+        assert _rendered_line_widths(console, pretty) == [4]
+
+
+def test_pretty_measure_empty_repr_fallback_with_tab_and_grapheme_modifier() -> None:
+    """Empty __repr__ fallback containing TAB + grapheme modifier matches rendered width."""
+    for class_name in ("A\t\u200d🔥", "\u261d\t\U0001f3fd"):
+        empty_cls = type(class_name, (), {"__repr__": lambda self: ""})
+        obj = empty_cls()
+        for tab_size in (8, 4, 0):
+            console = _make_console(width=120, tab_size=tab_size)
+            pretty = Pretty(obj)
+            measured = Measurement.get(console, console.options, pretty)
+            rendered_widths = _rendered_line_widths(console, pretty)
+            assert measured == Measurement(max(rendered_widths), max(rendered_widths))

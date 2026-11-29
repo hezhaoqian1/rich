@@ -12,7 +12,7 @@ from collections import Counter, UserDict, UserList, defaultdict, deque
 from dataclasses import dataclass, fields, is_dataclass
 from inspect import isclass
 from itertools import islice
-from types import FunctionType, MappingProxyType
+from types import FunctionType, MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from rich.repr import RichReprResult
@@ -26,6 +26,7 @@ except ImportError:  # pragma: no cover
 
 from . import get_console
 from . import highlighter as _highlighter_module
+from . import text as _text_module
 from ._loop import loop_last
 from ._pick import pick_bool
 from .abc import RichRenderable
@@ -238,13 +239,15 @@ def install(
         ip.display_formatter.formatters["text/plain"] = rich_formatter
 
 
-def _default_highlighter_method(cls: type, attr: str, qualname: str) -> object:
-    """Return the unmodified method function from rich.highlighter, or a sentinel."""
+def _default_module_method(
+    module: ModuleType, cls: type, attr: str, qualname: str
+) -> object:
+    """Return the unmodified method function from module, or a sentinel."""
     fn = cls.__dict__.get(attr)
-    module_file: str | None = _highlighter_module.__file__
+    module_file: str | None = module.__file__
     if (
         isinstance(fn, FunctionType)
-        and fn.__module__ == _highlighter_module.__name__
+        and fn.__module__ == module.__name__
         and fn.__qualname__ == qualname
         and "__wrapped__" not in fn.__dict__
         and (
@@ -258,14 +261,33 @@ def _default_highlighter_method(cls: type, attr: str, qualname: str) -> object:
     return object()
 
 
-_DEFAULT_HIGHLIGHTER_CALL = _default_highlighter_method(
-    Highlighter, "__call__", "Highlighter.__call__"
+def _snapshot_str_list(
+    value: object, *, require_empty: bool = False
+) -> tuple[object, list[str] | None]:
+    """Return (value, snapshot) if value is a plain list of str, else (sentinel, None)."""
+    if isinstance(value, list) and type(value) is list:
+        if require_empty and value:
+            return object(), None
+        snapshot: list[str] = []
+        for item in value:
+            if type(item) is not str:
+                return object(), None
+            snapshot.append(item)
+        return value, snapshot
+    return object(), None
+
+
+_DEFAULT_HIGHLIGHTER_CALL = _default_module_method(
+    _highlighter_module, Highlighter, "__call__", "Highlighter.__call__"
 )
-_DEFAULT_NULL_HIGHLIGHT = _default_highlighter_method(
-    NullHighlighter, "highlight", "NullHighlighter.highlight"
+_DEFAULT_NULL_HIGHLIGHT = _default_module_method(
+    _highlighter_module, NullHighlighter, "highlight", "NullHighlighter.highlight"
 )
-_DEFAULT_REPR_HIGHLIGHT = _default_highlighter_method(
-    RegexHighlighter, "highlight", "RegexHighlighter.highlight"
+_DEFAULT_REPR_HIGHLIGHT = _default_module_method(
+    _highlighter_module, RegexHighlighter, "highlight", "RegexHighlighter.highlight"
+)
+_DEFAULT_TEXT_HIGHLIGHT_REGEX = _default_module_method(
+    _text_module, Text, "highlight_regex", "Text.highlight_regex"
 )
 _DEFAULT_REPR_MRO: tuple[type, ...] = (
     ReprHighlighter,
@@ -280,28 +302,71 @@ _DEFAULT_NULL_MRO: tuple[type, ...] = (
     ABC,
     object,
 )
+_DEFAULT_TEXT_MRO: tuple[type, ...] = (
+    Text,
+    JupyterMixin,
+    object,
+)
 _REPR_HIGHLIGHTER_DICT = ReprHighlighter.__dict__
 _REGEX_HIGHLIGHTER_DICT = RegexHighlighter.__dict__
 _NULL_HIGHLIGHTER_DICT = NullHighlighter.__dict__
 _HIGHLIGHTER_DICT = Highlighter.__dict__
 _ABC_DICT = ABC.__dict__
+_TEXT_DICT = Text.__dict__
+_JUPYTER_MIXIN_DICT = JupyterMixin.__dict__
+
+_DEFAULT_REPR_HIGHLIGHTS, _DEFAULT_REPR_HIGHLIGHTS_SNAPSHOT = _snapshot_str_list(
+    _REPR_HIGHLIGHTER_DICT.get("highlights")
+)
+_DEFAULT_REGEX_HIGHLIGHTS, _DEFAULT_REGEX_HIGHLIGHTS_SNAPSHOT = _snapshot_str_list(
+    _REGEX_HIGHLIGHTER_DICT.get("highlights"), require_empty=True
+)
+_raw_repr_base_style = _REPR_HIGHLIGHTER_DICT.get("base_style")
+_DEFAULT_REPR_BASE_STYLE: object = (
+    _raw_repr_base_style if type(_raw_repr_base_style) is str else object()
+)
+_raw_regex_base_style = _REGEX_HIGHLIGHTER_DICT.get("base_style")
+_DEFAULT_REGEX_BASE_STYLE: object = (
+    _raw_regex_base_style if type(_raw_regex_base_style) is str else object()
+)
 
 
 def _needs_measure_highlight(highlighter: object) -> bool:
     """Return True unless highlighter is an unmodified ReprHighlighter or NullHighlighter."""
     if type(highlighter) is ReprHighlighter:
+        repr_highlights = _REPR_HIGHLIGHTER_DICT.get("highlights")
+        regex_highlights = _REGEX_HIGHLIGHTER_DICT.get("highlights")
         return (
             ReprHighlighter.__mro__ != _DEFAULT_REPR_MRO
             or "highlight" in _REPR_HIGHLIGHTER_DICT
             or "__call__" in _REPR_HIGHLIGHTER_DICT
             or "__getattribute__" in _REPR_HIGHLIGHTER_DICT
+            or repr_highlights is not _DEFAULT_REPR_HIGHLIGHTS
+            or (
+                _DEFAULT_REPR_HIGHLIGHTS_SNAPSHOT is not None
+                and repr_highlights != _DEFAULT_REPR_HIGHLIGHTS_SNAPSHOT
+            )
+            or _REPR_HIGHLIGHTER_DICT.get("base_style") is not _DEFAULT_REPR_BASE_STYLE
             or _REGEX_HIGHLIGHTER_DICT.get("highlight") is not _DEFAULT_REPR_HIGHLIGHT
             or "__call__" in _REGEX_HIGHLIGHTER_DICT
             or "__getattribute__" in _REGEX_HIGHLIGHTER_DICT
+            or regex_highlights is not _DEFAULT_REGEX_HIGHLIGHTS
+            or (
+                _DEFAULT_REGEX_HIGHLIGHTS_SNAPSHOT is not None
+                and regex_highlights != _DEFAULT_REGEX_HIGHLIGHTS_SNAPSHOT
+            )
+            or _REGEX_HIGHLIGHTER_DICT.get("base_style")
+            is not _DEFAULT_REGEX_BASE_STYLE
             or _HIGHLIGHTER_DICT.get("__call__") is not _DEFAULT_HIGHLIGHTER_CALL
             or "__getattribute__" in _HIGHLIGHTER_DICT
             or "__getattribute__" in _ABC_DICT
+            or Text.__mro__ != _DEFAULT_TEXT_MRO
+            or _TEXT_DICT.get("highlight_regex") is not _DEFAULT_TEXT_HIGHLIGHT_REGEX
+            or "__getattribute__" in _TEXT_DICT
+            or "__getattribute__" in _JUPYTER_MIXIN_DICT
             or "highlight" in highlighter.__dict__
+            or "highlights" in highlighter.__dict__
+            or "base_style" in highlighter.__dict__
         )
     if type(highlighter) is NullHighlighter:
         return (
@@ -428,11 +493,21 @@ class Pretty(JupyterMixin):
             max_depth=self.max_depth,
             expand_all=self.expand_all,
         )
+        has_grapheme_modifier = (
+            not pretty_str.isascii()
+            and _RE_GRAPHEME_MODIFIER.search(pretty_str) is not None
+        )
         if (
             not highlight
             and not use_indent_guides
             and "\x1b" not in pretty_str
             and "\r" not in pretty_str
+            and (
+                not has_grapheme_modifier
+                or (
+                    type(self.highlighter) is NullHighlighter and "\t" not in pretty_str
+                )
+            )
         ):
             if (
                 "\x07" in pretty_str
@@ -449,15 +524,32 @@ class Pretty(JupyterMixin):
                 fallback = strip_control_codes(
                     f"{type(self._object)}.__repr__ returned empty string"
                 )
-                text_width = _measure_plain_width(fallback, tab_size=console.tab_size)
+                if (
+                    "\t" in fallback
+                    and not fallback.isascii()
+                    and _RE_GRAPHEME_MODIFIER.search(fallback) is not None
+                ):
+                    text_width = _measure_text_rendered_width(
+                        Text(fallback, style="dim italic"),
+                        tab_size=console.tab_size,
+                    )
+                else:
+                    text_width = _measure_plain_width(
+                        fallback, tab_size=console.tab_size
+                    )
             return Measurement(text_width, text_width)
         pretty_text = self._build_pretty_text(
-            options, highlight=highlight, pretty_str=pretty_str
+            options,
+            highlight=highlight
+            or (
+                has_grapheme_modifier and type(self.highlighter) is not NullHighlighter
+            ),
+            pretty_str=pretty_str,
         )
         tab_size = (
             console.tab_size if pretty_text.tab_size is None else pretty_text.tab_size
         )
-        text_width = _measure_plain_width(pretty_text.plain, tab_size=tab_size)
+        text_width = _measure_text_rendered_width(pretty_text, tab_size=tab_size)
         return Measurement(text_width, text_width)
 
 
@@ -467,6 +559,7 @@ _ANSI_ESC = 2
 _ANSI_CSI_PARAM = 3
 _ANSI_CSI_INTERM = 4
 
+_RE_GRAPHEME_MODIFIER = re.compile(r"[\u200d\ufe0f\U0001f3fb-\U0001f3ff]")
 _RE_PLAIN_SPECIAL = re.compile(
     r"[\x07\x08\x09\x0a\x0b\x0c\x0d\x1b\u200d\ufe0f\U0001f3fb-\U0001f3ff]"
 )
@@ -490,15 +583,32 @@ def _measure_plain_line_width(
     if not line:
         return start_length
     if "\t" not in line:
+        if start_length > 0 and "\u200d" in line:
+            return start_length + cell_len(f" {line}") - 1
         return start_length + cell_len(line)
     if tab_size <= 0:
-        return start_length + cell_len(line.replace("\t", ""))
+        cleaned = line.replace("\t", "")
+        if not cleaned:
+            return start_length
+        if start_length > 0 and "\u200d" in cleaned:
+            return start_length + cell_len(f" {cleaned}") - 1
+        return start_length + cell_len(cleaned)
     cell_position = start_length
     parts = line.split("\t")
-    for part in parts[:-1]:
-        cell_position += cell_len(part)
+    first = parts[0]
+    if first:
+        if cell_position > 0 and "\u200d" in first:
+            cell_position += cell_len(f" {first}") - 1
+        else:
+            cell_position += cell_len(first)
+    for part in parts[1:]:
         cell_position += tab_size - (cell_position % tab_size)
-    return cell_position + cell_len(parts[-1])
+        if part:
+            if "\u200d" in part:
+                cell_position += cell_len(f" {part}") - 1
+            else:
+                cell_position += cell_len(part)
+    return cell_position
 
 
 def _measure_plain_width(plain: str, tab_size: int = 8) -> int:
@@ -521,6 +631,55 @@ def _measure_plain_width(plain: str, tab_size: int = 8) -> int:
     max_width = 0
     for line in plain.split("\n"):
         width = _measure_plain_line_width(line, 0, tab_size)
+        if width > max_width:
+            max_width = width
+    return max_width
+
+
+def _measure_text_rendered_width(text: Text, tab_size: int) -> int:
+    """Measure max rendered line width in terminal cells, matching Text.render segments."""
+    plain = text.plain
+    if not plain:
+        return 0
+    if plain.isascii() or _RE_GRAPHEME_MODIFIER.search(plain) is None:
+        return _measure_plain_width(plain, tab_size=tab_size)
+    if not text._spans and "\t" not in plain:
+        return _measure_plain_width(plain, tab_size=tab_size)
+
+    max_width = 0
+    for line in text.split(allow_blank=True):
+        if "\t" in line.plain:
+            line.expand_tabs(tab_size)
+        line_plain = line.plain
+        if not line_plain:
+            continue
+        spans = line._spans
+        if (
+            not spans
+            or line_plain.isascii()
+            or _RE_GRAPHEME_MODIFIER.search(line_plain) is None
+        ):
+            width = cell_len(line_plain)
+        else:
+            line_len = len(line_plain)
+            offsets: set[int] = {0, line_len}
+            for span_start, span_end, _ in spans:
+                start = max(0, span_start)
+                end = min(line_len, span_end)
+                if start >= end:
+                    continue
+                if 0 < start < line_len:
+                    offsets.add(start)
+                if 0 < end < line_len:
+                    offsets.add(end)
+            if len(offsets) == 2:
+                width = cell_len(line_plain)
+            else:
+                sorted_offsets = sorted(offsets)
+                width = sum(
+                    cell_len(line_plain[start:end])
+                    for start, end in zip(sorted_offsets, sorted_offsets[1:])
+                )
         if width > max_width:
             max_width = width
     return max_width
@@ -657,8 +816,8 @@ def _advance_plain_text(
         )
     for part in parts[1:]:
         width += tab_size - (width % tab_size)
-        has_visible = False
-        last_char = ""
+        has_visible = True
+        last_char = " "
         pending_zwj = False
         if part:
             width, has_visible, last_char, pending_zwj = _advance_plain_segment(
@@ -948,8 +1107,8 @@ def _check_tokens_length(
 ) -> bool:
     """Check whether streamed tokens fit within max_length terminal cells on every line."""
     width = start_length
-    has_visible = False
-    last_char = ""
+    has_visible = start_length > 0
+    last_char = " " if start_length > 0 else ""
     state: _LineLengthState | None = None
     _cell_len = cell_len
     _special_search = _RE_PLAIN_SPECIAL.search
