@@ -6,12 +6,13 @@ import os
 import re
 import reprlib
 import sys
+from abc import ABC
 from array import array
 from collections import Counter, UserDict, UserList, defaultdict, deque
 from dataclasses import dataclass, fields, is_dataclass
 from inspect import isclass
 from itertools import islice
-from types import MappingProxyType
+from types import FunctionType, MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from rich.repr import RichReprResult
@@ -24,12 +25,13 @@ except ImportError:  # pragma: no cover
     _has_attrs = False
 
 from . import get_console
+from . import highlighter as _highlighter_module
 from ._loop import loop_last
 from ._pick import pick_bool
 from .abc import RichRenderable
 from .cells import cell_len
 from .control import strip_control_codes
-from .highlighter import NullHighlighter, ReprHighlighter
+from .highlighter import Highlighter, NullHighlighter, RegexHighlighter, ReprHighlighter
 from .jupyter import JupyterMixin, JupyterRenderable
 from .measure import Measurement
 from .text import Text
@@ -236,6 +238,85 @@ def install(
         ip.display_formatter.formatters["text/plain"] = rich_formatter
 
 
+def _default_highlighter_method(cls: type, attr: str, qualname: str) -> object:
+    """Return the unmodified method function from rich.highlighter, or a sentinel."""
+    fn = cls.__dict__.get(attr)
+    module_file: str | None = _highlighter_module.__file__
+    if (
+        isinstance(fn, FunctionType)
+        and fn.__module__ == _highlighter_module.__name__
+        and fn.__qualname__ == qualname
+        and "__wrapped__" not in fn.__dict__
+        and (
+            module_file is None
+            or not module_file.endswith(".py")
+            or os.path.normcase(fn.__code__.co_filename)
+            == os.path.normcase(module_file)
+        )
+    ):
+        return fn
+    return object()
+
+
+_DEFAULT_HIGHLIGHTER_CALL = _default_highlighter_method(
+    Highlighter, "__call__", "Highlighter.__call__"
+)
+_DEFAULT_NULL_HIGHLIGHT = _default_highlighter_method(
+    NullHighlighter, "highlight", "NullHighlighter.highlight"
+)
+_DEFAULT_REPR_HIGHLIGHT = _default_highlighter_method(
+    RegexHighlighter, "highlight", "RegexHighlighter.highlight"
+)
+_DEFAULT_REPR_MRO: tuple[type, ...] = (
+    ReprHighlighter,
+    RegexHighlighter,
+    Highlighter,
+    ABC,
+    object,
+)
+_DEFAULT_NULL_MRO: tuple[type, ...] = (
+    NullHighlighter,
+    Highlighter,
+    ABC,
+    object,
+)
+_REPR_HIGHLIGHTER_DICT = ReprHighlighter.__dict__
+_REGEX_HIGHLIGHTER_DICT = RegexHighlighter.__dict__
+_NULL_HIGHLIGHTER_DICT = NullHighlighter.__dict__
+_HIGHLIGHTER_DICT = Highlighter.__dict__
+_ABC_DICT = ABC.__dict__
+
+
+def _needs_measure_highlight(highlighter: object) -> bool:
+    """Return True unless highlighter is an unmodified ReprHighlighter or NullHighlighter."""
+    if type(highlighter) is ReprHighlighter:
+        return (
+            ReprHighlighter.__mro__ != _DEFAULT_REPR_MRO
+            or "highlight" in _REPR_HIGHLIGHTER_DICT
+            or "__call__" in _REPR_HIGHLIGHTER_DICT
+            or "__getattribute__" in _REPR_HIGHLIGHTER_DICT
+            or _REGEX_HIGHLIGHTER_DICT.get("highlight") is not _DEFAULT_REPR_HIGHLIGHT
+            or "__call__" in _REGEX_HIGHLIGHTER_DICT
+            or "__getattribute__" in _REGEX_HIGHLIGHTER_DICT
+            or _HIGHLIGHTER_DICT.get("__call__") is not _DEFAULT_HIGHLIGHTER_CALL
+            or "__getattribute__" in _HIGHLIGHTER_DICT
+            or "__getattribute__" in _ABC_DICT
+            or "highlight" in highlighter.__dict__
+        )
+    if type(highlighter) is NullHighlighter:
+        return (
+            NullHighlighter.__mro__ != _DEFAULT_NULL_MRO
+            or _NULL_HIGHLIGHTER_DICT.get("highlight") is not _DEFAULT_NULL_HIGHLIGHT
+            or "__call__" in _NULL_HIGHLIGHTER_DICT
+            or "__getattribute__" in _NULL_HIGHLIGHTER_DICT
+            or _HIGHLIGHTER_DICT.get("__call__") is not _DEFAULT_HIGHLIGHTER_CALL
+            or "__getattribute__" in _HIGHLIGHTER_DICT
+            or "__getattribute__" in _ABC_DICT
+            or "highlight" in highlighter.__dict__
+        )
+    return True
+
+
 class Pretty(JupyterMixin):
     """A rich renderable that pretty prints an object.
 
@@ -336,7 +417,7 @@ class Pretty(JupyterMixin):
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> "Measurement":
-        highlight = type(self.highlighter) not in (ReprHighlighter, NullHighlighter)
+        highlight = _needs_measure_highlight(self.highlighter)
         use_indent_guides = self.indent_guides and not options.ascii_only
         pretty_str = pretty_repr(
             self._object,
