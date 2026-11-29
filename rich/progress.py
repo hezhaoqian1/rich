@@ -10,7 +10,7 @@ from datetime import timedelta
 from io import RawIOBase, UnsupportedOperation
 from math import ceil
 from mmap import mmap
-from operator import length_hint
+from operator import is_, length_hint
 from os import PathLike, stat
 from threading import Event, RLock, Thread
 from types import TracebackType
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from typing_extensions import Self  # pragma: no cover
 
 from . import filesize, get_console
+from ._ratio import ratio_distribute
 from ._unicode_data import _resolve_version as _resolve_unicode_version
 from .cells import _is_single_cell_widths, split_graphemes
 from .console import (
@@ -810,33 +811,76 @@ class _ProgressTable(Table):
         ):
             return None
 
+        def _should_probe(column: Column) -> bool:
+            if column.width is not None:
+                return True
+            if default_get_cells and type(column) is Column:
+                return bool(column._cells) or self.show_header or self.show_footer
+            return (
+                next(iter(self._get_cells(console, column._index, column)), None)
+                is not None
+            )
+
         non_wrap_width = 0
-        has_flexible = self.expand and any((col.ratio or 0) > 0 for col in columns)
         probe_options: ConsoleOptions | None = None
-        for column in columns:
-            if column.width is not None or column.no_wrap:
-                if has_flexible and (column.ratio or 0) > 0:
-                    non_wrap_width += (column.width or 1) + self._get_padding_width(
-                        column._index
-                    )
-                else:
+        flexible_columns = (
+            [(col.ratio or 0) > 0 for col in columns] if self.expand else []
+        )
+        if any(flexible_columns):
+            # Mirror Table._calculate_column_widths pre-collapse distribution:
+            # ratio_distribute can clamp flexible columns up to flex_minimum so
+            # sum(pre_widths) > options.max_width even when sum(flex_minimum) fits.
+            non_flex_max: dict[int, int] = {}
+            fixed_width_sum = 0
+            for index, (column, is_flexible) in enumerate(
+                zip(columns, flexible_columns)
+            ):
+                if not is_flexible:
+                    col_max = self._measure_column(console, options, column).maximum
+                    non_flex_max[index] = col_max
+                    fixed_width_sum += col_max
+
+            ratios = [
+                col.ratio or 0
+                for col, is_flexible in zip(columns, flexible_columns)
+                if is_flexible
+            ]
+            flex_minimum = [
+                (column.width or 1) + self._get_padding_width(column._index)
+                for column, is_flexible in zip(columns, flexible_columns)
+                if is_flexible
+            ]
+            flexible_width = options.max_width - fixed_width_sum
+            flex_widths = ratio_distribute(flexible_width, ratios, flex_minimum)
+            iter_flex_widths = iter(flex_widths)
+            for index, (column, is_flexible) in enumerate(
+                zip(columns, flexible_columns)
+            ):
+                if is_flexible:
+                    col_width = next(iter_flex_widths)
+                    if column.width is not None or column.no_wrap:
+                        non_wrap_width += col_width
+                elif column.width is not None or column.no_wrap:
+                    col_max = non_flex_max[index]
+                    # Probe with max_width + 1 when clamped at options.max_width so a
+                    # sole fixed column overflow is detected; skip empty columns.
+                    if (
+                        non_wrap_width <= options.max_width
+                        and col_max == options.max_width
+                        and _should_probe(column)
+                    ):
+                        if probe_options is None:
+                            probe_options = options.update_width(options.max_width + 1)
+                        col_max = self._measure_column(
+                            console, probe_options, column
+                        ).maximum
+                    non_wrap_width += col_max or 1
+        else:
+            for column in columns:
+                if column.width is not None or column.no_wrap:
                     # Probe with max_width + 1 so a sole fixed column is not clamped to
                     # options.max_width; skip probing empty columns (which return max_width).
-                    if column.width is not None:
-                        should_probe = True
-                    elif default_get_cells and type(column) is Column:
-                        should_probe = (
-                            bool(column._cells) or self.show_header or self.show_footer
-                        )
-                    else:
-                        should_probe = (
-                            next(
-                                iter(self._get_cells(console, column._index, column)),
-                                None,
-                            )
-                            is not None
-                        )
-                    if should_probe:
+                    if _should_probe(column):
                         if probe_options is None:
                             probe_options = options.update_width(options.max_width + 1)
                         measure_options = probe_options
@@ -932,7 +976,13 @@ class SpinnerColumn(ProgressColumn):
                 cached[6]
                 and type(finished_text) is Text
                 and finished_text.plain == cached[5]
-                and finished_text.tab_size == cached[7]
+                and (
+                    finished_text.tab_size is cached[7]
+                    or (
+                        type(finished_text.tab_size) is int
+                        and finished_text.tab_size == cached[7]
+                    )
+                )
             ) or (
                 not cached[6]
                 and type(finished_text) is str
@@ -946,7 +996,13 @@ class SpinnerColumn(ProgressColumn):
                             cached[3]
                             and type(spinner_text) is Text
                             and spinner_text.plain == cached_text_plain
-                            and spinner_text.tab_size == cached[4]
+                            and (
+                                spinner_text.tab_size is cached[4]
+                                or (
+                                    type(spinner_text.tab_size) is int
+                                    and spinner_text.tab_size == cached[4]
+                                )
+                            )
                         )
                         or (
                             not cached[3]
@@ -959,17 +1015,32 @@ class SpinnerColumn(ProgressColumn):
                     if (
                         (type(frames) is str and frames is cached_frames)
                         or (type(frames) is tuple and frames is cached_frames)
-                        or (type(frames) is list and frames == cached_frames)
+                        or (
+                            type(frames) is list
+                            and type(cached_frames) is list
+                            and len(frames) == len(cached_frames)
+                            and (
+                                all(map(is_, frames, cached_frames))
+                                or (
+                                    all(type(frame) is str for frame in frames)
+                                    and frames == cached_frames
+                                )
+                            )
+                        )
                     ):
                         return cached[8]
 
         finished_plain: str | None = None
         finished_is_text = False
         finished_tab_size: int | None = None
+        finished_cacheable = True
         if type(finished_text) is Text:
             finished_plain = finished_text.plain
             finished_is_text = True
             finished_tab_size = finished_text.tab_size
+            finished_cacheable = (
+                finished_tab_size is None or type(finished_tab_size) is int
+            )
         elif type(finished_text) is str:
             finished_plain = finished_text
         elif not isinstance(finished_text, (str, Text)):
@@ -985,6 +1056,7 @@ class SpinnerColumn(ProgressColumn):
             text_plain = spinner_text.plain
             text_is_text = True
             text_tab_size = spinner_text.tab_size
+            text_cacheable = text_tab_size is None or type(text_tab_size) is int
         elif type(spinner_text) is str:
             text_plain = spinner_text
         elif isinstance(spinner_text, (str, Text)):
@@ -996,7 +1068,7 @@ class SpinnerColumn(ProgressColumn):
             frames, spinner_text, finished_text, unicode_version
         )
 
-        if finished_plain is not None and text_cacheable:
+        if finished_plain is not None and finished_cacheable and text_cacheable:
             frames_snapshot: _SpinnerFramesCacheKey | None = None
             if type(frames) is str:
                 frames_snapshot = frames

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import io
 import os
+import random
 
 import pytest
 
+from rich._ratio import ratio_distribute
 from rich._spinners import SPINNERS
 from rich.cells import cell_len, split_graphemes
-from rich.console import Console, ConsoleOptions
+from rich.console import Console, ConsoleOptions, RenderResult
 from rich.measure import Measurement
 from rich.panel import Panel
 from rich.progress import (
@@ -21,8 +23,9 @@ from rich.progress import (
     TextColumn,
     TimeRemainingColumn,
 )
+from rich.segment import Segment
 from rich.spinner import Spinner
-from rich.table import Column
+from rich.table import Column, Table
 from rich.text import Text
 
 
@@ -1859,3 +1862,399 @@ def test_spinner_column_subclass_bypassing_init_does_not_raise_attribute_error()
     )
     console.print(progress.get_renderable())
     assert buf.getvalue().startswith("🌍 ")
+
+
+def _table_triggers_last_resort_reduce(
+    table: Table, console: Console, options: ConsoleOptions
+) -> bool:
+    """Return True if Table._calculate_column_widths would trigger last-resort ratio_reduce."""
+    max_width = options.max_width
+    columns = table.columns
+    initial_ranges = [
+        table._measure_column(console, options, column) for column in columns
+    ]
+    widths = [_range.maximum or 1 for _range in initial_ranges]
+    if table.expand:
+        flexible_columns = [(col.ratio or 0) > 0 for col in columns]
+        if any(flexible_columns):
+            ratios = [
+                col.ratio or 0
+                for col, is_flexible in zip(columns, flexible_columns)
+                if is_flexible
+            ]
+            fixed_widths = [
+                0 if is_flexible else _range.maximum
+                for _range, is_flexible in zip(initial_ranges, flexible_columns)
+            ]
+            flex_minimum = [
+                (column.width or 1) + table._get_padding_width(column._index)
+                for column, is_flexible in zip(columns, flexible_columns)
+                if is_flexible
+            ]
+            flexible_width = max_width - sum(fixed_widths)
+            flex_widths = ratio_distribute(flexible_width, ratios, flex_minimum)
+            iter_flex_widths = iter(flex_widths)
+            for index, is_flexible in enumerate(flexible_columns):
+                if is_flexible:
+                    widths[index] = next(iter_flex_widths)
+    if sum(widths) > max_width:
+        collapsed = table._collapse_widths(
+            widths,
+            [(column.width is None and not column.no_wrap) for column in columns],
+            max_width,
+        )
+        return sum(collapsed) > max_width
+    return False
+
+
+def test_expand_flexible_ratio_columns_soften_spinner_without_starving_explicit_width() -> (
+    None
+):
+    """Bug A: expand=True with flexible ratio columns softens auto SpinnerColumn instead of starving explicit width."""
+    # Exact reproducer: ratio_distribute clamps flexible cols up to flex_minimum, making
+    # sum(pre_widths) > max_width at w=11, 12, 13 while fitting cleanly at w=14.
+    for width, expect_softened in ((11, True), (12, True), (13, True), (14, False)):
+        outputs: list[str] = []
+        widths_list: list[list[int]] = []
+        measurements: list[Measurement] = []
+        for table_column in (Column(no_wrap=False), None):
+            buf = io.StringIO()
+            console = Console(
+                file=buf,
+                width=width,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+            progress = Progress(
+                SpinnerColumn("earth", table_column=table_column),
+                TextColumn("A", table_column=Column(ratio=1, no_wrap=True)),
+                TextColumn("12345", table_column=Column(ratio=1, width=5)),
+                console=console,
+                expand=True,
+                auto_refresh=False,
+                get_time=lambda: 0.0,
+            )
+            progress.add_task("t", total=100)
+            table = progress.make_tasks_table(progress.tasks)
+            widths_list.append(
+                table._calculate_column_widths(
+                    console, console.options.update_width(width)
+                )
+            )
+            measurements.append(Measurement.get(console, console.options, table))
+            console.print(table)
+            outputs.append(buf.getvalue())
+
+        assert "12345" in outputs[1], (width, outputs[1])
+        assert "123…" not in outputs[1], (width, outputs[1])
+        assert widths_list[1][2] >= 5, (width, widths_list[1])
+        if expect_softened:
+            assert widths_list[1] == widths_list[0], (width, widths_list)
+            assert measurements[1] == measurements[0], (width, measurements)
+            assert outputs[1] == outputs[0], (width, outputs)
+        else:
+            assert widths_list[1] == [4, 5, 5]
+            assert outputs[1].startswith("🌍 ")
+
+    # Non-flexible width=0 column (fixed_widths=0, pre_widths=1) plus flexible width=2 column:
+    # pre-collapse total exceeds max_width -> softens to match main at mw=7, 8, 10, 14.
+    for width in (7, 8, 10, 14):
+        outputs_zero: list[str] = []
+        widths_zero: list[list[int]] = []
+        for table_column in (Column(no_wrap=False), None):
+            buf = io.StringIO()
+            console = Console(
+                file=buf,
+                width=width,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+            progress = Progress(
+                SpinnerColumn("earth", table_column=table_column),
+                TextColumn(
+                    "AB",
+                    table_column=Column(
+                        no_wrap=False, width=2, min_width=3, max_width=5, ratio=1
+                    ),
+                ),
+                TextColumn(
+                    "CD",
+                    table_column=Column(
+                        no_wrap=False, width=0, min_width=3, max_width=None, ratio=None
+                    ),
+                ),
+                console=console,
+                expand=True,
+                auto_refresh=False,
+                get_time=lambda: 0.0,
+            )
+            progress.add_task("t", total=100)
+            table = progress.make_tasks_table(progress.tasks)
+            widths_zero.append(
+                table._calculate_column_widths(
+                    console, console.options.update_width(width)
+                )
+            )
+            console.print(table)
+            outputs_zero.append(buf.getvalue())
+
+        assert widths_zero[1] == widths_zero[0], (width, widths_zero)
+        assert outputs_zero[1] == outputs_zero[0], (width, outputs_zero)
+
+    # Wrappable non-flexible column contributes to fixed_widths when computing flexible_width:
+    # at w=12, fixed_widths=[4,2,0,0] -> flex=[3,5] -> non_wrap=4+3+5=12 (fits intact);
+    # at w=11, fixed_widths=[4,2,0,0] -> flex=[3,5] -> non_wrap=12 > 11 (softens to match main).
+    for width, expect_fit in ((12, True), (11, False)):
+        outputs_mix: list[str] = []
+        widths_mix: list[list[int]] = []
+        for table_column in (Column(no_wrap=False), None):
+            buf = io.StringIO()
+            console = Console(
+                file=buf,
+                width=width,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+            progress = Progress(
+                SpinnerColumn("earth", table_column=table_column),
+                TextColumn("X", table_column=Column(no_wrap=False)),
+                TextColumn("A", table_column=Column(ratio=1, no_wrap=True)),
+                TextColumn("12345", table_column=Column(ratio=1, width=5)),
+                console=console,
+                expand=True,
+                auto_refresh=False,
+                get_time=lambda: 0.0,
+            )
+            progress.add_task("t", total=100)
+            table = progress.make_tasks_table(progress.tasks)
+            widths_mix.append(
+                table._calculate_column_widths(
+                    console, console.options.update_width(width)
+                )
+            )
+            console.print(table)
+            outputs_mix.append(buf.getvalue())
+
+        assert "12345" in outputs_mix[1], (width, outputs_mix[1])
+        if expect_fit:
+            assert outputs_mix[1].startswith("🌍 ")
+        else:
+            assert widths_mix[1] == widths_mix[0]
+            assert outputs_mix[1] == outputs_mix[0]
+
+    # 0-row expand=True table with flexible wrappable BarColumn does not falsely soften.
+    buf_empty = io.StringIO()
+    c_empty = Console(
+        file=buf_empty,
+        width=10,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    p_empty = Progress(
+        SpinnerColumn("earth"),
+        BarColumn(bar_width=None, table_column=Column(ratio=1)),
+        console=c_empty,
+        expand=True,
+        auto_refresh=False,
+        get_time=lambda: 0.0,
+    )
+    t_empty = p_empty.make_tasks_table([])
+    soften_calls = 0
+    orig_make_softened = getattr(t_empty, "_make_softened_table")
+
+    def _spy_make_softened(active_soft: frozenset[int]) -> object:
+        nonlocal soften_calls
+        soften_calls += 1
+        return orig_make_softened(active_soft)
+
+    setattr(t_empty, "_make_softened_table", _spy_make_softened)
+    assert Measurement.get(c_empty, c_empty.options, t_empty) == Measurement(2, 10)
+    c_empty.print(t_empty)
+    assert soften_calls == 0
+
+
+def test_progress_table_softening_invariant_fuzz() -> None:
+    """Randomized 500-case invariant check: zero starved fixed columns and zero false softening."""
+    rng = random.Random(20261130)
+    for trial in range(500):
+        ncols = rng.randint(1, 4)
+        spin_pos = rng.randint(0, ncols)
+        spin_name = rng.choice(["earth", "weather", "christmas"])
+        specs: list[tuple[str, str | int | None, Column | None]] = []
+        for _ in range(ncols):
+            if rng.random() < 0.2:
+                bar_width = rng.choice([None, 10])
+                bar_col = rng.choice([None, Column(ratio=1), Column(no_wrap=True)])
+                specs.append(("bar", bar_width, bar_col))
+            else:
+                text = rng.choice(["", "A", "12345", "hello world", "中文测试"])
+                col = Column(
+                    no_wrap=rng.choice([False, True]),
+                    width=rng.choice([None, None, 0, 1, 2, 5]),
+                    min_width=rng.choice([None, None, 1, 3]),
+                    max_width=rng.choice([None, None, 3, 5]),
+                    ratio=rng.choice([None, None, 1, 2]),
+                )
+                specs.append(("text", text, col))
+        max_width = rng.randint(1, 22)
+        expand = rng.choice([False, True])
+        rows = rng.choice([0, 1, 1, 1])
+
+        def _build(
+            spinner_col: Column | None,
+        ) -> tuple[Console, Table, ConsoleOptions, list[int]]:
+            buf = io.StringIO()
+            console = Console(
+                file=buf,
+                width=max_width,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+            pcols: list[ProgressColumn] = []
+            for kind, value, col_spec in specs:
+                if kind == "bar":
+                    assert value is None or isinstance(value, int)
+                    pcols.append(
+                        BarColumn(
+                            bar_width=value,
+                            table_column=(
+                                col_spec.copy() if col_spec is not None else None
+                            ),
+                        )
+                    )
+                else:
+                    assert isinstance(value, str)
+                    assert col_spec is not None
+                    pcols.append(TextColumn(value, table_column=col_spec.copy()))
+            pcols.insert(spin_pos, SpinnerColumn(spin_name, table_column=spinner_col))
+            progress = Progress(
+                *pcols,
+                console=console,
+                expand=expand,
+                auto_refresh=False,
+                get_time=lambda: 0.0,
+            )
+            for _ in range(rows):
+                progress.add_task("task", total=100, completed=50)
+            table = progress.make_tasks_table(progress.tasks)
+            calc_options = console.options.update_width(max_width)
+            widths = table._calculate_column_widths(console, calc_options)
+            return console, table, calc_options, widths
+
+        _, _, _, widths_main = _build(Column(no_wrap=False))
+        console_auto, table_auto, opts_auto, widths_auto = _build(None)
+
+        triggers_last_resort = _table_triggers_last_resort_reduce(
+            table_auto, console_auto, opts_auto
+        )
+        if triggers_last_resort:
+            assert widths_auto == widths_main, (trial, max_width, expand, rows)
+
+        for idx, col in enumerate(table_auto.columns):
+            if idx == spin_pos:
+                continue
+            if col.width is not None:
+                needed = col.width + table_auto._get_padding_width(col._index)
+                assert widths_auto[idx] >= min(needed, widths_main[idx]), (
+                    trial,
+                    idx,
+                    needed,
+                    widths_main,
+                    widths_auto,
+                )
+            elif col.no_wrap and not (expand and (col.ratio or 0) > 0):
+                natural = table_auto._measure_column(
+                    console_auto, opts_auto, col
+                ).maximum
+                assert widths_auto[idx] >= min(natural, widths_main[idx]), (
+                    trial,
+                    idx,
+                    natural,
+                    widths_main,
+                    widths_auto,
+                )
+
+        if not triggers_last_resort and rows > 0:
+            probe_opts = console_auto.options.update_width(max_width + 1)
+            spin_natural = table_auto._measure_column(
+                console_auto, probe_opts, table_auto.columns[spin_pos]
+            ).maximum
+            other_clamped = any(
+                (c.width is not None or c.no_wrap)
+                and not (expand and (c.ratio or 0) > 0)
+                and table_auto._measure_column(console_auto, probe_opts, c).maximum
+                > max_width
+                for idx, c in enumerate(table_auto.columns)
+                if idx != spin_pos
+            )
+            if spin_natural <= max_width and not other_clamped:
+                assert widths_auto[spin_pos] >= spin_natural, (
+                    trial,
+                    max_width,
+                    expand,
+                    spin_natural,
+                    widths_main,
+                    widths_auto,
+                )
+
+
+def test_spinner_column_cache_rejects_list_element_eq_spoofing() -> None:
+    """Bug B: list frames cache hit must verify exact str element types to block __eq__ spoofing."""
+
+    class LyingRenderable:
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            yield Segment("🌍")
+
+    class LyingStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+    # 1. Replacing frames list with [LyingRenderable()] must miss cache and return False.
+    col = SpinnerColumn("earth")
+    col.spinner.frames = ["🌍"]
+    assert col.get_table_column().no_wrap is True
+
+    setattr(col.spinner, "frames", [LyingRenderable()])
+    assert col.get_table_column().no_wrap is False
+
+    # 2. In-place element replacement with LyingRenderable() must also miss cache.
+    mutable_frames: list[object] = ["🌍"]
+    setattr(col.spinner, "frames", mutable_frames)
+    assert col.get_table_column().no_wrap is True
+    mutable_frames[0] = LyingRenderable()
+    assert col.get_table_column().no_wrap is False
+
+    # 3. Replacing frames list with a str subclass [LyingStr("WIDE!")] must miss cache and return False.
+    col.spinner.frames = ["🌍"]
+    assert col.get_table_column().no_wrap is True
+
+    col.spinner.frames = [LyingStr("WIDE!")]
+    assert col.get_table_column().no_wrap is False
+
+    # 4. In-place element replacement with LyingStr("WIDE!") must also miss cache.
+    col.spinner.frames = ["🌍"]
+    assert col.get_table_column().no_wrap is True
+    col.spinner.frames[0] = LyingStr("WIDE!")
+    assert col.get_table_column().no_wrap is False
+
+    # 5. Fresh list containing equal exact str values (distinct object identities) still hits and returns True.
+    col.spinner.frames = ["🌍"]
+    assert col.get_table_column().no_wrap is True
+    fresh_globe = "".join(["\U0001f30d"])
+    col.spinner.frames = [fresh_globe]
+    assert col.get_table_column().no_wrap is True
