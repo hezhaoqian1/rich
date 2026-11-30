@@ -131,7 +131,7 @@ if __name__ == "__main__":
         if args.path == "-":
             json_data = sys.stdin.read()
         else:
-            json_data = Path(args.path).read_text()
+            json_data = Path(args.path).read_text(encoding="utf-8")
     except Exception as error:
         error_console.print(f"Unable to read {args.path!r}; {error}")
         sys.exit(-1)
