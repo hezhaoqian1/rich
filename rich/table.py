@@ -360,10 +360,7 @@ class Table(JupyterMixin):
         _measure_column = self._measure_column
         columns = self.columns
 
-        if (
-            type(self)._calculate_column_widths is not Table._calculate_column_widths
-            or "_calculate_column_widths" in self.__dict__
-        ):
+        if type(self)._calculate_column_widths is not Table._calculate_column_widths:
             max_width_sum = sum(self._calculate_column_widths(console, avail_options))
             final_options = options.update_width(max_width_sum)
             measurements = [
@@ -378,10 +375,7 @@ class Table(JupyterMixin):
             ) = self._calculate_column_widths_info(console, avail_options)
             final_total_width = sum(widths)
             available_width = avail_options.max_width
-            default_measure_col = (
-                type(self)._measure_column is Table._measure_column
-                and "_measure_column" not in self.__dict__
-            )
+            default_measure_col = type(self)._measure_column is Table._measure_column
 
             if not default_measure_col:
                 final_options = options.update_width(final_total_width)
@@ -404,10 +398,8 @@ class Table(JupyterMixin):
 
                 default_fast_env = (
                     type(self)._get_cells is Table._get_cells
-                    and "_get_cells" not in self.__dict__
                     and min(self.padding) >= 0
                     and type(console) is Console
-                    and "render_str" not in console.__dict__
                 )
                 final_options_lazy: "ConsoleOptions | None" = None
                 measurements = []
@@ -872,7 +864,6 @@ class Table(JupyterMixin):
             padding_width < 0
             or min(padding) < 0
             or type(self)._get_cells is not Table._get_cells
-            or "_get_cells" in self.__dict__
             or type(column) is not Column
         ):
             measure_options = (
@@ -909,9 +900,7 @@ class Table(JupyterMixin):
 
         from .console import Console
 
-        use_str_fast_path = (
-            type(console) is Console and "render_str" not in console.__dict__
-        )
+        use_str_fast_path = type(console) is Console
         markup_enabled = (
             (options.markup or (options.markup is None and console._markup))
             if use_str_fast_path
@@ -1143,15 +1132,10 @@ class Table(JupyterMixin):
             pad_top_base or pad_right_base or pad_bottom_base or pad_left_base
         )
 
-        custom_get_style = (
-            type(console) is not Console or "get_style" in console.__dict__
-        )
+        is_exact_console = type(console) is Console
         use_direct_render = (
-            not custom_get_style
-            and "render_lines" not in console.__dict__
-            and "render" not in console.__dict__
+            is_exact_console
             and type(self)._get_cells is Table._get_cells
-            and "_get_cells" not in self.__dict__
             and pad_top_base >= 0
             and pad_right_base >= 0
             and pad_bottom_base >= 0
@@ -1160,18 +1144,8 @@ class Table(JupyterMixin):
 
         null_style = Style.null()
         if use_direct_render and any_padding:
-            none_style = (
-                table_style
-                if type(self.style) is str and self.style == "none"
-                else get_style("none")
-            )
-            if none_style is not null_style and (
-                type(none_style) is not Style
-                or bool(none_style)
-                or none_style._meta is not None
-                or none_style._link is not None
-                or bool(none_style._link_id)
-            ):
+            none_style = table_style if self.style == "none" else get_style("none")
+            if none_style is not null_style:
                 use_direct_render = False
         col_cells_lists: list[list["RenderableType"]] = []
         row_cells: list[tuple[_Cell, ...]] = []
@@ -1222,9 +1196,7 @@ class Table(JupyterMixin):
         )
 
         custom_get_row_style = (
-            custom_get_style
-            or type(self).get_row_style is not Table.get_row_style
-            or "get_row_style" in self.__dict__
+            not is_exact_console or type(self).get_row_style is not Table.get_row_style
         )
         resolved_row_styles = (
             []
@@ -1263,25 +1235,18 @@ class Table(JupyterMixin):
                     row_style = get_style(self.get_row_style(console, data_index))
                 elif num_row_styles:
                     row_style = resolved_row_styles[data_index % num_row_styles]
-                    if type(row_style) is not Style:
-                        row_style = null_style + row_style
-                        if row.style is not None:
-                            row_style = row_style + get_style(row.style)
-                    elif row.style is not None:
+                    if row.style is not None:
                         row_style = row_style + get_style(row.style)
                     elif row_style.link:
                         row_style = row_style.copy()
                 elif row.style is not None:
                     row_style = get_style(row.style)
-                    if type(row_style) is not Style:
-                        row_style = null_style + row_style
-                    elif row_style.link:
+                    if row_style.link:
                         row_style = row_style.copy()
                 else:
                     row_style = null_style
 
             has_row_style = bool(row_style)
-            row_style_exact = type(row_style) is Style
             max_height = 1
             cells: list[list[list[Segment]]] = []
 
@@ -1301,7 +1266,7 @@ class Table(JupyterMixin):
                     pad_bottom = 0
 
                 is_data_row = not header_row and not footer_row
-                use_default_segs = is_data_row and not has_row_style and row_style_exact
+                use_default_segs = is_data_row and not has_row_style
 
                 row_height = 0
                 cell_styles: list[Style] = []
@@ -1320,12 +1285,7 @@ class Table(JupyterMixin):
 
                     combined_style = (
                         base_style + row_style
-                        if (
-                            has_row_style
-                            or not row_style_exact
-                            or base_style.link
-                            or type(base_style) is not Style
-                        )
+                        if (has_row_style or base_style.link)
                         else base_style
                     )
 
@@ -1334,9 +1294,7 @@ class Table(JupyterMixin):
                     pad_right = spec.pad_right
                     if width < 1:
                         lines: list[list[Segment]] = []
-                    elif (
-                        combined_style.link or type(combined_style) is not Style
-                    ) and any_padding:
+                    elif combined_style.link and any_padding:
                         lines = render_lines(
                             Padding(
                                 renderable,
@@ -1412,10 +1370,8 @@ class Table(JupyterMixin):
                             spec = col_specs[col_index]
                             if header_row:
                                 vertical: VerticalAlignMethod = "bottom"
-                                align_base_style = spec.header_style
                             elif footer_row:
                                 vertical = "top"
-                                align_base_style = spec.footer_style
                             else:
                                 vertical = (
                                     getattr(
@@ -1423,16 +1379,9 @@ class Table(JupyterMixin):
                                     )
                                     or spec.column.vertical
                                 )
-                                align_base_style = spec.cell_style
-                            if (
-                                not row_style_exact
-                                or type(align_base_style) is not Style
-                            ):
-                                align_style = align_base_style + row_style
-                            else:
-                                align_style = cell_styles[col_index]
-                                if align_style.link:
-                                    align_style = align_style.copy()
+                            align_style = cell_styles[col_index]
+                            if align_style.link:
+                                align_style = align_style.copy()
                             if vertical == "top":
                                 cells[col_index] = align_top(
                                     cell, spec.width, row_height, align_style
@@ -1494,10 +1443,7 @@ class Table(JupyterMixin):
 
                 # If the column divider is whitespace also style it with the row background
                 if divider_has_text or (
-                    not has_row_style
-                    and row_style_exact
-                    and not (_divider.style and _divider.style.link)
-                    and (_divider.style is None or type(_divider.style) is Style)
+                    not has_row_style and not (_divider.style and _divider.style.link)
                 ):
                     divider = _divider
                 else:
