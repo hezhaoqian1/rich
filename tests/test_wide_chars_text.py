@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import io
 import re
-from typing import Iterator, cast
+from collections.abc import Iterator
+from typing import cast
 
 import pytest
 
 import rich.text as rich_text
 from rich import box
+from rich._unicode_data._versions import VERSIONS as UNICODE_VERSIONS
 from rich._wrap import divide_line
 from rich.align import AlignMethod
 from rich.cells import cell_len
 from rich.console import Console, JustifyMethod, OverflowMethod
-from rich.highlighter import ISO8601Highlighter, ReprHighlighter
+from rich.highlighter import ISO8601Highlighter, NullHighlighter, ReprHighlighter
 from rich.measure import Measurement
+from rich.panel import Panel
+from rich.pretty import Pretty
 from rich.segment import Segment
 from rich.style import Style
 from rich.table import Table
@@ -1574,3 +1578,188 @@ def test_divide_and_wrap_cjk_and_emoji_with_spans() -> None:
         [Span(0, 3, "cyan")],
         [Span(0, 1, "cyan")],
     ]
+
+
+class _RawRepr:
+    """Object returning an exact custom __repr__ string for Pretty tests."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def __repr__(self) -> str:
+        return self._text
+
+
+def _expand_tabs_reference(plain: str, tab_size: int) -> str:
+    """Left-to-right reference terminal tab expansion using full-prefix cell_len."""
+    if "\t" not in plain:
+        return plain
+    if tab_size <= 0:
+        return plain.replace("\t", "")
+    lines_out: list[str] = []
+    for line in plain.split("\n"):
+        parts = line.split("\t")
+        out = parts[0]
+        for part in parts[1:]:
+            col = cell_len(out)
+            out += " " * (tab_size - (col % tab_size))
+            out += part
+        lines_out.append(out)
+    return "\n".join(lines_out)
+
+
+def test_expand_tabs_preserves_base_style_without_spurious_spans_and_pretty_tab_zwj() -> (
+    None
+):
+    """expand_tabs keeps self.style directly without fabricating per-chunk spans at tabs."""
+    console = _make_console(width=40)
+
+    # Defect 2 core repro: base style="pretty" must not fabricate Span cuts at '\t'.
+    pretty_text = Text("[a\t\u200d🔥]", style="pretty", end="")
+    pretty_text.expand_tabs(8)
+    assert pretty_text.plain == "[a      \u200d🔥]"
+    assert pretty_text.style == "pretty"
+    assert pretty_text.spans == []
+    pretty_segs = list(console.render(pretty_text))
+    assert pretty_segs == [Segment("[a      \u200d🔥]", console.get_style("pretty"))]
+    assert pretty_segs[0].cell_length == 9
+
+    # Styled text without explicit spans renders as a single clean segment.
+    red_text = Text("a\tb", style="red", end="")
+    red_text.expand_tabs(4)
+    assert red_text.plain == "a   b"
+    assert red_text.style == "red"
+    assert red_text.spans == []
+    assert list(console.render(red_text)) == [Segment("a   b", Style.parse("red"))]
+
+    # Styled text WITH explicit spans preserves explicit spans AND base style cleanly.
+    red_spanned = Text("a\tb", style="red", spans=[Span(0, 1, "bold")], end="")
+    red_spanned.expand_tabs(4)
+    assert red_spanned.plain == "a   b"
+    assert red_spanned.style == "red"
+    assert red_spanned.spans == [Span(0, 1, "bold")]
+    assert list(console.render(red_spanned)) == [
+        Segment("a", Style(color="red", bold=True)),
+        Segment("   b", Style(color="red")),
+    ]
+
+    # Multiline Style-instance base style must not fabricate spans on untabbed or tabbed lines.
+    multiline = Text("hello\na\tb", style=Style(color="green"), end="")
+    multiline.expand_tabs(4)
+    assert multiline.plain == "hello\na   b"
+    assert multiline.style == Style(color="green")
+    assert multiline.spans == []
+
+    # Non-positive tab_size with base style strips tabs without fabricating spans.
+    stripped = Text("a\t\u200d🔥\tb", style="red", end="")
+    stripped.expand_tabs(0)
+    assert stripped.plain == "a\u200d🔥b"
+    assert stripped.style == "red"
+    assert stripped.spans == []
+
+    # End-to-end Pretty([Raw("a\t\u200d🔥")]) stays single-line with Null & Repr highlighters.
+    for width in (9, 10, 11, 12):
+        console_w = _make_console(width=width)
+        for hl in (NullHighlighter(), ReprHighlighter()):
+            pretty = Pretty([_RawRepr("a\t\u200d🔥")], highlighter=hl)
+            assert Measurement.get(console_w, console_w.options, pretty) == Measurement(
+                9, 9
+            )
+            rendered_lines = console_w.render_lines(
+                pretty, console_w.options, pad=False
+            )
+            seg_ws = [sum(seg.cell_length for seg in line) for line in rendered_lines]
+            assert len(rendered_lines) == 1
+            assert seg_ws == [9]
+            assert "".join(seg.text for seg in rendered_lines[0]) == "[a      \u200d🔥]"
+            if isinstance(hl, NullHighlighter):
+                assert [seg.text for seg in rendered_lines[0]] == ["[a      \u200d🔥]"]
+
+
+def test_expand_tabs_and_measure_tab_zwj_alignment_and_panel_fit() -> None:
+    """TAB + ZWJ keeps exact terminal tab stops in expand_tabs, __rich_measure__, and Panel.fit."""
+    # Exact Defect 4 repros.
+    t_align = Text("a\t\u200d🔥\tb")
+    t_align.expand_tabs(4)
+    assert t_align.plain == "a   \u200d🔥    b"
+    assert cell_len(t_align.plain[: t_align.plain.index("b")]) == 8
+    assert cell_len(t_align.plain) == 9
+
+    console = _make_console(width=40, tab_size=8)
+    t_measure = Text("a\t\u200d🔥")
+    assert t_measure.__rich_measure__(console, console.options) == Measurement(2, 8)
+    assert console.measure(t_measure) == Measurement(2, 8)
+
+    for style in ("", "red"):
+        panel = Panel.fit(Text("a\t\u200d🔥", style=style))
+        assert console.measure(panel) == Measurement(12, 12)
+        panel_lines = [
+            "".join(seg.text for seg in line)
+            for line in console.render_lines(panel, console.options, pad=False)
+        ]
+        assert len(panel_lines) == 3
+        assert panel_lines[1] == "│ a       \u200d🔥 │"
+        assert all(cell_len(line) == 12 for line in panel_lines)
+
+    # Matrix across tab_size in (0, 1, 4, 8) and tricky TAB + ZWJ sequences.
+    samples = (
+        "a\t\u200d🔥\tb",
+        "\t\u200d🔥\tb",
+        "a\t\u0301\u200d🔥\tb",
+        "a\t\u200d\u200d🔥\tb",
+        "a\t\u200d\t\u200d🔥",
+        "\u200d🔥\tb",
+        "a\t\u200d🔥",
+        "\t\u200d🔥",
+    )
+    for tab_size in (0, 1, 4, 8):
+        c = _make_console(width=60, tab_size=tab_size)
+        for sample in samples:
+            expected_plain = _expand_tabs_reference(sample, tab_size)
+            expected_width = cell_len(expected_plain)
+
+            expanded = Text(sample)
+            expanded.expand_tabs(tab_size)
+            assert expanded.plain == expected_plain
+            assert cell_len(expanded.plain) == expected_width
+
+            measured = Text(sample, tab_size=tab_size).__rich_measure__(c, c.options)
+            assert measured.maximum == expected_width
+
+            rendered_lines = c.render_lines(
+                Text(sample, tab_size=tab_size, end=""), c.options, pad=False
+            )
+            assert len(rendered_lines) == 1
+            assert "".join(seg.text for seg in rendered_lines[0]) == expected_plain
+            assert sum(seg.cell_length for seg in rendered_lines[0]) == expected_width
+
+
+def test_expand_tabs_and_measure_tab_zwj_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TAB + ZWJ tab stops and measurements stay exact across all 21 Unicode versions."""
+    assert len(UNICODE_VERSIONS) == 21
+    samples = (
+        "a\t\u200d🔥\tb",
+        "\t\u200d🔥\tb",
+        "a\t\u0301\u200d🔥\tb",
+        "a\t\u200d\u200d🔥\tb",
+        "a\t\u200d\u261d\U0001f3fd\tb",
+    )
+    for version in UNICODE_VERSIONS:
+        monkeypatch.setenv("UNICODE_VERSION", version)
+        for tab_size in (0, 1, 4, 8):
+            c = _make_console(width=60, tab_size=tab_size)
+            for sample in samples:
+                expected_plain = _expand_tabs_reference(sample, tab_size)
+                expected_width = cell_len(expected_plain, version)
+
+                expanded = Text(sample)
+                expanded.expand_tabs(tab_size)
+                assert expanded.plain == expected_plain, (version, tab_size, sample)
+                assert cell_len(expanded.plain, version) == expected_width
+
+                measured = Text(sample, tab_size=tab_size).__rich_measure__(
+                    c, c.options
+                )
+                assert measured.maximum == expected_width, (version, tab_size, sample)

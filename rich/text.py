@@ -762,13 +762,15 @@ class Text(JupyterMixin):
                 if "\t" not in line:
                     return cell_len(line)
                 parts = line.split("\t")
-                cell_position = 0
-                for part in parts[:-1]:
-                    cell_position += cell_len(part) + 1
-                    tab_remainder = cell_position % tab_size
-                    if tab_remainder:
-                        cell_position += tab_size - tab_remainder
-                return cell_position + cell_len(parts[-1])
+                cell_position = cell_len(parts[0]) if parts[0] else 0
+                for part in parts[1:]:
+                    cell_position += tab_size - (cell_position % tab_size)
+                    if part:
+                        if "\u200d" in part:
+                            cell_position += cell_len(f" {part}") - 1
+                        else:
+                            cell_position += cell_len(part)
+                return cell_position
 
             max_text_width = max(_line_width(line) for line in lines) if lines else 0
         else:
@@ -895,26 +897,28 @@ class Text(JupyterMixin):
         append = new_text.append
 
         for line in self.split("\n", include_separator=True):
+            line.style = ""
             if "\t" not in line.plain:
                 append(line)
             else:
                 cell_position = 0
                 parts = line.split("\t", include_separator=True)
-                for part in parts:
+                for part_index, part in enumerate(parts):
                     if part.plain.endswith("\t"):
                         if tab_size <= 0:
                             part.right_crop(1)
-                            cell_position += part.cell_len
                         else:
                             part._text[-1] = part._text[-1][:-1] + " "
-                            cell_position += part.cell_len
+                            part_plain = part.plain
+                            if part_index and "\u200d" in part_plain:
+                                cell_position += cell_len(f" {part_plain}") - 1
+                            else:
+                                cell_position += cell_len(part_plain)
                             tab_remainder = cell_position % tab_size
                             if tab_remainder:
                                 spaces = tab_size - tab_remainder
                                 part.extend_style(spaces)
                                 cell_position += spaces
-                    else:
-                        cell_position += part.cell_len
                     append(part)
 
         result = Text("").join(new_text)
@@ -1411,7 +1415,12 @@ class Text(JupyterMixin):
                     continue
                 new_lines = Lines([line])
             else:
-                offsets = divide_line(str(line), width, fold=wrap_overflow == "fold")
+                line_plain = line.plain
+                offsets = (
+                    []
+                    if width <= 0 or cell_len(line_plain) <= width
+                    else divide_line(line_plain, width, fold=wrap_overflow == "fold")
+                )
                 new_lines = line.divide(offsets)
                 for line in new_lines:
                     line.rstrip_end(width)
