@@ -1,7 +1,4 @@
-import os
-import sys
 from dataclasses import dataclass, field, replace
-from types import CodeType, FunctionType
 from typing import TYPE_CHECKING, Iterable, NamedTuple, Sequence
 
 from . import box, errors
@@ -25,133 +22,6 @@ if TYPE_CHECKING:
         OverflowMethod,
         RenderableType,
         RenderResult,
-    )
-
-
-def _validate_module_function(
-    fn: object, module_name: str, qualname: str
-) -> tuple[FunctionType, CodeType] | None:
-    """Return (fn, fn.__code__) if fn is an unmodified function defined in module_name, else None."""
-    if not isinstance(fn, FunctionType):
-        return None
-    if (
-        "__wrapped__" in fn.__dict__
-        or fn.__module__ != module_name
-        or fn.__qualname__ != qualname
-    ):
-        return None
-    module = sys.modules.get(module_name)
-    module_file: object = getattr(module, "__file__", None)
-    if not isinstance(module_file, str) or not module_file.endswith(".py"):
-        return None
-    code = fn.__code__
-    if os.path.normcase(os.path.abspath(code.co_filename)) != os.path.normcase(
-        os.path.abspath(module_file)
-    ):
-        return None
-    return fn, code
-
-
-_CONSOLE_TYPE: type[object] | None = None
-_CONSOLE_GET_STYLE: tuple[FunctionType, CodeType] | None = None
-_CONSOLE_RENDER_LINES: tuple[FunctionType, CodeType] | None = None
-_CONSOLE_RENDER: tuple[FunctionType, CodeType] | None = None
-_CONSOLE_RENDER_STR: tuple[FunctionType, CodeType] | None = None
-
-
-def _get_console_type() -> type[object] | None:
-    global _CONSOLE_TYPE
-    if _CONSOLE_TYPE is not None:
-        return _CONSOLE_TYPE
-    console_mod = sys.modules.get("rich.console")
-    console_cls: object = getattr(console_mod, "Console", None)
-    if (
-        isinstance(console_cls, type)
-        and console_cls.__module__ == "rich.console"
-        and console_cls.__qualname__ == "Console"
-    ):
-        _CONSOLE_TYPE = console_cls
-        return console_cls
-    return None
-
-
-def _get_console_render_str(
-    console_cls: type[object],
-) -> tuple[FunctionType, CodeType] | None:
-    global _CONSOLE_RENDER_STR
-    if _CONSOLE_RENDER_STR is not None:
-        return _CONSOLE_RENDER_STR
-    validated = _validate_module_function(
-        console_cls.__dict__.get("render_str"),
-        "rich.console",
-        "Console.render_str",
-    )
-    if validated is not None:
-        _CONSOLE_RENDER_STR = validated
-    return validated
-
-
-def _get_console_render_methods(
-    console_cls: type[object],
-) -> tuple[
-    tuple[FunctionType, CodeType] | None,
-    tuple[FunctionType, CodeType] | None,
-    tuple[FunctionType, CodeType] | None,
-]:
-    global _CONSOLE_GET_STYLE, _CONSOLE_RENDER_LINES, _CONSOLE_RENDER
-    if _CONSOLE_GET_STYLE is None:
-        _CONSOLE_GET_STYLE = _validate_module_function(
-            console_cls.__dict__.get("get_style"),
-            "rich.console",
-            "Console.get_style",
-        )
-    if _CONSOLE_RENDER_LINES is None:
-        _CONSOLE_RENDER_LINES = _validate_module_function(
-            console_cls.__dict__.get("render_lines"),
-            "rich.console",
-            "Console.render_lines",
-        )
-    if _CONSOLE_RENDER is None:
-        _CONSOLE_RENDER = _validate_module_function(
-            console_cls.__dict__.get("render"),
-            "rich.console",
-            "Console.render",
-        )
-    return _CONSOLE_GET_STYLE, _CONSOLE_RENDER_LINES, _CONSOLE_RENDER
-
-
-def _has_default_console_method(
-    console_type: type[object],
-    console_dict: dict[str, object],
-    method_name: str,
-    expected: tuple[FunctionType, CodeType] | None,
-) -> bool:
-    if expected is None or method_name in console_dict:
-        return False
-    expected_fn, expected_code = expected
-    if expected_fn.__code__ is not expected_code:
-        return False
-    for cls in console_type.__mro__:
-        if method_name in cls.__dict__:
-            return cls.__dict__[method_name] is expected_fn
-    return False
-
-
-def _is_default_console_render_str(console: object) -> bool:
-    console_cls = _get_console_type()
-    if console_cls is None or not isinstance(console, console_cls):
-        return False
-    console_type = type(console)
-    if console_type.__getattribute__ is not object.__getattribute__:
-        return False
-    console_dict: object = getattr(console, "__dict__", None)
-    if not isinstance(console_dict, dict):
-        return False
-    return _has_default_console_method(
-        console_type,
-        console_dict,
-        "render_str",
-        _get_console_render_str(console_cls),
     )
 
 
@@ -532,11 +402,14 @@ class Table(JupyterMixin):
                         for column in columns
                     ]
                 else:
+                    from .console import Console
+
                     default_fast_env = (
                         type(self)._get_cells is Table._get_cells
                         and "_get_cells" not in self.__dict__
                         and min(self.padding) >= 0
-                        and _is_default_console_render_str(console)
+                        and type(console) is Console
+                        and "render_str" not in console.__dict__
                     )
                     final_options_lazy: "ConsoleOptions | None" = None
                     measurements = []
@@ -1119,7 +992,11 @@ class Table(JupyterMixin):
         if self.show_footer:
             cell_groups.append((column.footer,))
 
-        use_str_fast_path = _is_default_console_render_str(console)
+        from .console import Console
+
+        use_str_fast_path = (
+            type(console) is Console and "render_str" not in console.__dict__
+        )
         markup_enabled = (
             (options.markup or (options.markup is None and console._markup))
             if use_str_fast_path
@@ -1344,55 +1221,27 @@ class Table(JupyterMixin):
         else:
             box_segments = []
 
+        from .console import Console
+
         pad_top_base, pad_right_base, pad_bottom_base, pad_left_base = self.padding
         any_padding = bool(
             pad_top_base or pad_right_base or pad_bottom_base or pad_left_base
         )
 
-        console_cls = _get_console_type()
-        if console_cls is None or not isinstance(console, console_cls):
-            custom_get_style = True
-            use_direct_render = False
-        else:
-            console_type = type(console)
-            has_default_console_lookup = (
-                console_type.__getattribute__ is object.__getattribute__
-            )
-            console_dict: object = (
-                getattr(console, "__dict__", None)
-                if has_default_console_lookup
-                else None
-            )
-            if not isinstance(console_dict, dict):
-                custom_get_style = True
-                use_direct_render = False
-            else:
-                (
-                    console_get_style,
-                    console_render_lines,
-                    console_render,
-                ) = _get_console_render_methods(console_cls)
-                custom_get_style = not _has_default_console_method(
-                    console_type, console_dict, "get_style", console_get_style
-                )
-                use_direct_render = (
-                    not custom_get_style
-                    and _has_default_console_method(
-                        console_type,
-                        console_dict,
-                        "render_lines",
-                        console_render_lines,
-                    )
-                    and _has_default_console_method(
-                        console_type, console_dict, "render", console_render
-                    )
-                    and type(self)._get_cells is Table._get_cells
-                    and "_get_cells" not in self.__dict__
-                    and pad_top_base >= 0
-                    and pad_right_base >= 0
-                    and pad_bottom_base >= 0
-                    and pad_left_base >= 0
-                )
+        custom_get_style = (
+            type(console) is not Console or "get_style" in console.__dict__
+        )
+        use_direct_render = (
+            not custom_get_style
+            and "render_lines" not in console.__dict__
+            and "render" not in console.__dict__
+            and type(self)._get_cells is Table._get_cells
+            and "_get_cells" not in self.__dict__
+            and pad_top_base >= 0
+            and pad_right_base >= 0
+            and pad_bottom_base >= 0
+            and pad_left_base >= 0
+        )
 
         null_style = Style.null()
         if use_direct_render and any_padding:
