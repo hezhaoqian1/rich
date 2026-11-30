@@ -874,3 +874,287 @@ def test_width_1_cjk_divide_line_and_wrap_parity_fold_vs_no_fold() -> None:
     assert [
         line.plain for line in Text("主节点").wrap(console, 2, overflow="ellipsis")
     ] == ["主", "节", "点"]
+
+
+def test_indented_mixed_cjk_lines_preserve_leading_indent_without_blank_first_line() -> (
+    None
+):
+    """Indented mixed CJK/ASCII lines keep leading indent attached to line 0 without a blank line."""
+    console = _make_console(width=40)
+
+    # Core reproductions: leading indent + English + fullwidth punctuation + CJK.
+    assert [
+        line.plain
+        for line in Text("    OrderService，状态正常").wrap(
+            console, 16, overflow="fold"
+        )
+    ] == ["    OrderService", "，状态正常"]
+    assert [
+        line.plain
+        for line in Text("    OrderService，状态正常").wrap(
+            console, 16, overflow="ellipsis"
+        )
+    ] == ["    OrderService", "，状态正常"]
+    assert [
+        line.plain
+        for line in Text("    OrderService，状态正常").wrap(
+            console, 15, overflow="fold"
+        )
+    ] == ["    OrderServic", "e，状态正常"]
+    assert [
+        line.plain
+        for line in Text("    OrderService，状态正常").wrap(
+            console, 15, overflow="ellipsis"
+        )
+    ] == ["    OrderServi…", "状态正常"]
+
+    # Core reproductions: leading indent + oversized URL + CJK.
+    assert [
+        line.plain
+        for line in Text("  https://example.com/docs/中文说明").wrap(
+            console, 20, overflow="fold"
+        )
+    ] == ["  https://example.co", "m/docs/中文说明"]
+    assert [
+        line.plain
+        for line in Text("  https://example.com/docs/中文说明").wrap(
+            console, 20, overflow="ellipsis"
+        )
+    ] == ["  https://example.c…", "中文说明"]
+
+    # Relaxed kinsoku with leading indent + opening fullwidth bracket + English.
+    assert [
+        line.plain
+        for line in Text("  （OrderService）中文").wrap(
+            console, 14, overflow="ellipsis"
+        )
+    ] == ["  （", "OrderService）", "中文"]
+
+    # Full-width ideographic space (\u3000\u3000) indentation stays intact on line 0.
+    assert [
+        line.plain
+        for line in Text("\u3000\u3000OrderService，状态正常").wrap(
+            console, 16, overflow="fold"
+        )
+    ] == ["\u3000\u3000OrderService", "，状态正常"]
+    assert [
+        line.plain
+        for line in Text("\u3000\u3000OrderService，状态正常").wrap(
+            console, 16, overflow="ellipsis"
+        )
+    ] == ["\u3000\u3000OrderService", "，状态正常"]
+
+    for fold in (False, True):
+        fw_narrow = "\u3000\u3000中文测试"
+        fw_breaks = divide_line(fw_narrow, 3, fold=fold)
+        _assert_strictly_monotonic(fw_breaks, len(fw_narrow))
+        fw_slices = _slice_by_breaks(fw_narrow, fw_breaks)
+        assert "".join(fw_slices) == fw_narrow
+        assert all(cell_len(part) <= 3 for part in fw_slices)
+
+    # Leading indent wider than width stays bounded and preserves alignment with ASCII folding.
+    wide_mixed = "       OrderService，状态正常"
+    wide_mixed_lines = [
+        line.plain for line in Text(wide_mixed).wrap(console, 4, overflow="fold")
+    ]
+    assert wide_mixed_lines == [
+        "    ",
+        "   O",
+        "rder",
+        "Serv",
+        "ice",
+        "，状",
+        "态正",
+        "常",
+    ]
+    assert all(cell_len(line) <= 4 for line in wide_mixed_lines)
+
+    for ov in ("fold", "ellipsis"):
+        wide_cjk_lines = [
+            line.plain
+            for line in Text("      中文").wrap(
+                console, 4, overflow="fold" if ov == "fold" else "ellipsis"
+            )
+        ]
+        assert wide_cjk_lines == ["    ", "  中", "文"]
+        assert all(cell_len(line) <= 4 for line in wide_cjk_lines)
+
+    assert [
+        line.plain
+        for line in Text("      OrderService，中文").wrap(
+            console, 4, overflow="ellipsis"
+        )
+    ] == ["   …", "中文"]
+
+    # Prior visible content before an oversized CJK/mixed word still breaks between words.
+    assert [
+        line.plain
+        for line in Text("  a OrderService，中文").wrap(
+            console, 16, overflow="ellipsis"
+        )
+    ] == ["  a ", "OrderService，中", "文"]
+
+
+@pytest.mark.parametrize("overflow", ["ellipsis", "fold"])
+def test_wide_emoji_graphemes_soft_wrap_without_premature_ellipsis(
+    overflow: Literal["ellipsis", "fold"],
+) -> None:
+    """Wide (2-cell) emoji graphemes inside CJK prose soft-wrap cleanly under ellipsis and fold."""
+    console = _make_console(width=40)
+
+    # Core reproductions (inner width 12).
+    assert [
+        line.plain
+        for line in Text("告警🔥OrderService延迟过高").wrap(
+            console, 12, overflow=overflow
+        )
+    ] == ["告警🔥", "OrderService", "延迟过高"]
+    assert [
+        line.plain
+        for line in Text("发布成功🚀🎉✅🔥💡🌟✨").wrap(console, 12, overflow=overflow)
+    ] == ["发布成功🚀🎉", "✅🔥💡🌟✨"]
+    assert [
+        line.plain
+        for line in Text("状态：🚀🎉✅🔥💡🌟✨🎯").wrap(console, 12, overflow=overflow)
+    ] == ["状态：🚀🎉✅", "🔥💡🌟✨🎯"]
+
+    # Emoji + kinsoku punctuation + ASCII boundaries.
+    assert [
+        line.plain
+        for line in Text("告警🔥，OrderService恢复").wrap(
+            console, 12, overflow=overflow
+        )
+    ] == ["告警🔥，", "OrderService", "恢复"]
+    assert [
+        line.plain
+        for line in Text("OrderService(🔥告警)").wrap(console, 12, overflow=overflow)
+    ] == ["OrderService", "(🔥告警)"]
+    assert [
+        line.plain
+        for line in Text("告警🔥:OrderService").wrap(console, 12, overflow=overflow)
+    ] == ["告警🔥:", "OrderService"]
+
+    # Indented mixed emoji + ASCII + CJK (Bug A + Bug B interaction).
+    assert [
+        line.plain
+        for line in Text("  🔥OrderService，状态正常").wrap(
+            console, 14, overflow=overflow
+        )
+    ] == ["  🔥", "OrderService，", "状态正常"]
+    assert [
+        line.plain
+        for line in Text("    OrderService🔥状态").wrap(console, 16, overflow=overflow)
+    ] == ["    OrderService", "🔥状态"]
+
+
+def test_wide_emoji_complex_clusters_table_and_non_wide_unicode_preservation() -> None:
+    """CJK+complex 2-cell emoji wrap in Table without ellipsis while pure non-CJK emoji & 1-cell scripts keep upstream ellipsis."""
+    console = _make_console(width=40)
+
+    # Multi-codepoint 2-cell emoji inside CJK prose where cell_len(core) <= len(core).
+    complex_samples: list[tuple[str, list[str]]] = [
+        ("值班：" + "👩\u200d🔧" * 5, ["值班：" + "👩\u200d🔧" * 2, "👩\u200d🔧" * 3]),
+        ("点赞：" + "👍🏽" * 5, ["点赞：" + "👍🏽" * 2, "👍🏽" * 3]),
+        ("地区：🇨🇳🇺🇸🇯🇵🇬🇧🇫🇷🇩🇪", ["地区：🇨🇳🇺🇸", "🇯🇵🇬🇧🇫🇷🇩🇪"]),
+        (
+            "步骤：1\ufe0f\u20e32\ufe0f\u20e33\ufe0f\u20e34\ufe0f\u20e35\ufe0f\u20e36\ufe0f\u20e3",
+            [
+                "步骤：1\ufe0f\u20e32\ufe0f\u20e3",
+                "3\ufe0f\u20e34\ufe0f\u20e35\ufe0f\u20e36\ufe0f\u20e3",
+            ],
+        ),
+        ("红心：" + "❤\ufe0f" * 5, ["红心：" + "❤\ufe0f" * 2, "❤\ufe0f" * 3]),
+    ]
+    for sample, expected in complex_samples:
+        for ov in ("ellipsis", "fold"):
+            wrapped = [
+                line.plain
+                for line in Text(sample).wrap(
+                    console, 10, overflow="ellipsis" if ov == "ellipsis" else "fold"
+                )
+            ]
+            assert wrapped == expected
+            assert all(cell_len(line) <= 10 for line in wrapped)
+
+    # Real Table with default overflow='ellipsis' at inner width 12 wraps all 3 CJK+emoji rows cleanly.
+    table_rows = [
+        ("01", "告警🔥OrderService延迟过高"),
+        ("02", "发布成功🚀🎉✅🔥💡🌟✨"),
+        ("03", "状态：🚀🎉✅🔥💡🌟✨🎯"),
+    ]
+    # 1 (left border) + 4 (col1: " 01 ") + 1 (mid) + 14 (col2: 1+12+1) + 1 (right) = 21
+    table_console = _make_console(width=21)
+    table = Table(box=box.SQUARE, expand=True)
+    table.add_column("ID", no_wrap=True, width=2)
+    table.add_column("详情")
+    for row_id, detail in table_rows:
+        table.add_row(row_id, detail)
+
+    table_console.print(table)
+    table_output = table_console.export_text(styles=False)
+    table_lines = table_output.splitlines()
+    assert {cell_len(line) for line in table_lines} == {21}
+    assert "…" not in table_output
+
+    grouped: list[list[str]] = []
+    for line in table_lines[3:-1]:
+        parts = line.split("│")
+        if parts[1].strip():
+            grouped.append([parts[2].strip()])
+        else:
+            grouped[-1].append(parts[2].strip())
+    assert ["".join(pieces) for pieces in grouped] == [d for _, d in table_rows]
+
+    # Pure non-CJK emoji strings MUST preserve upstream fold=False / Table(overflow='ellipsis')
+    # 1-line ellipsis behavior while still wrapping cleanly under fold=True.
+    pure_emoji_cases: list[tuple[str, int, str, list[str]]] = [
+        ("🇺🇸\u200d🇬🇧", 3, "🇺🇸\u200d…", ["🇺🇸\u200d", "🇬🇧"]),
+        ("🚀🎉✅🔥💡🌟✨🎯", 12, "🚀🎉✅🔥💡 …", ["🚀🎉✅🔥💡🌟", "✨🎯"]),
+        ("⭐⭐⭐⭐⭐", 6, "⭐⭐ …", ["⭐⭐⭐", "⭐⭐"]),
+    ]
+    for sample, width, expected_ellipsis, expected_fold in pure_emoji_cases:
+        assert divide_line(sample, width, fold=False) == []
+        assert [
+            line.plain
+            for line in Text(sample).wrap(console, width, overflow="ellipsis")
+        ] == [expected_ellipsis]
+        assert [
+            line.plain for line in Text(sample).wrap(console, width, overflow="fold")
+        ] == expected_fold
+
+        bare_console = _make_console(width=20)
+        bare_table = Table(
+            width=width,
+            show_header=False,
+            show_edge=False,
+            pad_edge=False,
+            padding=(0, 0),
+        )
+        bare_table.add_column()
+        bare_table.add_row(sample)
+        bare_console.print(bare_table)
+        assert bare_console.export_text(styles=False).splitlines() == [
+            expected_ellipsis
+        ]
+
+    # 1-cell non-ASCII Unicode words MUST stay single-line ellipsized under fold=False.
+    for narrow_word in (
+        "cafécafécafécafé",
+        "Приветмиртест",
+        "αβγδεζηθικλμν",
+        "เป็นเกมทดสอบยาว",
+    ):
+        assert divide_line(narrow_word, 8, fold=False) == []
+        narrow_lines = [
+            line.plain
+            for line in Text(narrow_word).wrap(console, 8, overflow="ellipsis")
+        ]
+        assert len(narrow_lines) == 1
+        assert narrow_lines[0].endswith("…")
+
+    # Width=1 guard stays intact for pure wide emoji under fold=False.
+    assert divide_line("🚀🎉✅🔥💡🌟✨🎯", 1, fold=False) == []
+    assert [
+        line.plain
+        for line in Text("🚀🎉✅🔥💡🌟✨🎯").wrap(console, 1, overflow="ellipsis")
+    ] == ["…"]
