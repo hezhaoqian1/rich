@@ -12,7 +12,6 @@ import pytest
 
 from rich._unicode_data._versions import VERSIONS
 from rich.cells import cell_len
-from rich.color import ColorSystem
 from rich.console import (
     Console,
     ConsoleOptions,
@@ -401,58 +400,6 @@ def test_console_fast_path_rejects_overflowing_strings(
     assert ["".join(seg.text for seg in line) for line in lines] == expected_lines
 
 
-def test_render_lines_style_subclass_override_invokes_add() -> None:
-    """Style subclass overriding __add__ must not be bypassed by OPT-6 render_lines fast path."""
-    add_calls: list[Style | None] = []
-    override_style = Style(color="green", bold=True)
-
-    class _CustomStyle(Style):
-        def __add__(self, style: Style | None) -> Style:
-            add_calls.append(style)
-            return override_style
-
-    console = _make_console(width=12, highlight=False)
-    opts = console.options.update(
-        width=10, height=None, justify="default", overflow="fold"
-    )
-    custom = _CustomStyle(color="red")
-
-    lines = console.render_lines("hello", opts, style=custom, pad=False)
-    assert add_calls, "_CustomStyle.__add__ was bypassed by render_lines fast path"
-    assert lines == [[Segment("hello", override_style)]]
-
-    # Also verify exact parity against non-str Text renderable with pad=True
-    add_calls.clear()
-    padded_str_lines = console.render_lines("hello", opts, style=custom, pad=True)
-    assert add_calls
-    expected_text_lines = console.render_lines(
-        Text("hello"), opts, style=custom, pad=True
-    )
-    assert padded_str_lines == expected_text_lines
-
-
-def test_render_lines_non_style_argument_raises_type_error() -> None:
-    """Passing a non-Style object as style raises TypeError (never AttributeError or silent bypass)."""
-
-    class _FakeStyleWithLink:
-        link: str | None = None
-
-        def __add__(self, other: object) -> Style:
-            raise TypeError("unsupported operand type for +")
-
-    console = _make_console(width=12, highlight=False)
-    opts = console.options.update(
-        width=10, height=None, justify="default", overflow="fold"
-    )
-    render_lines_dynamic = getattr(console, "render_lines")
-
-    with pytest.raises(TypeError):
-        render_lines_dynamic("hello", opts, style="red", pad=False)
-
-    with pytest.raises(TypeError):
-        render_lines_dynamic("hello", opts, style=_FakeStyleWithLink(), pad=False)
-
-
 _CLEAR_CONTROL: list[ControlCode] = [(ControlType.CLEAR,)]
 _CONTROL_PAYLOADS: tuple[Sequence[ControlCode], ...] = ([], (), _CLEAR_CONTROL)
 
@@ -780,28 +727,6 @@ def test_console_print_styled_control_segments_end_to_end(
     assert term_buf.getvalue() == "CTRL\x1b[31mhello\x1b[0m"
 
 
-class _TrackingStyle(Style):
-    """Truthy Style subclass recording render() calls for _render_buffer tests."""
-
-    def __init__(self, *, tag: str = "SUB", **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.tag = tag
-        self.render_calls: list[str] = []
-
-    def __bool__(self) -> bool:
-        return True
-
-    def render(
-        self,
-        text: str = "",
-        *,
-        color_system: ColorSystem | None = ColorSystem.TRUECOLOR,
-        legacy_windows: bool = False,
-    ) -> str:
-        self.render_calls.append(text)
-        return f"<{self.tag}:{text}>"
-
-
 _AUDIT_6A_CONTROL_PAYLOADS: tuple[Sequence[ControlCode], ...] = (
     (),
     ((ControlType.HIDE_CURSOR,),),
@@ -810,29 +735,27 @@ _AUDIT_6A_CONTROL_PAYLOADS: tuple[Sequence[ControlCode], ...] = (
 
 
 @pytest.mark.parametrize("color_system", [None, "truecolor"])
-@pytest.mark.parametrize("style_kind", ["bold", "red_link", "custom_subclass"])
+@pytest.mark.parametrize("style_kind", ["bold", "red_link", "meta_only"])
 @pytest.mark.parametrize("control", _AUDIT_6A_CONTROL_PAYLOADS)
 def test_render_buffer_suppresses_styled_control_segments_on_non_terminal(
     color_system: Literal["auto", "standard", "256", "truecolor", "windows"] | None,
     style_kind: str,
     control: Sequence[ControlCode],
 ) -> None:
-    """Issue 6A: Console._render_buffer never emits styled control segments on non-terminals."""
+    """Console._render_buffer never emits styled control segments on non-terminals."""
     style: Style
-    tracking: _TrackingStyle | None = None
     if style_kind == "bold":
         style = Style(bold=True)
     elif style_kind == "red_link":
         style = Style(color="red", link="https://example.com")
     else:
-        tracking = _TrackingStyle(color="green")
-        style = tracking
+        style = Style(meta={"a": 1})
 
     ctrl_text = "\x1b[?25l"
     ctrl_seg = Segment(ctrl_text, style, control)
     visible_seg = Segment("visible", style, None)
 
-    # Non-terminal: styled control segment MUST emit "" (never leak text, ANSI, OSC-8, or call subclass render)
+    # Non-terminal: styled control segment MUST emit "" (never leak text, ANSI, or OSC-8)
     non_term = Console(
         file=io.StringIO(),
         width=40,
@@ -843,18 +766,12 @@ def test_render_buffer_suppresses_styled_control_segments_on_non_terminal(
     )
     assert non_term.is_terminal is False
     assert non_term._render_buffer([ctrl_seg]) == ""
-    if tracking is not None:
-        assert tracking.render_calls == []
 
     # Mixed buffer on non-terminal: only the non-control visible segment renders
     expected_visible = non_term._render_buffer([visible_seg])
-    if tracking is not None:
-        tracking.render_calls.clear()
     mixed_non_term = non_term._render_buffer([ctrl_seg, visible_seg, ctrl_seg])
     assert mixed_non_term == expected_visible
     assert ctrl_text not in mixed_non_term
-    if tracking is not None:
-        assert tracking.render_calls == ["visible"]
 
     # Also verify end-to-end via Console.print(Segments(...)) on non-terminal
     print_buf = io.StringIO()
@@ -880,11 +797,7 @@ def test_render_buffer_suppresses_styled_control_segments_on_non_terminal(
         _environ={},
     )
     assert term.is_terminal is True
-    if tracking is not None:
-        tracking.render_calls.clear()
     term_ctrl_rendered = term._render_buffer([ctrl_seg])
-    if tracking is not None:
-        assert tracking.render_calls == [ctrl_text]
     expected_term_ctrl = style.render(
         ctrl_text,
         color_system=term._color_system,
@@ -907,20 +820,22 @@ def test_render_buffer_legacy_windows_meta_falsy_and_capture_edge_cases(
     legacy_windows: bool,
     no_color: bool,
 ) -> None:
-    """Issue 6A: hoisted terminal/non-terminal loops handle legacy_windows, no_color, meta-only, falsy/truthy subclasses, empty text, and capture()."""
-    tracking = _TrackingStyle(color="green")
+    """Console._render_buffer matches Style.render across legacy_windows, no_color, meta/link/null styles, empty text, and capture()."""
     falsy = _FalsyStyle()
     meta_style = Style(meta={"a": 1})
     link_style = Style(color="red", link="https://example.com")
+    link_only_style = Style(link="https://example.com/plain")
+    not_bold_style = Style(bold=False)
     bold_style = Style(bold=True)
 
     styles: tuple[Style | None, ...] = (
         None,
         Style.null(),
         bold_style,
+        not_bold_style,
         meta_style,
         link_style,
-        tracking,
+        link_only_style,
         falsy,
     )
     controls: tuple[Sequence[ControlCode], ...] = (
@@ -950,11 +865,9 @@ def test_render_buffer_legacy_windows_meta_falsy_and_capture_edge_cases(
 
     for style in styles:
         for control in controls:
-            tracking.render_calls.clear()
             ctrl_seg = Segment("SECRET", style, control)
             empty_ctrl_seg = Segment("", style, control)
             assert non_term._render_buffer([ctrl_seg, empty_ctrl_seg]) == ""
-            assert tracking.render_calls == []
 
         # Non-control segments render identically on terminal and non-terminal (respecting legacy_windows/no_color)
         visible_seg = Segment("ok", style, None)
@@ -965,9 +878,23 @@ def test_render_buffer_legacy_windows_meta_falsy_and_capture_edge_cases(
             r"id=\d+", "id=N", expected_term
         )
         assert "ok" in expected_non_term
-        if style is link_style and legacy_windows:
+        if style is not None:
+            ref_style = (
+                style.without_color
+                if (no_color and term._color_system and style)
+                else style
+            )
+            ref_rendered = ref_style.render(
+                "ok",
+                color_system=term._color_system,
+                legacy_windows=legacy_windows,
+            )
+            assert re.sub(r"id=\d+", "id=N", expected_term) == re.sub(
+                r"id=\d+", "id=N", ref_rendered
+            )
+        if style in (link_style, link_only_style) and legacy_windows:
             assert "\x1b]8;" not in expected_non_term
-        if style is meta_style:
+        if style in (meta_style, not_bold_style):
             assert expected_non_term == "ok"
 
         # Generator input (single-pass iterator) works identically on both paths

@@ -1414,7 +1414,7 @@ class Console:
                 type(renderable) is str
                 and render_options.height is None
                 and type(self) is Console
-                and (style is None or (type(style) is Style and not style.link))
+                and (style is None or not style.link)
                 and (out := self._try_render_ascii_line(renderable, render_options))
                 is not None
             ):
@@ -2190,108 +2190,33 @@ class Console:
 
     def _render_buffer(self, buffer: Iterable[Segment]) -> str:
         """Render buffered output, and clear buffer."""
-        output: list[str] = []
-        append = output.append
         color_system = self._color_system
-        legacy_windows = self.legacy_windows
         not_terminal = not self.is_terminal
         if self.no_color and color_system:
             buffer = Segment.remove_color(buffer)
-        _Style = Style
         if color_system is None:
             if not_terminal:
-                for text, style, control in buffer:
-                    if control is not None:
-                        continue
-                    if style is None or type(style) is _Style:
-                        append(text)
-                    elif style:
-                        append(
-                            style.render(
-                                text,
-                                color_system=None,
-                                legacy_windows=legacy_windows,
-                            )
-                        )
-                    else:
-                        append(text)
-            else:
-                for text, style, _control in buffer:
-                    if style is None or type(style) is _Style:
-                        append(text)
-                    elif style:
-                        append(
-                            style.render(
-                                text,
-                                color_system=None,
-                                legacy_windows=legacy_windows,
-                            )
-                        )
-                    else:
-                        append(text)
-        else:
-            allow_links = not legacy_windows
-            if not_terminal:
-                for text, style, control in buffer:
-                    if control is not None:
-                        continue
-                    if style is None:
-                        append(text)
-                    elif type(style) is _Style:
-                        if not style._null:
-                            if text:
-                                attrs = style._ansi
-                                if attrs is None:
-                                    attrs = style._make_ansi_codes(color_system)
-                                rendered = (
-                                    f"\x1b[{attrs}m{text}\x1b[0m" if attrs else text
-                                )
-                                if style._link and allow_links:
-                                    rendered = f"\x1b]8;id={style._link_id};{style._link}\x1b\\{rendered}\x1b]8;;\x1b\\"
-                                append(rendered)
-                        else:
-                            append(text)
-                    elif style:
-                        append(
-                            style.render(
-                                text,
-                                color_system=color_system,
-                                legacy_windows=legacy_windows,
-                            )
-                        )
-                    else:
-                        append(text)
-            else:
-                for text, style, _control in buffer:
-                    if style is None:
-                        append(text)
-                    elif type(style) is _Style:
-                        if not style._null:
-                            if text:
-                                attrs = style._ansi
-                                if attrs is None:
-                                    attrs = style._make_ansi_codes(color_system)
-                                rendered = (
-                                    f"\x1b[{attrs}m{text}\x1b[0m" if attrs else text
-                                )
-                                if style._link and allow_links:
-                                    rendered = f"\x1b]8;id={style._link_id};{style._link}\x1b\\{rendered}\x1b]8;;\x1b\\"
-                                append(rendered)
-                        else:
-                            append(text)
-                    elif style:
-                        append(
-                            style.render(
-                                text,
-                                color_system=color_system,
-                                legacy_windows=legacy_windows,
-                            )
-                        )
-                    else:
-                        append(text)
+                return "".join(text for text, _, control in buffer if control is None)
+            return "".join(text for text, _, _ in buffer)
 
-        rendered = "".join(output)
-        return rendered
+        output: list[str] = []
+        append = output.append
+        allow_links = not self.legacy_windows
+        for text, style, control in buffer:
+            if not_terminal and control is not None:
+                continue
+            if style is not None and not style._null:
+                if text:
+                    attrs = style._ansi
+                    if attrs is None:
+                        attrs = style._make_ansi_codes(color_system)
+                    rendered = f"\x1b[{attrs}m{text}\x1b[0m" if attrs else text
+                    if style._link and allow_links:
+                        rendered = f"\x1b]8;id={style._link_id};{style._link}\x1b\\{rendered}\x1b]8;;\x1b\\"
+                    append(rendered)
+            else:
+                append(text)
+        return "".join(output)
 
     def input(
         self,
