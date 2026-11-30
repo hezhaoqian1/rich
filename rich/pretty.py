@@ -236,37 +236,6 @@ def install(
         ip.display_formatter.formatters["text/plain"] = rich_formatter
 
 
-_DEFAULT_REPR_CALL = ReprHighlighter.__call__
-_DEFAULT_REPR_HIGHLIGHT = ReprHighlighter.highlight
-_DEFAULT_REPR_HIGHLIGHTS = ReprHighlighter.highlights
-_DEFAULT_REPR_HIGHLIGHTS_SNAPSHOT: list[str] = list(ReprHighlighter.highlights)
-_DEFAULT_REPR_BASE_STYLE = "repr."
-_DEFAULT_NULL_CALL = NullHighlighter.__call__
-_DEFAULT_NULL_HIGHLIGHT = NullHighlighter.highlight
-_DEFAULT_TEXT_HIGHLIGHT_REGEX = Text.highlight_regex
-
-
-def _needs_measure_highlight(highlighter: object) -> bool:
-    """Return True unless highlighter is an unmodified ReprHighlighter or NullHighlighter."""
-    if type(highlighter) is ReprHighlighter:
-        return (
-            "highlight" in highlighter.__dict__
-            or ReprHighlighter.highlight is not _DEFAULT_REPR_HIGHLIGHT
-            or ReprHighlighter.__call__ is not _DEFAULT_REPR_CALL
-            or highlighter.highlights is not _DEFAULT_REPR_HIGHLIGHTS
-            or highlighter.highlights != _DEFAULT_REPR_HIGHLIGHTS_SNAPSHOT
-            or highlighter.base_style != _DEFAULT_REPR_BASE_STYLE
-            or Text.highlight_regex is not _DEFAULT_TEXT_HIGHLIGHT_REGEX
-        )
-    if type(highlighter) is NullHighlighter:
-        return (
-            "highlight" in highlighter.__dict__
-            or NullHighlighter.highlight is not _DEFAULT_NULL_HIGHLIGHT
-            or NullHighlighter.__call__ is not _DEFAULT_NULL_CALL
-        )
-    return True
-
-
 class Pretty(JupyterMixin):
     """A rich renderable that pretty prints an object.
 
@@ -367,7 +336,7 @@ class Pretty(JupyterMixin):
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> "Measurement":
-        highlight = _needs_measure_highlight(self.highlighter)
+        highlight = type(self.highlighter) not in (ReprHighlighter, NullHighlighter)
         use_indent_guides = self.indent_guides and not options.ascii_only
         pretty_str = pretty_repr(
             self._object,

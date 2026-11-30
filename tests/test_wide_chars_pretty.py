@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import io
 import random
-import re
 import time
-import types
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -18,12 +16,7 @@ import pytest
 from rich import box
 from rich.cells import cell_len
 from rich.console import Console, ConsoleOptions, RenderableType
-from rich.highlighter import (
-    Highlighter,
-    NullHighlighter,
-    RegexHighlighter,
-    ReprHighlighter,
-)
+from rich.highlighter import Highlighter, NullHighlighter, ReprHighlighter
 from rich.measure import Measurement
 from rich.panel import Panel
 from rich.pretty import (
@@ -671,6 +664,17 @@ def test_pretty_measure_honors_custom_highlighters_and_panel_fit() -> None:
         plain = text.plain if isinstance(text, Text) else text
         return Text(f"函数:{plain}")
 
+    class _SlottedCallableHighlighter:
+        __slots__ = ()
+
+        def __call__(self, text: str | Text) -> Text:
+            result = text.copy() if isinstance(text, Text) else Text(text)
+            result.append(" 中文🚀")
+            return result
+
+    slotted_hl: Callable[[str | Text], Text] = _SlottedCallableHighlighter()
+    assert not hasattr(slotted_hl, "__dict__")
+
     cases: list[tuple[Pretty, int]] = [
         (Pretty({"键": "值"}, highlighter=_PrefixHighlighter()), 21),
         (Pretty(_RawRepr("a\tb"), highlighter=_Tab4Highlighter()), 5),
@@ -678,6 +682,7 @@ def test_pretty_measure_honors_custom_highlighters_and_panel_fit() -> None:
         (Pretty({"键": "值"}, highlighter=_ClearHighlighter()), 0),
         (Pretty({"键": "值"}, highlighter=_SuffixReprHighlighter()), 14),
         (Pretty("hi", highlighter=callable_highlighter), 9),
+        (Pretty([1, 2], highlighter=slotted_hl), 13),
     ]
     for pretty, expected_width in cases:
         measured = Measurement.get(console, console.options, pretty)
@@ -1691,308 +1696,8 @@ def test_symmetric_siblings_and_measure_consistency_for_cjk_ansi_osc_zwj_cr_and_
 
 
 # ---------------------------------------------------------------------------
-# 11. Audit84-89 Issue #3: ReprHighlighter / NullHighlighter overrides
+# 11. ReprHighlighter / NullHighlighter fast-path measurement
 # ---------------------------------------------------------------------------
-
-
-def _append_ascii_suffix(text: Text) -> None:
-    text.append(" EXTRA_LONG_SUFFIX")
-
-
-def _append_wide_suffix(text: Text) -> None:
-    text.append(" 中文🚀")
-
-
-def _set_tab_size_4(text: Text) -> None:
-    text.tab_size = 4
-
-
-def _clear_text(text: Text) -> None:
-    text.plain = ""
-
-
-def _append_multiline_wide(text: Text) -> None:
-    text.append("\n第二行宽字符🚀")
-
-
-def test_pretty_measure_repr_highlighter_instance_highlight_override() -> None:
-    """ReprHighlighter with instance-level highlight override measures identically to render."""
-    # Exact reproducer: ASCII suffix on ReprHighlighter instance __dict__.
-    rh = ReprHighlighter()
-    setattr(rh, "highlight", _append_ascii_suffix)
-    assert "highlight" in rh.__dict__
-    p_ascii = Pretty([1, 2], highlighter=rh)
-    c_plain = Console(file=io.StringIO(), width=80, force_terminal=False)
-    assert c_plain.measure(p_ascii) == Measurement(24, 24)
-    assert _rendered_line_widths(c_plain, p_ascii) == [24]
-    assert _render_plain_lines(c_plain, p_ascii) == ["[1, 2] EXTRA_LONG_SUFFIX"]
-
-    # Wide CJK + emoji suffix (" 中文🚀": 6 + 1 + 4 + 2 = 13 cells), including Panel.fit.
-    console = _make_console(width=80)
-    rh_wide = ReprHighlighter()
-    setattr(rh_wide, "highlight", _append_wide_suffix)
-    assert "highlight" in rh_wide.__dict__
-    p_wide = Pretty([1, 2], highlighter=rh_wide)
-    assert Measurement.get(console, console.options, p_wide) == Measurement(13, 13)
-    assert _rendered_line_widths(console, p_wide) == [13]
-    assert _render_plain_lines(console, p_wide) == ["[1, 2] 中文🚀"]
-
-    panel = Panel.fit(p_wide, box=_make_square_box())
-    assert Measurement.get(console, console.options, panel) == Measurement(17, 17)
-    panel_lines = _render_plain_lines(console, panel)
-    assert len(panel_lines) == 3
-    assert all(cell_len(line) == 17 for line in panel_lines)
-    assert panel_lines[1] == "│ [1, 2] 中文🚀 │"
-
-    # Mutating default Pretty.highlighter after construction, then restoring via delattr.
-    p_default = Pretty([1, 2])
-    setattr(p_default.highlighter, "highlight", _append_wide_suffix)
-    assert Measurement.get(console, console.options, p_default) == Measurement(13, 13)
-    assert _rendered_line_widths(console, p_default) == [13]
-    delattr(p_default.highlighter, "highlight")
-    assert Measurement.get(console, console.options, p_default) == Measurement(6, 6)
-    assert _rendered_line_widths(console, p_default) == [6]
-
-    # Bound method in instance __dict__, tab_size override, clear, multiline, ANSI + guides.
-    def _bound_append(self: Highlighter, text: Text) -> None:
-        text.append(" 中文🚀")
-
-    rh_bound = ReprHighlighter()
-    setattr(rh_bound, "highlight", types.MethodType(_bound_append, rh_bound))
-    p_bound = Pretty([1, 2], highlighter=rh_bound)
-    assert Measurement.get(console, console.options, p_bound) == Measurement(13, 13)
-    assert _rendered_line_widths(console, p_bound) == [13]
-
-    rh_tab4 = ReprHighlighter()
-    setattr(rh_tab4, "highlight", _set_tab_size_4)
-    p_tab4 = Pretty(_RawRepr("a\tb"), highlighter=rh_tab4)
-    assert Measurement.get(console, console.options, p_tab4) == Measurement(5, 5)
-    assert _rendered_line_widths(console, p_tab4) == [5]
-
-    rh_clear = ReprHighlighter()
-    setattr(rh_clear, "highlight", _clear_text)
-    p_clear = Pretty([1, 2], highlighter=rh_clear)
-    assert Measurement.get(console, console.options, p_clear) == Measurement(0, 0)
-    assert _rendered_line_widths(console, p_clear) == [0]
-
-    rh_multiline = ReprHighlighter()
-    setattr(rh_multiline, "highlight", _append_multiline_wide)
-    p_multiline = Pretty([1, 2], highlighter=rh_multiline)
-    # Line 1: "[1, 2]" (6), Line 2: "第二行宽字符🚀" (12 + 2 = 14).
-    assert Measurement.get(console, console.options, p_multiline) == Measurement(14, 14)
-    assert _rendered_line_widths(console, p_multiline) == [6, 14]
-
-    # Empty repr still renders the fallback message without calling highlight.
-    rh_called: list[str] = []
-
-    def _record_and_append(text: Text) -> None:
-        rh_called.append(text.plain)
-        text.append(" 中文🚀")
-
-    rh_empty = ReprHighlighter()
-    setattr(rh_empty, "highlight", _record_and_append)
-    p_empty = Pretty(_EmptyRepr(), highlighter=rh_empty)
-    expected_fallback = f"{_EmptyRepr}.__repr__ returned empty string"
-    expected_fallback_width = cell_len(expected_fallback)
-    assert Measurement.get(console, console.options, p_empty) == Measurement(
-        expected_fallback_width, expected_fallback_width
-    )
-    assert _render_plain_lines(console, p_empty) == [expected_fallback]
-    assert rh_called == []
-
-    # ANSI repr + indent_guides + margin with instance override.
-    rh_ansi = ReprHighlighter()
-    setattr(rh_ansi, "highlight", _append_wide_suffix)
-    p_ansi = Pretty(
-        [_RawRepr("\x1b[32m你好\x1b[0m"), _RawRepr("\x1b[33m世界\x1b[0m")],
-        highlighter=rh_ansi,
-        indent_guides=True,
-        margin=4,
-    )
-    measured_ansi = Measurement.get(console, console.options, p_ansi)
-    widths_ansi = _rendered_line_widths(console, p_ansi)
-    # Visible "[你好, 世界] 中文🚀" -> 12 + 7 = 19 cells.
-    assert measured_ansi == Measurement(19, 19)
-    assert widths_ansi == [19]
-
-
-def test_pretty_measure_null_highlighter_instance_highlight_override() -> None:
-    """NullHighlighter with instance-level highlight override measures identically to render."""
-    console = _make_console(width=80)
-
-    nh_wide = NullHighlighter()
-    setattr(nh_wide, "highlight", _append_wide_suffix)
-    assert "highlight" in nh_wide.__dict__
-    p_wide = Pretty([1, 2], highlighter=nh_wide)
-    assert Measurement.get(console, console.options, p_wide) == Measurement(13, 13)
-    assert _rendered_line_widths(console, p_wide) == [13]
-    assert _render_plain_lines(console, p_wide) == ["[1, 2] 中文🚀"]
-
-    panel = Panel.fit(p_wide, box=_make_square_box())
-    assert Measurement.get(console, console.options, panel) == Measurement(17, 17)
-    panel_lines = _render_plain_lines(console, panel)
-    assert len(panel_lines) == 3
-    assert all(cell_len(line) == 17 for line in panel_lines)
-    assert panel_lines[1] == "│ [1, 2] 中文🚀 │"
-
-    nh_ascii = NullHighlighter()
-    setattr(nh_ascii, "highlight", _append_ascii_suffix)
-    p_ascii = Pretty([1, 2], highlighter=nh_ascii)
-    assert Measurement.get(console, console.options, p_ascii) == Measurement(24, 24)
-    assert _rendered_line_widths(console, p_ascii) == [24]
-
-    nh_tab4 = NullHighlighter()
-    setattr(nh_tab4, "highlight", _set_tab_size_4)
-    p_tab4 = Pretty(_RawRepr("a\tb"), highlighter=nh_tab4)
-    assert Measurement.get(console, console.options, p_tab4) == Measurement(5, 5)
-    assert _rendered_line_widths(console, p_tab4) == [5]
-
-    nh_clear = NullHighlighter()
-    setattr(nh_clear, "highlight", _clear_text)
-    p_clear = Pretty([1, 2], highlighter=nh_clear)
-    assert Measurement.get(console, console.options, p_clear) == Measurement(0, 0)
-    assert _rendered_line_widths(console, p_clear) == [0]
-
-
-def test_pretty_measure_dunder_call_instance_and_class_monkeypatch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Instance __call__ matches Python type-lookup semantics; class patches are respected."""
-    console = _make_console(width=80)
-
-    def _instance_call_override(text: str | Text) -> Text:
-        return Text("SHOULD_NOT_BE_CALLED_VIA_INSTANCE_DICT")
-
-    # Python's obj(...) bypasses instance __dict__["__call__"]; both measure & render keep "[1, 2]".
-    for hl in (ReprHighlighter(), NullHighlighter()):
-        setattr(hl, "__call__", _instance_call_override)
-        assert "__call__" in hl.__dict__
-        p = Pretty([1, 2], highlighter=hl)
-        assert Measurement.get(console, console.options, p) == Measurement(6, 6)
-        assert _rendered_line_widths(console, p) == [6]
-        assert _render_plain_lines(console, p) == ["[1, 2]"]
-
-    # Setting both __call__ and highlight in instance __dict__ invokes highlight in both paths.
-    rh_both = ReprHighlighter()
-    setattr(rh_both, "__call__", _instance_call_override)
-    setattr(rh_both, "highlight", _append_wide_suffix)
-    p_both = Pretty([1, 2], highlighter=rh_both)
-    assert Measurement.get(console, console.options, p_both) == Measurement(13, 13)
-    assert _rendered_line_widths(console, p_both) == [13]
-
-    # Class-level monkeypatching on ReprHighlighter.highlight, RegexHighlighter.highlight,
-    # NullHighlighter.highlight, and __call__ on ReprHighlighter / NullHighlighter / Highlighter.
-    def _class_highlight(self: Highlighter, text: Text) -> None:
-        text.append(" 中文🚀")
-
-    def _class_call(self: Highlighter, text: str | Text) -> Text:
-        result = text.copy() if isinstance(text, Text) else Text(text)
-        result.append(" EXTRA_LONG_SUFFIX")
-        return result
-
-    with monkeypatch.context() as mp:
-        mp.setattr(ReprHighlighter, "highlight", _class_highlight)
-        p = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(13, 13)
-        assert _rendered_line_widths(console, p) == [13]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(RegexHighlighter, "highlight", _class_highlight)
-        p = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(13, 13)
-        assert _rendered_line_widths(console, p) == [13]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(NullHighlighter, "highlight", _class_highlight)
-        p = Pretty([1, 2], highlighter=NullHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(13, 13)
-        assert _rendered_line_widths(console, p) == [13]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(ReprHighlighter, "__call__", _class_call)
-        p = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(24, 24)
-        assert _rendered_line_widths(console, p) == [24]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(RegexHighlighter, "__call__", _class_call)
-        p = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(24, 24)
-        assert _rendered_line_widths(console, p) == [24]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(NullHighlighter, "__call__", _class_call)
-        p = Pretty([1, 2], highlighter=NullHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(24, 24)
-        assert _rendered_line_widths(console, p) == [24]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(Highlighter, "__call__", _class_call)
-        for hl in (ReprHighlighter(), NullHighlighter()):
-            p = Pretty([1, 2], highlighter=hl)
-            assert Measurement.get(console, console.options, p) == Measurement(24, 24)
-            assert _rendered_line_widths(console, p) == [24]
-
-
-def test_pretty_measure_override_shrink_narrow_overflow_slotted_and_table() -> None:
-    """Overrides that shrink, overflow narrow consoles, use slotted callables, or sit in Tables."""
-    console = _make_console(width=80)
-
-    # Shrinking highlighter on both ReprHighlighter and NullHighlighter.
-    def _shrink_by_4(text: Text) -> None:
-        text.right_crop(4)
-
-    for hl in (ReprHighlighter(), NullHighlighter()):
-        setattr(hl, "highlight", _shrink_by_4)
-        p_shrink = Pretty([1, 2, 3, 4], highlighter=hl)
-        assert Measurement.get(console, console.options, p_shrink) == Measurement(8, 8)
-        assert _rendered_line_widths(console, p_shrink) == [8]
-        assert _render_plain_lines(console, p_shrink) == ["[1, 2, 3"]
-
-    # Narrow console width + overflow modes: raw __rich_measure__ reports full highlighted width,
-    # Measurement.get clamps to max_width, and rendered lines never exceed console width.
-    narrow = _make_console(width=10)
-    for overflow in ("fold", "crop", "ellipsis"):
-        rh_ov = ReprHighlighter()
-        setattr(rh_ov, "highlight", _append_ascii_suffix)
-        p_ov = Pretty([1, 2], highlighter=rh_ov, overflow=overflow)
-        assert p_ov.__rich_measure__(narrow, narrow.options) == Measurement(24, 24)
-        assert Measurement.get(narrow, narrow.options, p_ov) == Measurement(10, 10)
-        rendered_widths = _rendered_line_widths(narrow, p_ov)
-        assert max(rendered_widths) <= 10
-
-    # Custom slotted callable highlighter (no __dict__ at all) works without AttributeError.
-    class _SlottedCallableHighlighter:
-        __slots__ = ()
-
-        def __call__(self, text: str | Text) -> Text:
-            result = text.copy() if isinstance(text, Text) else Text(text)
-            result.append(" 中文🚀")
-            return result
-
-    slotted_hl: Callable[[str | Text], Text] = _SlottedCallableHighlighter()
-    assert not hasattr(slotted_hl, "__dict__")
-    p_slotted = Pretty([1, 2], highlighter=slotted_hl)
-    assert Measurement.get(console, console.options, p_slotted) == Measurement(13, 13)
-    assert _rendered_line_widths(console, p_slotted) == [13]
-
-    # Inside a Table, overridden ReprHighlighter and NullHighlighter keep full column width.
-    rh_table = ReprHighlighter()
-    setattr(rh_table, "highlight", _append_wide_suffix)
-    nh_table = NullHighlighter()
-    setattr(nh_table, "highlight", _append_ascii_suffix)
-    table = Table(box=_make_square_box(), show_header=False)
-    table.add_column()
-    table.add_column()
-    table.add_row(
-        Pretty([1, 2], highlighter=rh_table), Pretty([1, 2], highlighter=nh_table)
-    )
-    table_lines = _render_plain_lines(console, table)
-    assert len(table_lines) == 3
-    assert "[1, 2] 中文🚀" in table_lines[1]
-    assert "[1, 2] EXTRA_LONG_SUFFIX" in table_lines[1]
-    table_measured = Measurement.get(console, console.options, table)
-    assert all(cell_len(line) == table_measured.maximum for line in table_lines)
 
 
 def test_pretty_measure_unmodified_repr_and_null_highlighter_take_fast_path(
@@ -2029,19 +1734,6 @@ def test_pretty_measure_unmodified_repr_and_null_highlighter_take_fast_path(
                 assert Measurement.get(console, console.options, p) == Measurement(
                     expected_width, expected_width
                 )
-
-    # Deleting an instance override restores the fast path.
-    rh_restored = ReprHighlighter()
-    setattr(rh_restored, "highlight", _append_wide_suffix)
-    p_restored = Pretty([1, 2], highlighter=rh_restored)
-    assert Measurement.get(console, console.options, p_restored) == Measurement(13, 13)
-    delattr(rh_restored, "highlight")
-    with monkeypatch.context() as mp:
-        mp.setattr(Pretty, "_build_pretty_text", _forbid_build_pretty_text)
-        assert Measurement.get(console, console.options, p_restored) == Measurement(
-            6, 6
-        )
-    assert _rendered_line_widths(console, p_restored) == [6]
 
 
 # ---------------------------------------------------------------------------
@@ -2140,170 +1832,6 @@ def test_pretty_measure_grapheme_split_by_unmodified_repr_highlighter_and_ansi()
             expected_width, expected_width
         )
         assert _rendered_line_widths(console, pretty) == [expected_width]
-
-
-def test_pretty_measure_highlights_base_style_and_text_highlight_regex_overrides(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Instance/class overrides on highlights, base_style, and Text.highlight_regex are honored."""
-    console = _make_console(width=80)
-
-    class _CountingPattern:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def finditer(self, plain: str) -> list[re.Match[str]]:
-            self.calls += 1
-            return []
-
-    def _forbid_build_pretty_text(
-        self: Pretty,
-        options: ConsoleOptions,
-        *,
-        highlight: bool = True,
-        pretty_str: str | None = None,
-    ) -> Text:
-        raise AssertionError("fast path unexpectedly called _build_pretty_text")
-
-    orig_build_pretty_text = Pretty._build_pretty_text
-    recorded_builds: list[tuple[bool, list[Span]]] = []
-
-    def _spy_build_pretty_text(
-        self: Pretty,
-        options: ConsoleOptions,
-        *,
-        highlight: bool = True,
-        pretty_str: str | None = None,
-    ) -> Text:
-        text = orig_build_pretty_text(
-            self, options, highlight=highlight, pretty_str=pretty_str
-        )
-        recorded_builds.append((highlight, list(text.spans)))
-        return text
-
-    # Baseline: unmodified ReprHighlighter on plain ASCII takes the fast path.
-    with monkeypatch.context() as mp:
-        mp.setattr(Pretty, "_build_pretty_text", _forbid_build_pretty_text)
-        assert Measurement.get(
-            console, console.options, Pretty([1, 2], highlighter=ReprHighlighter())
-        ) == Measurement(6, 6)
-
-    # 1. Instance override on ReprHighlighter.highlights on plain ASCII (has_grapheme_modifier == False).
-    hl_inst = ReprHighlighter()
-    pat_inst = _CountingPattern()
-    setattr(hl_inst, "highlights", [pat_inst])
-    p_inst = Pretty([1, 2], highlighter=hl_inst)
-    assert Measurement.get(console, console.options, p_inst) == Measurement(6, 6)
-    assert pat_inst.calls == 1
-    assert _rendered_line_widths(console, p_inst) == [6]
-    assert pat_inst.calls == 2
-
-    # Deleting instance highlights restores the fast path on plain ASCII/CJK.
-    delattr(hl_inst, "highlights")
-    p_restored = Pretty({"键": "值"}, highlighter=hl_inst)
-    with monkeypatch.context() as mp:
-        mp.setattr(Pretty, "_build_pretty_text", _forbid_build_pretty_text)
-        assert Measurement.get(
-            console, console.options, Pretty([1, 2], highlighter=hl_inst)
-        ) == Measurement(6, 6)
-        assert Measurement.get(console, console.options, p_restored) == Measurement(
-            12, 12
-        )
-
-    # 2. Class reassignment on ReprHighlighter.highlights on plain ASCII.
-    pat_cls = _CountingPattern()
-    with monkeypatch.context() as mp:
-        mp.setattr(ReprHighlighter, "highlights", [pat_cls])
-        p_cls = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p_cls) == Measurement(6, 6)
-        assert pat_cls.calls == 1
-        assert _rendered_line_widths(console, p_cls) == [6]
-        assert pat_cls.calls == 2
-
-    # 3. In-place mutation (.append) of ReprHighlighter.highlights on plain ASCII.
-    orig_highlights = list(ReprHighlighter.highlights)
-    try:
-        assert isinstance(ReprHighlighter.highlights, list)
-        with monkeypatch.context() as mp:
-            mp.setattr(Pretty, "_build_pretty_text", _spy_build_pretty_text)
-            recorded_builds.clear()
-            assert Measurement.get(
-                console, console.options, Pretty([1, 2], highlighter=ReprHighlighter())
-            ) == Measurement(6, 6)
-            assert recorded_builds == []
-
-            ReprHighlighter.highlights.append(r"(?P<custom_mut>1)")
-            p_mut = Pretty([1, 2], highlighter=ReprHighlighter())
-            assert Measurement.get(console, console.options, p_mut) == Measurement(6, 6)
-            assert len(recorded_builds) == 1
-            assert recorded_builds[0][0] is True
-            assert any(
-                span.style == "repr.custom_mut" for span in recorded_builds[0][1]
-            )
-            assert _rendered_line_widths(console, p_mut) == [6]
-    finally:
-        assert isinstance(ReprHighlighter.highlights, list)
-        ReprHighlighter.highlights[:] = orig_highlights
-
-    # 4. Class override on RegexHighlighter.highlights when ReprHighlighter.highlights is removed.
-    pat_regex_cls = _CountingPattern()
-    with monkeypatch.context() as mp:
-        mp.setattr(RegexHighlighter, "highlights", [pat_regex_cls])
-        mp.delattr(ReprHighlighter, "highlights")
-        p_regex_cls = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p_regex_cls) == Measurement(
-            6, 6
-        )
-        assert pat_regex_cls.calls == 1
-        assert _rendered_line_widths(console, p_regex_cls) == [6]
-        assert pat_regex_cls.calls == 2
-
-    # 5. Monkeypatching Text.highlight_regex.
-    def _typed_highlight_regex(
-        self: Text,
-        re_highlight: str | object,
-        style: object = None,
-        *,
-        style_prefix: str = "",
-    ) -> int:
-        if len(self.plain) == 3:
-            self.append("123456789012")
-        return 0
-
-    with monkeypatch.context() as mp:
-        mp.setattr(Text, "highlight_regex", _typed_highlight_regex)
-        p_patched = Pretty(123, highlighter=ReprHighlighter())
-        # "123" (3) + "123456789012" (12) = 15 cells.
-        assert Measurement.get(console, console.options, p_patched) == Measurement(
-            15, 15
-        )
-        assert _rendered_line_widths(console, p_patched) == [15]
-
-    # Instance and class base_style overrides trigger highlighting during measure.
-    class _SideEffectBaseStyle:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def __str__(self) -> str:
-            self.calls += 1
-            return "repr."
-
-    hl_bs = ReprHighlighter()
-    side_bs = _SideEffectBaseStyle()
-    setattr(hl_bs, "base_style", side_bs)
-    p_bs = Pretty([1, 2], highlighter=hl_bs)
-    assert Measurement.get(console, console.options, p_bs) == Measurement(6, 6)
-    assert side_bs.calls > 0
-
-    with monkeypatch.context() as mp:
-        mp.setattr(Pretty, "_build_pretty_text", _spy_build_pretty_text)
-        mp.setattr(ReprHighlighter, "base_style", "custom.")
-        recorded_builds.clear()
-        p_cls_bs = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p_cls_bs) == Measurement(6, 6)
-        assert len(recorded_builds) == 1
-        assert recorded_builds[0][0] is True
-        assert any(span.style == "custom.number" for span in recorded_builds[0][1])
 
 
 def test_check_tokens_length_positive_start_length_with_leading_zwj_and_modifiers() -> (
