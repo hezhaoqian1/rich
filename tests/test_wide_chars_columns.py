@@ -784,3 +784,81 @@ def test_columns_column_first_idempotent_and_preserves_multi_column_in_container
     assert [cell_len(line) for line in panel_cf_empty] == [10, 10, 10, 10]
     assert "中文" in panel_cf_empty[1] and "英文" in panel_cf_empty[2]
     assert "…" not in "\n".join(panel_cf_empty)
+
+
+@pytest.mark.parametrize(
+    (
+        "items",
+        "padding",
+        "column_first",
+        "right_to_left",
+        "width",
+        "expected",
+    ),
+    [
+        (["a", ""], 0, False, False, 40, Measurement(2, 2)),
+        (["a", "", ""], 0, False, False, 40, Measurement(3, 3)),
+        (["hello", ""], (0, 1), False, False, 40, Measurement(7, 11)),
+        (["中文", "\u200b"], 0, False, False, 40, Measurement(5, 8)),
+        (["", "中文"], (0, 1), False, True, 40, Measurement(6, 9)),
+        (["中文", ""], (0, 1), False, True, 40, Measurement(5, 9)),
+        (["中文", "英文", ""], (0, 1), True, False, 12, Measurement(6, 9)),
+        (["中文", "", "英文"], (0, 1), True, False, 12, Measurement(9, 9)),
+        (["", "", "a"], (0, 1), True, True, 4, Measurement(3, 3)),
+        (["a", "", "c", ""], 0, False, False, 2, Measurement(2, 2)),
+        (["", "hello"], (0, 0, 0, 2), False, False, 40, Measurement(8, 12)),
+        (["a b", ""], 0, False, False, 40, Measurement(2, 6)),
+    ],
+)
+def test_columns_equal_true_zero_width_column_floor_measurement(
+    items: list[str],
+    padding: PaddingDimensions,
+    column_first: bool,
+    right_to_left: bool,
+    width: int,
+    expected: Measurement,
+) -> None:
+    """equal=True counts Table's 1-cell floor for actual zero-width columns when equal_width > 0."""
+    console = _make_console(80)
+    for expand in (False, True):
+        cols = Columns(
+            items,
+            padding=padding,
+            equal=True,
+            expand=expand,
+            column_first=column_first,
+            right_to_left=right_to_left,
+        )
+        m = Measurement.get(console, console.options.update_width(width), cols)
+        assert m == expected
+        assert (
+            Measurement.get(console, console.options.update_width(m.maximum), cols) == m
+        )
+
+    cols_default = Columns(
+        items,
+        padding=padding,
+        equal=True,
+        column_first=column_first,
+        right_to_left=right_to_left,
+    )
+    direct_lines = _render_lines(cols_default, width=width)
+    assert direct_lines
+    assert all(cell_len(line) <= expected.maximum for line in direct_lines)
+    assert "…" not in "\n".join(direct_lines)
+
+
+def test_columns_equal_true_zero_width_column_with_align_and_panel_fit() -> None:
+    """equal=True with empty items, align, and Panel.fit preserves 1-cell floor and 1-row layout."""
+    console = _make_console(40)
+    cols_align = Columns(["a", ""], equal=True, padding=0, align="center")
+    assert Measurement.get(console, console.options, cols_align) == Measurement(2, 2)
+
+    cols_cjk = Columns(["中文", ""], equal=True, padding=(0, 1), align="right")
+    assert Measurement.get(console, console.options, cols_cjk) == Measurement(6, 9)
+
+    panel_lines = _render_lines(Panel.fit(cols_cjk, box=box.SQUARE), width=40)
+    assert len(panel_lines) == 3
+    assert [cell_len(line) for line in panel_lines] == [13, 13, 13]
+    assert "中文" in panel_lines[1]
+    assert "…" not in panel_lines[1]

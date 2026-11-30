@@ -84,8 +84,7 @@ class Columns(JupyterMixin):
             get_measurement(console, options, renderable).maximum
             for renderable in renderables
         ]
-        if self.equal:
-            renderable_widths = [max(renderable_widths)] * item_count
+        equal_width = max(renderable_widths) if self.equal else 0
 
         def uniform_total_width(num_cols: int, col_width: int) -> int:
             if num_cols <= 1:
@@ -160,11 +159,25 @@ class Columns(JupyterMixin):
             if col_width == 0:
                 zero_cols = sum(1 for pad in column_pads(column_count) if pad == 0)
         elif self.equal:
-            equal_width = renderable_widths[0]
             column_count = min(item_count, max_uniform_columns(equal_width))
             floor_total = uniform_total_width(column_count, equal_width)
-            if equal_width == 0:
-                zero_cols = sum(1 for pad in column_pads(column_count) if pad == 0)
+            col_pads = column_pads(column_count)
+            if column_count == 1:
+                zero_cols = 1 if equal_width == 0 else 0
+            elif equal_width == 0:
+                zero_cols = sum(1 for pad in col_pads if pad == 0)
+            elif any(pad == 0 for pad in col_pads) and not all(renderable_widths):
+                col_widths = [0] * column_count
+                column_no = 0
+                for renderable_width, _ in iter_renderables(column_count):
+                    if renderable_width > col_widths[column_no]:
+                        col_widths[column_no] = renderable_width
+                    column_no = (column_no + 1) % column_count
+                zero_cols = sum(
+                    1
+                    for width_val, pad in zip(col_widths, col_pads)
+                    if width_val + pad == 0
+                )
         else:
             if max_width <= 0:
                 column_count = 1
@@ -214,11 +227,7 @@ class Columns(JupyterMixin):
         ]
         if self.equal:
             _renderables = [
-                (
-                    None
-                    if renderable is None
-                    else Constrain(renderable, renderable_widths[0])
-                )
+                (None if renderable is None else Constrain(renderable, equal_width))
                 for renderable in _renderables
             ]
         if self.align:
