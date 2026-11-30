@@ -105,7 +105,7 @@ class LiveRender:
                     end="",
                     style="live.ellipsis",
                 )
-                lines.append(list(console.render(overflow_text)))
+                lines.append(list(console.render(overflow_text, options)))
                 shape = Segment.get_shape(lines)
         self._shape = shape
 

@@ -6,7 +6,15 @@ from types import TracebackType
 from typing import IO, TYPE_CHECKING, Any, Callable, TextIO, cast
 
 from . import get_console
-from .console import Console, ConsoleRenderable, Group, RenderableType, RenderHook
+from .console import (
+    Console,
+    ConsoleOptions,
+    ConsoleRenderable,
+    Group,
+    RenderableType,
+    RenderHook,
+    RenderResult,
+)
 from .control import Control
 from .file_proxy import FileProxy
 from .jupyter import JupyterMixin
@@ -36,6 +44,25 @@ class _RefreshThread(Thread):
             with self.live._lock:
                 if not self.done.is_set():
                     self.live.refresh()
+
+
+class _LiveRenderProxy:
+    """Renders a LiveRender using the console's default options.
+
+    Prevents per-print options (such as ``soft_wrap=True`` from
+    ``Console.print_json`` or ``Console.out``, or explicit ``width`` /
+    ``justify``) from leaking into the live display.
+    """
+
+    __slots__ = ("_live_render",)
+
+    def __init__(self, live_render: LiveRender) -> None:
+        self._live_render = live_render
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        return self._live_render.__rich_console__(console, console.options)
 
 
 class Live(JupyterMixin, RenderHook):
@@ -157,8 +184,9 @@ class Live(JupyterMixin, RenderHook):
             if self.auto_refresh and self._refresh_thread is not None:
                 self._refresh_thread.stop()
                 self._refresh_thread = None
-            # allow it to fully render on the last even if overflow
-            self.vertical_overflow = "visible"
+            if not self.transient:
+                # allow it to fully render on the last even if overflow
+                self.vertical_overflow = "visible"
             with self.console:
                 try:
                     if not self._alt_screen and not self.console.is_jupyter:
@@ -288,11 +316,15 @@ class Live(JupyterMixin, RenderHook):
                     if self._alt_screen
                     else self._live_render.position_cursor()
                 )
-                renderables = [reset, *renderables, self._live_render]
+                renderables = [
+                    reset,
+                    *renderables,
+                    _LiveRenderProxy(self._live_render),
+                ]
         elif (
             not self._started and not self.transient
         ):  # if it is finished render the final output for files or dumb_terminals
-            renderables = [*renderables, self._live_render]
+            renderables = [*renderables, _LiveRenderProxy(self._live_render)]
 
         return renderables
 
