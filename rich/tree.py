@@ -180,6 +180,9 @@ class Tree(JupyterMixin):
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> "Measurement":
+        max_width = options.max_width
+        if max_width < 1:
+            return Measurement(0, 0)
         SPACE, CONTINUE, FORK, END = range(4)
         get_style = console.get_style
         get_guide = self._get_guide
@@ -192,6 +195,8 @@ class Tree(JupyterMixin):
         push = stack.append
         minimum = 0
         maximum = 0
+        cached_width = -1
+        cached_options = options
         while stack:
             iter_tree, ancestor_indent, level_guide_style, depth = stack[-1]
             try:
@@ -205,9 +210,21 @@ class Tree(JupyterMixin):
                     indent += cell_len(
                         get_guide(END if last else FORK, level_guide_style, options)
                     )
-                min_measure, max_measure = measure(console, options, tree.label)
-                minimum = max(min_measure + indent, minimum)
-                maximum = max(max_measure + indent, maximum)
+                available_width = max_width - indent
+                if available_width > 0:
+                    if indent == 0:
+                        label_options = options
+                    elif available_width == cached_width:
+                        label_options = cached_options
+                    else:
+                        cached_width = available_width
+                        cached_options = options.update_width(available_width)
+                        label_options = cached_options
+                    min_measure, max_measure = measure(
+                        console, label_options, tree.label
+                    )
+                    minimum = max(min_measure + indent, minimum)
+                    maximum = max(max_measure + indent, maximum)
             if tree.expanded and tree.children:
                 child_ancestor_indent = ancestor_indent
                 if depth >= prefix_start:
@@ -216,14 +233,15 @@ class Tree(JupyterMixin):
                             SPACE if last else CONTINUE, level_guide_style, options
                         )
                     )
-                push(
-                    (
-                        iter(loop_last(tree.children)),
-                        child_ancestor_indent,
-                        level_guide_style + get_style(tree.guide_style, default=""),
-                        depth + 1,
+                if child_ancestor_indent < max_width:
+                    push(
+                        (
+                            iter(loop_last(tree.children)),
+                            child_ancestor_indent,
+                            level_guide_style + get_style(tree.guide_style, default=""),
+                            depth + 1,
+                        )
                     )
-                )
         return Measurement(minimum, maximum)
 
 

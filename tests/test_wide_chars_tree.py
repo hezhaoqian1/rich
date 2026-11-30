@@ -8,7 +8,8 @@ import pytest
 
 from rich._unicode_data._versions import VERSIONS
 from rich.cells import cell_len
-from rich.console import Console
+from rich.columns import Columns
+from rich.console import Console, RenderableType
 from rich.measure import Measurement
 from rich.panel import Panel
 from rich.table import Table
@@ -51,7 +52,7 @@ def _make_ascii_console(width: int = 80) -> Console:
     )
 
 
-def _render_lines(console: Console, renderable: Tree | Panel | Table) -> list[str]:
+def _render_lines(console: Console, renderable: RenderableType) -> list[str]:
     console.print(renderable)
     return console.export_text(styles=False).splitlines()
 
@@ -476,3 +477,258 @@ def test_default_tree_and_emoji_guide_parity_across_all_unicode_versions(
     emoji_rendered = _render_lines(_make_console(width=80), emoji_tree)
     emoji_measurement = Measurement.get(console, console.options, emoji_tree)
     assert emoji_measurement.maximum == max(cell_len(line) for line in emoji_rendered)
+
+
+class WideForkNarrowContinueTree(Tree):
+    # SPACE=1, CONTINUE=1, FORK=6, END=2
+    TREE_GUIDES: list[GuideType] = [
+        (" ", " ", "├─────", "└─"),
+        (" ", " ", "┣━━━━━", "┗━"),
+        (" ", " ", "╠═════", "╚═"),
+    ]
+
+
+def test_panel_fit_tree_with_columns_child_subtracts_indent() -> None:
+    """Tree.__rich_measure__ subtracts guide indent when measuring Columns children."""
+    tree = Tree("📁 项目模块")
+    tree.add(Columns(["核心网关.py", "用户认证.py", "数据存储.py"]))
+
+    # At width=36, Columns receives 36 - 4 = 32 -> 2 cols (width 23) + 4 indent = 27.
+    console_36 = _make_console(width=36)
+    rendered_tree = _render_lines(_make_console(width=36), tree)
+    assert max(cell_len(line) for line in rendered_tree) == 27
+    assert Measurement.get(console_36, console_36.options, tree) == Measurement(27, 27)
+
+    # Panel.fit(tree) at width=40 must fit tightly at 31 cols with 0 trailing blank gap.
+    panel_lines = _render_lines(_make_console(width=40), Panel.fit(tree))
+    assert len(panel_lines) == len(rendered_tree) + 2
+    assert all(cell_len(line) == 31 for line in panel_lines)
+    assert "│ └── 核心网关.py 用户认证.py │" in panel_lines
+
+    # ASCII console also fits tightly at 31 cols.
+    ascii_console_36 = _make_ascii_console(width=36)
+    assert Measurement.get(
+        ascii_console_36, ascii_console_36.options, tree
+    ) == Measurement(27, 27)
+    ascii_panel_lines = _render_lines(_make_ascii_console(width=40), Panel.fit(tree))
+    assert all(cell_len(line) == 31 for line in ascii_panel_lines)
+    assert any(" `-- 核心网关.py 用户认证.py " in line for line in ascii_panel_lines)
+
+    # Wide 6-cell custom guides: at width=40, available=34 < 35 -> 2 cols (23) + 6 = 29.
+    wide_tree = WideSixCellTree("📁 项目模块")
+    wide_tree.add(Columns(["核心网关.py", "用户认证.py", "数据存储.py"]))
+    console_40 = _make_console(width=40)
+    wide_rendered = _render_lines(_make_console(width=40), wide_tree)
+    assert max(cell_len(line) for line in wide_rendered) == 29
+    assert Measurement.get(console_40, console_40.options, wide_tree) == Measurement(
+        29, 29
+    )
+    wide_panel = _render_lines(_make_console(width=44), Panel.fit(wide_tree))
+    assert all(cell_len(line) == 33 for line in wide_panel)
+
+    # Emoji 5-cell custom guides: at width=39, available=34 < 35 -> 2 cols (23) + 5 = 28.
+    emoji_tree = EmojiGuideTree("📁 项目模块")
+    emoji_tree.add(Columns(["核心网关.py", "用户认证.py", "数据存储.py"]))
+    console_39 = _make_console(width=39)
+    emoji_rendered = _render_lines(_make_console(width=39), emoji_tree)
+    assert max(cell_len(line) for line in emoji_rendered) == 28
+    assert Measurement.get(console_39, console_39.options, emoji_tree) == Measurement(
+        28, 28
+    )
+    emoji_panel = _render_lines(_make_console(width=43), Panel.fit(emoji_tree))
+    assert all(cell_len(line) == 32 for line in emoji_panel)
+
+
+def test_depth_two_columns_child_and_nested_tree_subtract_indent() -> None:
+    """Depth-2 Columns child and nested Tree with Columns subtract cumulative indent."""
+    tree = Tree("📁 项目模块")
+    service = tree.add("📂 服务")
+    service.add(Columns(["核心网关.py", "用户认证.py", "数据存储.py"]))
+
+    # Depth 2 indent = 8; at width=40, available=32 -> 2 cols (23) + 8 = 31.
+    console_40 = _make_console(width=40)
+    rendered_40 = _render_lines(_make_console(width=40), tree)
+    assert max(cell_len(line) for line in rendered_40) == 31
+    assert Measurement.get(console_40, console_40.options, tree) == Measurement(31, 31)
+    panel_44 = _render_lines(_make_console(width=44), Panel.fit(tree))
+    assert all(cell_len(line) == 35 for line in panel_44)
+    assert "│     └── 核心网关.py 用户认证.py │" in panel_44
+
+    # At width=30, available=22 < 23 -> 1 col (11) + 8 = 19.
+    console_30 = _make_console(width=30)
+    rendered_30 = _render_lines(_make_console(width=30), tree)
+    assert max(cell_len(line) for line in rendered_30) == 19
+    assert Measurement.get(console_30, console_30.options, tree) == Measurement(19, 19)
+    panel_34 = _render_lines(_make_console(width=34), Panel.fit(tree))
+    assert all(cell_len(line) == 23 for line in panel_34)
+
+    # Nested Tree with Columns child: outer subtracts 4, inner subtracts 4 -> 23 + 8 = 31.
+    inner = Tree("📂 子模块")
+    inner.add(Columns(["核心网关.py", "用户认证.py", "数据存储.py"]))
+    outer = Tree("📁 根")
+    outer.add(inner)
+    nested_rendered = _render_lines(_make_console(width=40), outer)
+    assert max(cell_len(line) for line in nested_rendered) == 31
+    assert Measurement.get(console_40, console_40.options, outer) == Measurement(31, 31)
+    nested_panel = _render_lines(_make_console(width=44), Panel.fit(outer))
+    assert all(cell_len(line) == 35 for line in nested_panel)
+
+
+def test_columns_of_trees_fits_side_by_side() -> None:
+    """Columns([tree1, tree2]) lays out trees side-by-side instead of stacking."""
+    tree1 = Tree("📁 项目模块")
+    tree1.add(Columns(["核心网关.py", "用户认证.py", "数据存储.py"]))
+    tree2 = Tree("📋 状态")
+    tree2.add("正常")
+
+    # At width=38: tree1 measures 27 (38-4=34 -> 2 cols=23, +4=27), tree2 measures 8.
+    # Total side-by-side = 27 + 1 + 8 = 36 <= 38 (buggy HEAD measured tree1=38 and stacked).
+    cols = Columns([tree1, tree2])
+    console = _make_console(width=38)
+    assert Measurement.get(console, console.options, tree1) == Measurement(27, 27)
+    assert Measurement.get(console, console.options, tree2) == Measurement(8, 8)
+    assert Measurement.get(console, console.options, cols) == Measurement(36, 36)
+
+    rendered = _render_lines(_make_console(width=38), cols)
+    assert len(rendered) == 3
+    assert "📁 项目模块" in rendered[0] and "📋 状态" in rendered[0]
+    assert "└── 核心网关.py 用户认证.py" in rendered[1] and "└── 正常" in rendered[1]
+    assert max(cell_len(line) for line in rendered) == 36
+
+
+def test_tree_nested_table_and_panel_children_subtract_indent() -> None:
+    """Nested Table and Panel.fit children receive reduced max_width during measurement."""
+    table = Table()
+    table.add_column("文件")
+    table.add_row(Columns(["核心网关.py", "用户认证.py", "数据存储.py"]))
+
+    tree_table = Tree("📁 项目模块")
+    tree_table.add(table)
+
+    # At width=40: table gets 36 -> inner Columns gets 32 -> 2 cols (23) -> table=27 -> tree=31.
+    console_40 = _make_console(width=40)
+    rendered_table_tree = _render_lines(_make_console(width=40), tree_table)
+    assert max(cell_len(line) for line in rendered_table_tree) == 31
+    assert Measurement.get(console_40, console_40.options, tree_table) == Measurement(
+        31, 31
+    )
+    panel_table = _render_lines(_make_console(width=44), Panel.fit(tree_table))
+    assert all(cell_len(line) == 35 for line in panel_table)
+
+    # Panel.fit(Columns) child inside Tree: same 36 -> 32 -> 23 -> panel=27 -> tree=31.
+    tree_panel = Tree("📁 项目模块")
+    tree_panel.add(Panel.fit(Columns(["核心网关.py", "用户认证.py", "数据存储.py"])))
+    rendered_panel_tree = _render_lines(_make_console(width=40), tree_panel)
+    assert max(cell_len(line) for line in rendered_panel_tree) == 31
+    assert Measurement.get(console_40, console_40.options, tree_panel) == Measurement(
+        31, 31
+    )
+    outer_panel = _render_lines(_make_console(width=44), Panel.fit(tree_panel))
+    assert all(cell_len(line) == 35 for line in outer_panel)
+
+
+def test_hide_root_and_collapsed_subtract_only_visible_indent() -> None:
+    """hide_root=True subtracts only visible guide levels; expanded=False skips descendants."""
+    console_36 = _make_console(width=36)
+
+    # Depth 1 under hide_root=True has indent=0 -> Columns gets full 36 -> 3 cols (35).
+    hidden_d1 = Tree("IGNORED_ROOT", hide_root=True)
+    hidden_d1.add(Columns(["核心网关.py", "用户认证.py", "数据存储.py"]))
+    rendered_d1 = _render_lines(_make_console(width=36), hidden_d1)
+    assert max(cell_len(line) for line in rendered_d1) == 35
+    assert Measurement.get(console_36, console_36.options, hidden_d1) == Measurement(
+        35, 35
+    )
+
+    # Depth 2 under hide_root=True has indent=4 -> Columns gets 32 -> 2 cols (23) + 4 = 27.
+    hidden_d2 = Tree("IGNORED_ROOT", hide_root=True)
+    hidden_d2.add("📂 服务").add(Columns(["核心网关.py", "用户认证.py", "数据存储.py"]))
+    rendered_d2 = _render_lines(_make_console(width=36), hidden_d2)
+    assert max(cell_len(line) for line in rendered_d2) == 27
+    assert Measurement.get(console_36, console_36.options, hidden_d2) == Measurement(
+        27, 27
+    )
+    panel_d2 = _render_lines(_make_console(width=40), Panel.fit(hidden_d2))
+    assert all(cell_len(line) == 31 for line in panel_d2)
+
+    # Collapsed branch with Columns child does not affect measurement.
+    collapsed = Tree("📁 项目模块")
+    branch = collapsed.add("📂 收起", expanded=False)
+    branch.add(Columns(["核心网关.py", "用户认证.py", "数据存储.py"]))
+    assert Measurement.get(console_36, console_36.options, collapsed) == Measurement(
+        8, 11
+    )
+
+
+def test_deep_nesting_indent_exceeds_max_width() -> None:
+    """Nodes with indent >= options.max_width render nothing and do not inflate measurement."""
+    deep = Tree("r")
+    deep.add("a").add("b").add("c")
+
+    # width=8: depth 0 ('r'=1) and depth 1 ('└── a'=5) render; depth 2/3 have avail <= 0.
+    console_8 = _make_console(width=8)
+    rendered_8 = _render_lines(_make_console(width=8), deep)
+    assert rendered_8 == ["r", "└── a"]
+    assert Measurement.get(console_8, console_8.options, deep) == Measurement(5, 5)
+    panel_12 = _render_lines(_make_console(width=12), Panel.fit(deep))
+    assert all(cell_len(line) == 9 for line in panel_12)
+
+    # width=4: only root ('r'=1) renders.
+    console_4 = _make_console(width=4)
+    rendered_4 = _render_lines(_make_console(width=4), deep)
+    assert rendered_4 == ["r"]
+    assert Measurement.get(console_4, console_4.options, deep) == Measurement(1, 1)
+
+    # width=10: depths 0..2 render (max 9); depth 3 (indent 12) does not render.
+    console_10 = _make_console(width=10)
+    rendered_10 = _render_lines(_make_console(width=10), deep)
+    assert max(cell_len(line) for line in rendered_10) == 9
+    assert Measurement.get(console_10, console_10.options, deep) == Measurement(9, 9)
+
+    # Direct __rich_measure__ call with max_width=0 returns Measurement(0, 0).
+    assert deep.__rich_measure__(
+        console_8, console_8.options.update_width(0)
+    ) == Measurement(0, 0)
+
+    # hide_root=True deep nesting at width=8: depth 1 ('a'=1), depth 2 ('└── b'=5), depth 3 skipped.
+    deep_hidden = Tree("IGNORED", hide_root=True)
+    deep_hidden.add("a").add("b").add("c")
+    rendered_hidden_8 = _render_lines(_make_console(width=8), deep_hidden)
+    assert rendered_hidden_8 == ["a", "└── b"]
+    assert Measurement.get(console_8, console_8.options, deep_hidden) == Measurement(
+        5, 5
+    )
+
+    # Asymmetric guides: parent FORK(6) >= width(6) is skipped, but grandchild CONTINUE(1)+END(2)=3 renders.
+    asym = WideForkNarrowContinueTree("r")
+    skipped_parent = asym.add("skip_me")
+    skipped_parent.add("ok")
+    asym.add("x")
+    console_6 = _make_console(width=6)
+    rendered_asym = _render_lines(_make_console(width=6), asym)
+    assert rendered_asym == ["r", " └─ok", "└─x"]
+    assert Measurement.get(console_6, console_6.options, asym) == Measurement(5, 5)
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_emoji_guide_tree_with_columns_child_across_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    unicode_version: str,
+) -> None:
+    """EmojiGuideTree with Columns child matches rendered width across all 21 Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+
+    tree = EmojiGuideTree("📁 根")
+    tree.add(Columns(["核心网关.py", "用户认证.py", "数据存储.py"]))
+
+    for width in (38, 39):
+        console = _make_console(width=width)
+        rendered = _render_lines(_make_console(width=width), tree)
+        expected_max = max(cell_len(line) for line in rendered)
+
+        measurement = Measurement.get(console, console.options, tree)
+        assert measurement.maximum == expected_max
+
+        panel_lines = _render_lines(_make_console(width=width + 4), Panel.fit(tree))
+        assert len(panel_lines) == len(rendered) + 2
+        assert all(cell_len(line) == expected_max + 4 for line in panel_lines)
