@@ -6,13 +6,12 @@ import os
 import re
 import reprlib
 import sys
-from abc import ABC
 from array import array
 from collections import Counter, UserDict, UserList, defaultdict, deque
 from dataclasses import dataclass, fields, is_dataclass
 from inspect import isclass
 from itertools import islice
-from types import FunctionType, MappingProxyType, ModuleType
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from rich.repr import RichReprResult
@@ -25,14 +24,12 @@ except ImportError:  # pragma: no cover
     _has_attrs = False
 
 from . import get_console
-from . import highlighter as _highlighter_module
-from . import text as _text_module
 from ._loop import loop_last
 from ._pick import pick_bool
 from .abc import RichRenderable
 from .cells import cell_len
 from .control import strip_control_codes
-from .highlighter import Highlighter, NullHighlighter, RegexHighlighter, ReprHighlighter
+from .highlighter import NullHighlighter, ReprHighlighter
 from .jupyter import JupyterMixin, JupyterRenderable
 from .measure import Measurement
 from .text import Text
@@ -239,145 +236,33 @@ def install(
         ip.display_formatter.formatters["text/plain"] = rich_formatter
 
 
-def _default_module_method(
-    module: ModuleType, cls: type, attr: str, qualname: str
-) -> object:
-    """Return the unmodified method function from module, or a sentinel."""
-    fn = cls.__dict__.get(attr)
-    module_file: str | None = module.__file__
-    if (
-        isinstance(fn, FunctionType)
-        and fn.__module__ == module.__name__
-        and fn.__qualname__ == qualname
-        and "__wrapped__" not in fn.__dict__
-        and (
-            module_file is None
-            or not module_file.endswith(".py")
-            or os.path.normcase(fn.__code__.co_filename)
-            == os.path.normcase(module_file)
-        )
-    ):
-        return fn
-    return object()
-
-
-def _snapshot_str_list(
-    value: object, *, require_empty: bool = False
-) -> tuple[object, list[str] | None]:
-    """Return (value, snapshot) if value is a plain list of str, else (sentinel, None)."""
-    if isinstance(value, list) and type(value) is list:
-        if require_empty and value:
-            return object(), None
-        snapshot: list[str] = []
-        for item in value:
-            if type(item) is not str:
-                return object(), None
-            snapshot.append(item)
-        return value, snapshot
-    return object(), None
-
-
-_DEFAULT_HIGHLIGHTER_CALL = _default_module_method(
-    _highlighter_module, Highlighter, "__call__", "Highlighter.__call__"
-)
-_DEFAULT_NULL_HIGHLIGHT = _default_module_method(
-    _highlighter_module, NullHighlighter, "highlight", "NullHighlighter.highlight"
-)
-_DEFAULT_REPR_HIGHLIGHT = _default_module_method(
-    _highlighter_module, RegexHighlighter, "highlight", "RegexHighlighter.highlight"
-)
-_DEFAULT_TEXT_HIGHLIGHT_REGEX = _default_module_method(
-    _text_module, Text, "highlight_regex", "Text.highlight_regex"
-)
-_DEFAULT_REPR_MRO: tuple[type, ...] = (
-    ReprHighlighter,
-    RegexHighlighter,
-    Highlighter,
-    ABC,
-    object,
-)
-_DEFAULT_NULL_MRO: tuple[type, ...] = (
-    NullHighlighter,
-    Highlighter,
-    ABC,
-    object,
-)
-_DEFAULT_TEXT_MRO: tuple[type, ...] = (
-    Text,
-    JupyterMixin,
-    object,
-)
-_REPR_HIGHLIGHTER_DICT = ReprHighlighter.__dict__
-_REGEX_HIGHLIGHTER_DICT = RegexHighlighter.__dict__
-_NULL_HIGHLIGHTER_DICT = NullHighlighter.__dict__
-_HIGHLIGHTER_DICT = Highlighter.__dict__
-_ABC_DICT = ABC.__dict__
-_TEXT_DICT = Text.__dict__
-_JUPYTER_MIXIN_DICT = JupyterMixin.__dict__
-
-_DEFAULT_REPR_HIGHLIGHTS, _DEFAULT_REPR_HIGHLIGHTS_SNAPSHOT = _snapshot_str_list(
-    _REPR_HIGHLIGHTER_DICT.get("highlights")
-)
-_DEFAULT_REGEX_HIGHLIGHTS, _DEFAULT_REGEX_HIGHLIGHTS_SNAPSHOT = _snapshot_str_list(
-    _REGEX_HIGHLIGHTER_DICT.get("highlights"), require_empty=True
-)
-_raw_repr_base_style = _REPR_HIGHLIGHTER_DICT.get("base_style")
-_DEFAULT_REPR_BASE_STYLE: object = (
-    _raw_repr_base_style if type(_raw_repr_base_style) is str else object()
-)
-_raw_regex_base_style = _REGEX_HIGHLIGHTER_DICT.get("base_style")
-_DEFAULT_REGEX_BASE_STYLE: object = (
-    _raw_regex_base_style if type(_raw_regex_base_style) is str else object()
-)
+_DEFAULT_REPR_CALL = ReprHighlighter.__call__
+_DEFAULT_REPR_HIGHLIGHT = ReprHighlighter.highlight
+_DEFAULT_REPR_HIGHLIGHTS = ReprHighlighter.highlights
+_DEFAULT_REPR_HIGHLIGHTS_SNAPSHOT: list[str] = list(ReprHighlighter.highlights)
+_DEFAULT_REPR_BASE_STYLE = "repr."
+_DEFAULT_NULL_CALL = NullHighlighter.__call__
+_DEFAULT_NULL_HIGHLIGHT = NullHighlighter.highlight
+_DEFAULT_TEXT_HIGHLIGHT_REGEX = Text.highlight_regex
 
 
 def _needs_measure_highlight(highlighter: object) -> bool:
     """Return True unless highlighter is an unmodified ReprHighlighter or NullHighlighter."""
     if type(highlighter) is ReprHighlighter:
-        repr_highlights = _REPR_HIGHLIGHTER_DICT.get("highlights")
-        regex_highlights = _REGEX_HIGHLIGHTER_DICT.get("highlights")
         return (
-            ReprHighlighter.__mro__ != _DEFAULT_REPR_MRO
-            or "highlight" in _REPR_HIGHLIGHTER_DICT
-            or "__call__" in _REPR_HIGHLIGHTER_DICT
-            or "__getattribute__" in _REPR_HIGHLIGHTER_DICT
-            or repr_highlights is not _DEFAULT_REPR_HIGHLIGHTS
-            or (
-                _DEFAULT_REPR_HIGHLIGHTS_SNAPSHOT is not None
-                and repr_highlights != _DEFAULT_REPR_HIGHLIGHTS_SNAPSHOT
-            )
-            or _REPR_HIGHLIGHTER_DICT.get("base_style") is not _DEFAULT_REPR_BASE_STYLE
-            or _REGEX_HIGHLIGHTER_DICT.get("highlight") is not _DEFAULT_REPR_HIGHLIGHT
-            or "__call__" in _REGEX_HIGHLIGHTER_DICT
-            or "__getattribute__" in _REGEX_HIGHLIGHTER_DICT
-            or regex_highlights is not _DEFAULT_REGEX_HIGHLIGHTS
-            or (
-                _DEFAULT_REGEX_HIGHLIGHTS_SNAPSHOT is not None
-                and regex_highlights != _DEFAULT_REGEX_HIGHLIGHTS_SNAPSHOT
-            )
-            or _REGEX_HIGHLIGHTER_DICT.get("base_style")
-            is not _DEFAULT_REGEX_BASE_STYLE
-            or _HIGHLIGHTER_DICT.get("__call__") is not _DEFAULT_HIGHLIGHTER_CALL
-            or "__getattribute__" in _HIGHLIGHTER_DICT
-            or "__getattribute__" in _ABC_DICT
-            or Text.__mro__ != _DEFAULT_TEXT_MRO
-            or _TEXT_DICT.get("highlight_regex") is not _DEFAULT_TEXT_HIGHLIGHT_REGEX
-            or "__getattribute__" in _TEXT_DICT
-            or "__getattribute__" in _JUPYTER_MIXIN_DICT
-            or "highlight" in highlighter.__dict__
-            or "highlights" in highlighter.__dict__
-            or "base_style" in highlighter.__dict__
+            "highlight" in highlighter.__dict__
+            or ReprHighlighter.highlight is not _DEFAULT_REPR_HIGHLIGHT
+            or ReprHighlighter.__call__ is not _DEFAULT_REPR_CALL
+            or highlighter.highlights is not _DEFAULT_REPR_HIGHLIGHTS
+            or highlighter.highlights != _DEFAULT_REPR_HIGHLIGHTS_SNAPSHOT
+            or highlighter.base_style != _DEFAULT_REPR_BASE_STYLE
+            or Text.highlight_regex is not _DEFAULT_TEXT_HIGHLIGHT_REGEX
         )
     if type(highlighter) is NullHighlighter:
         return (
-            NullHighlighter.__mro__ != _DEFAULT_NULL_MRO
-            or _NULL_HIGHLIGHTER_DICT.get("highlight") is not _DEFAULT_NULL_HIGHLIGHT
-            or "__call__" in _NULL_HIGHLIGHTER_DICT
-            or "__getattribute__" in _NULL_HIGHLIGHTER_DICT
-            or _HIGHLIGHTER_DICT.get("__call__") is not _DEFAULT_HIGHLIGHTER_CALL
-            or "__getattribute__" in _HIGHLIGHTER_DICT
-            or "__getattribute__" in _ABC_DICT
-            or "highlight" in highlighter.__dict__
+            "highlight" in highlighter.__dict__
+            or NullHighlighter.highlight is not _DEFAULT_NULL_HIGHLIGHT
+            or NullHighlighter.__call__ is not _DEFAULT_NULL_CALL
         )
     return True
 

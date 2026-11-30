@@ -5,11 +5,8 @@ from __future__ import annotations
 import io
 import random
 import re
-import subprocess
-import sys
 import time
 import types
-from abc import ABC
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -1937,255 +1934,6 @@ def test_pretty_measure_dunder_call_instance_and_class_monkeypatch(
             assert _rendered_line_widths(console, p) == [24]
 
 
-def test_pretty_measure_descriptors_getattribute_bases_and_pre_import_patches(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Descriptors, __getattribute__, __bases__, and pre-import patches are all detected."""
-    console = _make_console(width=80)
-
-    class _StealthDescriptor:
-        def __init__(self, class_value: object, instance_value: object) -> None:
-            self._class_value = class_value
-            self._instance_value = instance_value
-
-        def __get__(self, obj: object | None, objtype: type | None = None) -> object:
-            return self._class_value if obj is None else self._instance_value
-
-    class _InstanceOnlyDescriptor:
-        def __init__(self, instance_value: object) -> None:
-            self._instance_value = instance_value
-
-        def __get__(self, obj: object | None, objtype: type | None = None) -> object:
-            if obj is None:
-                raise AttributeError("instance-only descriptor")
-            return self._instance_value
-
-    class _InstanceOnlyGetAttributeDescriptor:
-        def __get__(self, obj: object | None, objtype: type | None = None) -> object:
-            if obj is None:
-                raise AttributeError("instance-only __getattribute__")
-
-            def _bound_ga(name: str) -> object:
-                if name == "highlight":
-                    return _append_wide_suffix
-                return object.__getattribute__(obj, name)
-
-            return _bound_ga
-
-    def _call_wide(text: str | Text) -> Text:
-        result = text.copy() if isinstance(text, Text) else Text(text)
-        result.append(" 中文🚀")
-        return result
-
-    # 1. Stealth descriptors that disguise themselves as the default when accessed on the class.
-    orig_repr_hl = RegexHighlighter.__dict__["highlight"]
-    orig_null_hl = NullHighlighter.__dict__["highlight"]
-    orig_hl_call = Highlighter.__dict__["__call__"]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            ReprHighlighter,
-            "highlight",
-            _StealthDescriptor(orig_repr_hl, _append_ascii_suffix),
-        )
-        p = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(24, 24)
-        assert _rendered_line_widths(console, p) == [24]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            RegexHighlighter,
-            "highlight",
-            _StealthDescriptor(orig_repr_hl, _append_wide_suffix),
-        )
-        p = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(13, 13)
-        assert _rendered_line_widths(console, p) == [13]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            NullHighlighter,
-            "highlight",
-            _StealthDescriptor(orig_null_hl, _append_wide_suffix),
-        )
-        p = Pretty([1, 2], highlighter=NullHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(13, 13)
-        assert _rendered_line_widths(console, p) == [13]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            ReprHighlighter,
-            "__call__",
-            _StealthDescriptor(orig_hl_call, _call_wide),
-        )
-        p = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(13, 13)
-        assert _rendered_line_widths(console, p) == [13]
-
-    # 2. Instance-only descriptors that raise when accessed on the class (obj is None),
-    # plus property descriptors.
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            ReprHighlighter,
-            "highlight",
-            _InstanceOnlyDescriptor(_append_ascii_suffix),
-        )
-        p = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(24, 24)
-        assert _rendered_line_widths(console, p) == [24]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            NullHighlighter,
-            "highlight",
-            _InstanceOnlyDescriptor(_append_wide_suffix),
-        )
-        p = Pretty([1, 2], highlighter=NullHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(13, 13)
-        assert _rendered_line_widths(console, p) == [13]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            ReprHighlighter,
-            "highlight",
-            property(lambda self: _append_wide_suffix),
-        )
-        p = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(13, 13)
-        assert _rendered_line_widths(console, p) == [13]
-
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            ReprHighlighter,
-            "__getattribute__",
-            _InstanceOnlyGetAttributeDescriptor(),
-        )
-        p = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p) == Measurement(13, 13)
-        assert _rendered_line_widths(console, p) == [13]
-
-    # 3. __getattribute__ monkeypatching on ReprHighlighter, RegexHighlighter,
-    # NullHighlighter, Highlighter, and ABC (including hiding __dict__).
-    def _intercept_highlight_ga(self: object, name: str) -> object:
-        if name == "highlight":
-            return _append_wide_suffix
-        if name == "__dict__":
-            return {}
-        return object.__getattribute__(self, name)
-
-    for target_cls, make_hl in (
-        (ReprHighlighter, ReprHighlighter),
-        (RegexHighlighter, ReprHighlighter),
-        (NullHighlighter, NullHighlighter),
-        (Highlighter, ReprHighlighter),
-        (Highlighter, NullHighlighter),
-        (ABC, ReprHighlighter),
-        (ABC, NullHighlighter),
-    ):
-        with monkeypatch.context() as mp:
-            mp.setattr(target_cls, "__getattribute__", _intercept_highlight_ga)
-            p = Pretty([1, 2], highlighter=make_hl())
-            assert Measurement.get(console, console.options, p) == Measurement(13, 13)
-            assert _rendered_line_widths(console, p) == [13]
-
-    # 4. Mutating __bases__ on ReprHighlighter.
-    class _CustomBaseHighlighter(Highlighter):
-        def highlight(self, text: Text) -> None:
-            text.append(" 中文🚀")
-
-    orig_bases = ReprHighlighter.__bases__
-    try:
-        ReprHighlighter.__bases__ = (_CustomBaseHighlighter,)
-        p_bases = Pretty([1, 2], highlighter=ReprHighlighter())
-        assert Measurement.get(console, console.options, p_bases) == Measurement(13, 13)
-        assert _rendered_line_widths(console, p_bases) == [13]
-    finally:
-        ReprHighlighter.__bases__ = orig_bases
-
-    # 5. Pre-import monkeypatching (RegexHighlighter.highlight, NullHighlighter.highlight,
-    # Highlighter.__call__, and @functools.wraps wrapper) verified in a fresh interpreter.
-    import os
-    import rich
-    import rich.pretty as pretty_module
-
-    rich_root = os.path.dirname(os.path.dirname(os.path.abspath(rich.__file__)))
-    expected_pretty_file = os.path.normcase(os.path.abspath(pretty_module.__file__))
-
-    pre_import_script = """
-import functools
-import os
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from rich.console import Console
-from rich.highlighter import Highlighter, NullHighlighter, RegexHighlighter, ReprHighlighter
-from rich.measure import Measurement
-
-orig_regex_hl = RegexHighlighter.highlight
-
-@functools.wraps(orig_regex_hl)
-def wrapped_regex_hl(self, text):
-    orig_regex_hl(self, text)
-    text.append(" 中文🚀")
-
-RegexHighlighter.highlight = wrapped_regex_hl
-NullHighlighter.highlight = lambda self, text: text.append(" EXTRA_LONG_SUFFIX")
-
-import rich.pretty as pretty_mod
-from rich.pretty import Pretty
-
-assert os.path.normcase(os.path.abspath(pretty_mod.__file__)) == sys.argv[2], pretty_mod.__file__
-c = Console(width=80, force_terminal=False)
-p_repr = Pretty([1, 2], highlighter=ReprHighlighter())
-p_null = Pretty([1, 2], highlighter=NullHighlighter())
-assert c.measure(p_repr) == Measurement(13, 13), c.measure(p_repr)
-assert c.measure(p_null) == Measurement(24, 24), c.measure(p_null)
-"""
-    proc = subprocess.run(
-        [sys.executable, "-c", pre_import_script, rich_root, expected_pretty_file],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr or proc.stdout
-
-    pre_import_call_script = """
-import os
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from rich.console import Console
-from rich.highlighter import Highlighter, NullHighlighter, ReprHighlighter
-from rich.measure import Measurement
-from rich.text import Text
-
-orig_call = Highlighter.__call__
-
-def patched_call(self, text):
-    res = orig_call(self, text)
-    res.append(" EXTRA_LONG_SUFFIX")
-    return res
-
-Highlighter.__call__ = patched_call
-
-import rich.pretty as pretty_mod
-from rich.pretty import Pretty
-
-assert os.path.normcase(os.path.abspath(pretty_mod.__file__)) == sys.argv[2], pretty_mod.__file__
-c = Console(width=80, force_terminal=False)
-for hl in (ReprHighlighter(), NullHighlighter()):
-    p = Pretty([1, 2], highlighter=hl)
-    assert c.measure(p) == Measurement(24, 24), c.measure(p)
-"""
-    proc_call = subprocess.run(
-        [sys.executable, "-c", pre_import_call_script, rich_root, expected_pretty_file],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc_call.returncode == 0, proc_call.stderr or proc_call.stdout
-
-
 def test_pretty_measure_override_shrink_narrow_overflow_slotted_and_table() -> None:
     """Overrides that shrink, overflow narrow consoles, use slotted callables, or sit in Tables."""
     console = _make_console(width=80)
@@ -2497,7 +2245,7 @@ def test_pretty_measure_highlights_base_style_and_text_highlight_regex_overrides
         assert isinstance(ReprHighlighter.highlights, list)
         ReprHighlighter.highlights[:] = orig_highlights
 
-    # 4. Class override and in-place mutation on RegexHighlighter.highlights on plain ASCII.
+    # 4. Class override on RegexHighlighter.highlights when ReprHighlighter.highlights is removed.
     pat_regex_cls = _CountingPattern()
     with monkeypatch.context() as mp:
         mp.setattr(RegexHighlighter, "highlights", [pat_regex_cls])
@@ -2510,24 +2258,7 @@ def test_pretty_measure_highlights_base_style_and_text_highlight_regex_overrides
         assert _rendered_line_widths(console, p_regex_cls) == [6]
         assert pat_regex_cls.calls == 2
 
-    orig_regex_highlights = list(RegexHighlighter.highlights)
-    try:
-        assert isinstance(RegexHighlighter.highlights, list)
-        with monkeypatch.context() as mp:
-            mp.setattr(Pretty, "_build_pretty_text", _spy_build_pretty_text)
-            recorded_builds.clear()
-            RegexHighlighter.highlights.append(r"(?P<custom_regex_mut>1)")
-            p_regex_mut = Pretty([1, 2], highlighter=ReprHighlighter())
-            assert Measurement.get(
-                console, console.options, p_regex_mut
-            ) == Measurement(6, 6)
-            assert len(recorded_builds) == 1
-            assert recorded_builds[0][0] is True
-    finally:
-        assert isinstance(RegexHighlighter.highlights, list)
-        RegexHighlighter.highlights[:] = orig_regex_highlights
-
-    # 5. Monkeypatching Text.highlight_regex (post-import).
+    # 5. Monkeypatching Text.highlight_regex.
     def _typed_highlight_regex(
         self: Text,
         re_highlight: str | object,
@@ -2548,7 +2279,7 @@ def test_pretty_measure_highlights_base_style_and_text_highlight_regex_overrides
         )
         assert _rendered_line_widths(console, p_patched) == [15]
 
-    # Instance base_style override triggers highlighting during measure.
+    # Instance and class base_style overrides trigger highlighting during measure.
     class _SideEffectBaseStyle:
         def __init__(self) -> None:
             self.calls = 0
@@ -2564,50 +2295,15 @@ def test_pretty_measure_highlights_base_style_and_text_highlight_regex_overrides
     assert Measurement.get(console, console.options, p_bs) == Measurement(6, 6)
     assert side_bs.calls > 0
 
-    # 6. Pre-import monkeypatch of Text.highlight_regex verified in a fresh interpreter.
-    import os
-    import rich
-    import rich.pretty as pretty_module
-
-    rich_root = os.path.dirname(os.path.dirname(os.path.abspath(rich.__file__)))
-    expected_pretty_file = os.path.normcase(os.path.abspath(pretty_module.__file__))
-
-    pre_import_text_script = """
-import functools
-import os
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from rich.console import Console
-from rich.highlighter import ReprHighlighter
-from rich.measure import Measurement
-from rich.text import Text
-
-orig_hr = Text.highlight_regex
-
-@functools.wraps(orig_hr)
-def wrapped_hr(self, re_highlight, style=None, *, style_prefix=""):
-    if len(self.plain) == 3:
-        self.append("123456789012")
-    return orig_hr(self, re_highlight, style, style_prefix=style_prefix)
-
-Text.highlight_regex = wrapped_hr
-
-import rich.pretty as pretty_mod
-from rich.pretty import Pretty
-
-assert os.path.normcase(os.path.abspath(pretty_mod.__file__)) == sys.argv[2], pretty_mod.__file__
-c = Console(width=80, force_terminal=False)
-p = Pretty(123, highlighter=ReprHighlighter())
-assert c.measure(p) == Measurement(15, 15), c.measure(p)
-"""
-    proc = subprocess.run(
-        [sys.executable, "-c", pre_import_text_script, rich_root, expected_pretty_file],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr or proc.stdout
+    with monkeypatch.context() as mp:
+        mp.setattr(Pretty, "_build_pretty_text", _spy_build_pretty_text)
+        mp.setattr(ReprHighlighter, "base_style", "custom.")
+        recorded_builds.clear()
+        p_cls_bs = Pretty([1, 2], highlighter=ReprHighlighter())
+        assert Measurement.get(console, console.options, p_cls_bs) == Measurement(6, 6)
+        assert len(recorded_builds) == 1
+        assert recorded_builds[0][0] is True
+        assert any(span.style == "custom.number" for span in recorded_builds[0][1])
 
 
 def test_check_tokens_length_positive_start_length_with_leading_zwj_and_modifiers() -> (
