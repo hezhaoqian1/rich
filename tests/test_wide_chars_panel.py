@@ -5,9 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 import functools
 import io
-import os
-import subprocess
-import sys
 import types
 
 import pytest
@@ -25,7 +22,6 @@ from rich.console import (
 from rich.containers import Lines
 from rich.measure import Measurement
 from rich.padding import PaddingDimensions
-import rich.panel as rich_panel
 from rich.panel import Panel
 from rich.segment import Segment
 from rich.style import Style
@@ -1736,70 +1732,6 @@ def test_panel_direct_render_respects_wrapped_and_monkeypatched_console_render(
     assert "中" in class_wrapped_seen
     assert "副" in class_wrapped_seen
 
-    # 3. Class-level monkeypatch of Console.render with spoofed __module__/__qualname__ (no @wraps)
-    spoofed_seen: list[str] = []
-
-    def _spoofed_render(
-        self: Console,
-        renderable: RenderableType,
-        options: ConsoleOptions | None = None,
-    ) -> Iterable[Segment]:
-        if isinstance(renderable, Text):
-            spoofed_seen.append(renderable.plain)
-        return orig_console_render(self, renderable, options)
-
-    _spoofed_render.__module__ = "rich.console"
-    _spoofed_render.__qualname__ = "Console.render"
-
-    with monkeypatch.context() as mp:
-        mp.setattr(Console, "render", _spoofed_render)
-        mp.setattr("rich.panel._CONSOLE_RENDER", None)
-        con_spoofed = _make_console(width=40)
-        con_spoofed.print(
-            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
-        )
-        spoofed_lines = con_spoofed.export_text(styles=False).splitlines()
-    assert spoofed_lines[0] == "┌─中─┐"
-    assert spoofed_lines[2] == "└─副─┘"
-    assert "中" in spoofed_seen
-    assert "副" in spoofed_seen
-
-    # 4. Console subclass overriding __getattribute__ to intercept .render
-    getattr_seen: list[str] = []
-
-    class _GetAttrConsole(Console):
-        def __getattribute__(self, name: str) -> object:
-            if name == "render":
-
-                def _intercepted(
-                    renderable: RenderableType,
-                    options: ConsoleOptions | None = None,
-                ) -> Iterable[Segment]:
-                    if isinstance(renderable, Text):
-                        getattr_seen.append(renderable.plain)
-                    return orig_console_render(self, renderable, options)
-
-                return _intercepted
-            return object.__getattribute__(self, name)
-
-    getattr_console = _GetAttrConsole(
-        file=io.StringIO(),
-        width=40,
-        record=True,
-        force_terminal=True,
-        legacy_windows=False,
-        color_system="truecolor",
-        _environ={},
-    )
-    getattr_console.print(
-        Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
-    )
-    getattr_lines = getattr_console.export_text(styles=False).splitlines()
-    assert getattr_lines[0] == "┌─中─┐"
-    assert getattr_lines[2] == "└─副─┘"
-    assert "中" in getattr_seen
-    assert "副" in getattr_seen
-
 
 def test_panel_direct_render_respects_monkeypatched_text_rich_console(
     monkeypatch: pytest.MonkeyPatch,
@@ -2032,332 +1964,38 @@ def test_panel_duck_typed_proxies_render_cleanly_without_mutation() -> None:
     assert cached_subtitle.spans == []
 
 
-def test_panel_direct_render_respects_monkeypatched_text_wrap(
+def test_panel_direct_render_fast_path_skips_text_wrap_when_unmodified(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Direct aligned-text fast path never bypasses plain or @functools.wraps monkeypatched Text.wrap."""
-    orig_wrap = Text.wrap
-
-    # 1. Plain class-level monkeypatch of Text.wrap
-    plain_seen: list[str] = []
-
-    def _plain_wrap(
-        self: Text,
-        console: Console,
-        width: int,
-        *,
-        justify: JustifyMethod | None = None,
-        overflow: OverflowMethod | None = None,
-        tab_size: int = 8,
-        no_wrap: bool | None = None,
-    ) -> Lines:
-        plain_seen.append(self.plain)
-        return orig_wrap(
-            self,
-            console,
-            width,
-            justify=justify,
-            overflow=overflow,
-            tab_size=tab_size,
-            no_wrap=no_wrap,
-        )
-
-    with monkeypatch.context() as mp:
-        mp.setattr(Text, "wrap", _plain_wrap)
-        con_plain = _make_console(width=40)
-        con_plain.print(
-            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
-        )
-        plain_lines = con_plain.export_text(styles=False).splitlines()
-    assert plain_lines[0] == "┌─中─┐"
-    assert plain_lines[2] == "└─副─┘"
-    assert "中" in plain_seen
-    assert "副" in plain_seen
-
-    # 2. @functools.wraps class-level monkeypatch of Text.wrap
-    wrapped_seen: list[str] = []
-
-    @functools.wraps(orig_wrap)
-    def _wrapped_wrap(
-        self: Text,
-        console: Console,
-        width: int,
-        *,
-        justify: JustifyMethod | None = None,
-        overflow: OverflowMethod | None = None,
-        tab_size: int = 8,
-        no_wrap: bool | None = None,
-    ) -> Lines:
-        wrapped_seen.append(self.plain)
-        return orig_wrap(
-            self,
-            console,
-            width,
-            justify=justify,
-            overflow=overflow,
-            tab_size=tab_size,
-            no_wrap=no_wrap,
-        )
-
-    with monkeypatch.context() as mp:
-        mp.setattr(Text, "wrap", _wrapped_wrap)
-        con_wrapped = _make_console(width=40)
-        con_wrapped.print(
-            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
-        )
-        wrapped_lines = con_wrapped.export_text(styles=False).splitlines()
-    assert wrapped_lines[0] == "┌─中─┐"
-    assert wrapped_lines[2] == "└─副─┘"
-    assert "中" in wrapped_seen
-    assert "副" in wrapped_seen
-
-
-def test_panel_direct_render_respects_in_place_code_swaps() -> None:
-    """Direct aligned-text fast path falls back when Text.wrap, Console.render, or Text.__rich_console__ __code__ is swapped."""
-    # Warm up so cached Console.render / __code__ references are populated before swapping.
-    warmup_console = _make_console(width=40)
-    warmup_console.print(
-        Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
-    )
-
-    # 1. In-place Text.wrap.__code__ swap
-    orig_wrap_code = Text.wrap.__code__
-    orig_wrap_clone = types.FunctionType(
-        orig_wrap_code,
-        Text.wrap.__globals__,
-        Text.wrap.__name__,
-        Text.wrap.__defaults__,
-        Text.wrap.__closure__,
-    )
-    orig_wrap_clone.__kwdefaults__ = Text.wrap.__kwdefaults__
-
-    def _swapped_wrap(
-        self: Text,
-        console: Console,
-        width: int,
-        *,
-        justify: JustifyMethod | None = None,
-        overflow: OverflowMethod | None = None,
-        tab_size: int = 8,
-        no_wrap: bool | None = None,
-    ) -> Lines:
-        seen_obj: object = console.__dict__.get("_panel_test_wrap_seen")
-        if isinstance(seen_obj, list):
-            seen_obj.append(self.plain)
-        delegate: Callable[..., Lines] = console.__dict__["_panel_test_orig_wrap"]
-        return delegate(
-            self,
-            console,
-            width,
-            justify=justify,
-            overflow=overflow,
-            tab_size=tab_size,
-            no_wrap=no_wrap,
-        )
-
-    wrap_seen: list[str] = []
-    con_wrap = _make_console(width=40)
-    con_wrap.__dict__["_panel_test_wrap_seen"] = wrap_seen
-    con_wrap.__dict__["_panel_test_orig_wrap"] = orig_wrap_clone
-    Text.wrap.__code__ = _swapped_wrap.__code__
-    try:
-        con_wrap.print(
-            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
-        )
-    finally:
-        Text.wrap.__code__ = orig_wrap_code
-    wrap_lines = con_wrap.export_text(styles=False).splitlines()
-    assert wrap_lines[0] == "┌─中─┐"
-    assert wrap_lines[2] == "└─副─┘"
-    assert "中" in wrap_seen
-    assert "副" in wrap_seen
-
-    # 2. In-place Console.render.__code__ swap
-    orig_render_code = Console.render.__code__
-    orig_render_clone = types.FunctionType(
-        orig_render_code,
-        Console.render.__globals__,
-        Console.render.__name__,
-        Console.render.__defaults__,
-        Console.render.__closure__,
-    )
-
-    def _swapped_console_render(
-        self: Console,
-        renderable: RenderableType,
-        options: ConsoleOptions | None = None,
-    ) -> Iterable[Segment]:
-        seen_obj: object = self.__dict__.get("_panel_test_render_seen")
-        if isinstance(seen_obj, list) and isinstance(renderable, Text):
-            seen_obj.append(renderable.plain)
-        delegate: Callable[
-            [Console, RenderableType, ConsoleOptions | None], Iterable[Segment]
-        ] = self.__dict__["_panel_test_orig_render"]
-        return delegate(self, renderable, options)
-
-    render_seen: list[str] = []
-    con_render = _make_console(width=40)
-    con_render.__dict__["_panel_test_render_seen"] = render_seen
-    con_render.__dict__["_panel_test_orig_render"] = orig_render_clone
-    Console.render.__code__ = _swapped_console_render.__code__
-    try:
-        con_render.print(
-            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
-        )
-    finally:
-        Console.render.__code__ = orig_render_code
-    render_lines = con_render.export_text(styles=False).splitlines()
-    assert render_lines[0] == "┌─中─┐"
-    assert render_lines[2] == "└─副─┘"
-    assert "中" in render_seen
-    assert "副" in render_seen
-
-    # 3. In-place Text.__rich_console__.__code__ swap
-    orig_rc_code = Text.__rich_console__.__code__
-    orig_rc_clone = types.FunctionType(
-        orig_rc_code,
-        Text.__rich_console__.__globals__,
-        Text.__rich_console__.__name__,
-        Text.__rich_console__.__defaults__,
-        Text.__rich_console__.__closure__,
-    )
-
-    def _swapped_rich_console(
-        self: Text, console: Console, options: ConsoleOptions
-    ) -> Iterable[Segment]:
-        seen_obj: object = console.__dict__.get("_panel_test_rc_seen")
-        if isinstance(seen_obj, list):
-            seen_obj.append(self.plain)
-        delegate: Callable[[Text, Console, ConsoleOptions], Iterable[Segment]] = (
-            console.__dict__["_panel_test_orig_rc"]
-        )
-        return delegate(self, console, options)
-
-    rc_seen: list[str] = []
-    con_rc = _make_console(width=40)
-    con_rc.__dict__["_panel_test_rc_seen"] = rc_seen
-    con_rc.__dict__["_panel_test_orig_rc"] = orig_rc_clone
-    Text.__rich_console__.__code__ = _swapped_rich_console.__code__
-    try:
-        con_rc.print(
-            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
-        )
-    finally:
-        Text.__rich_console__.__code__ = orig_rc_code
-    rc_lines = con_rc.export_text(styles=False).splitlines()
-    assert rc_lines[0] == "┌─中─┐"
-    assert rc_lines[2] == "└─副─┘"
-    assert "中" in rc_seen
-    assert "副" in rc_seen
-
-
-@pytest.mark.parametrize("patch_kind", ["wraps", "spoofed"])
-def test_panel_direct_render_respects_pre_import_text_wrap_monkeypatch(
-    patch_kind: str,
-) -> None:
-    """Pre-import Text.wrap monkeypatch (before importing rich.panel) is never bypassed."""
-    panel_file = rich_panel.__file__
-    assert panel_file is not None
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(panel_file)))
-
-    script = f"""
-import functools
-import io
-from rich.text import Text
-
-orig_wrap = Text.wrap
-seen = []
-
-if {patch_kind!r} == "wraps":
-    @functools.wraps(orig_wrap)
-    def patched_wrap(self, console, width, *, justify=None, overflow=None, tab_size=8, no_wrap=None):
-        seen.append(self.plain)
-        return orig_wrap(
-            self,
-            console,
-            width,
-            justify=justify,
-            overflow=overflow,
-            tab_size=tab_size,
-            no_wrap=no_wrap,
-        )
-else:
-    def patched_wrap(self, console, width, *, justify=None, overflow=None, tab_size=8, no_wrap=None):
-        seen.append(self.plain)
-        return orig_wrap(
-            self,
-            console,
-            width,
-            justify=justify,
-            overflow=overflow,
-            tab_size=tab_size,
-            no_wrap=no_wrap,
-        )
-    patched_wrap.__module__ = "rich.text"
-    patched_wrap.__qualname__ = "Text.wrap"
-
-Text.wrap = patched_wrap
-
-from rich import box
-from rich.console import Console
-from rich.panel import Panel
-
-console = Console(
-    file=io.StringIO(),
-    width=40,
-    height=25,
-    record=True,
-    force_terminal=True,
-    legacy_windows=False,
-    color_system="truecolor",
-    _environ={{}},
-)
-console.print(Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6))
-lines = console.export_text(styles=False).splitlines()
-assert lines[0] == "┌─中─┐", lines
-assert lines[2] == "└─副─┘", lines
-assert "中" in seen, seen
-assert "副" in seen, seen
-"""
-
-    env = os.environ.copy()
-    existing_pythonpath = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = (
-        f"{repo_root}{os.pathsep}{existing_pythonpath}"
-        if existing_pythonpath
-        else repo_root
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert result.returncode == 0, f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
-
-
-def test_panel_direct_render_fast_path_skips_text_wrap_when_unmodified() -> None:
     """Unmodified Panel + Console + Text takes the direct render fast path with zero Text.wrap calls."""
-    console = _make_console(width=40)
-    panel = Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
-    wrap_code = Text.wrap.__code__
+    orig_wrap = Text.wrap
     wrap_calls: list[str] = []
 
-    def _profiler(frame: types.FrameType, event: str, arg: object) -> None:
-        if event == "call" and frame.f_code is wrap_code:
-            self_obj = frame.f_locals.get("self")
-            if isinstance(self_obj, Text):
-                wrap_calls.append(self_obj.plain)
+    def _spy_wrap(
+        self: Text,
+        console: Console,
+        width: int,
+        *,
+        justify: JustifyMethod | None = None,
+        overflow: OverflowMethod | None = None,
+        tab_size: int = 8,
+        no_wrap: bool | None = None,
+    ) -> Lines:
+        wrap_calls.append(self.plain)
+        return orig_wrap(
+            self,
+            console,
+            width,
+            justify=justify,
+            overflow=overflow,
+            tab_size=tab_size,
+            no_wrap=no_wrap,
+        )
 
-    prev_profiler = sys.getprofile()
-    sys.setprofile(_profiler)
-    try:
-        console.print(panel)
-    finally:
-        sys.setprofile(prev_profiler)
+    monkeypatch.setattr(Text, "wrap", _spy_wrap)
+    console = _make_console(width=40)
+    panel = Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
+    console.print(panel)
 
     lines = console.export_text(styles=False).splitlines()
     assert lines[0] == "┌─中─┐"

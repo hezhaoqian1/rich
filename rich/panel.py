@@ -1,11 +1,7 @@
-import os
-import sys
-from types import CodeType, FunctionType
-from typing import TYPE_CHECKING
-
 from .align import AlignMethod
 from .box import ROUNDED, Box
 from .cells import cell_len, get_character_cell_size, split_text
+from .console import Console, ConsoleOptions, RenderableType, RenderResult
 from .jupyter import JupyterMixin
 from .measure import Measurement, measure_renderables
 from .padding import Padding, PaddingDimensions
@@ -13,74 +9,8 @@ from .segment import Segment
 from .style import Style, StyleType
 from .text import Span, Text, TextType
 
-if TYPE_CHECKING:
-    from .console import Console, ConsoleOptions, RenderableType, RenderResult
-
-
-def _validate_module_function(
-    fn: object, module_name: str, qualname: str
-) -> FunctionType | None:
-    """Return fn if it is an unmodified function defined in module_name, else None."""
-    if not isinstance(fn, FunctionType):
-        return None
-    if (
-        "__wrapped__" in fn.__dict__
-        or fn.__module__ != module_name
-        or fn.__qualname__ != qualname
-    ):
-        return None
-    module = sys.modules.get(module_name)
-    module_file: object = getattr(module, "__file__", None)
-    if not isinstance(module_file, str) or not module_file.endswith(".py"):
-        return None
-    if os.path.normcase(os.path.abspath(fn.__code__.co_filename)) != os.path.normcase(
-        os.path.abspath(module_file)
-    ):
-        return None
-    return fn
-
-
-def _default_text_rich_console() -> FunctionType | None:
-    return _validate_module_function(
-        getattr(Text, "__rich_console__", None), "rich.text", "Text.__rich_console__"
-    )
-
-
-def _default_text_wrap() -> FunctionType | None:
-    return _validate_module_function(
-        getattr(Text, "wrap", None), "rich.text", "Text.wrap"
-    )
-
-
-_TEXT_RICH_CONSOLE: FunctionType | None = _default_text_rich_console()
-_TEXT_RICH_CONSOLE_CODE: CodeType | None = (
-    _TEXT_RICH_CONSOLE.__code__ if _TEXT_RICH_CONSOLE is not None else None
-)
-_TEXT_WRAP: FunctionType | None = _default_text_wrap()
-_TEXT_WRAP_CODE: CodeType | None = (
-    _TEXT_WRAP.__code__ if _TEXT_WRAP is not None else None
-)
-_CONSOLE_RENDER: FunctionType | None = None
-_CONSOLE_RENDER_CODE: CodeType | None = None
-
-
-def _get_console_render() -> tuple[FunctionType | None, CodeType | None]:
-    global _CONSOLE_RENDER, _CONSOLE_RENDER_CODE
-    if _CONSOLE_RENDER is not None:
-        return _CONSOLE_RENDER, _CONSOLE_RENDER_CODE
-    console_mod = sys.modules.get("rich.console")
-    console_cls: object = getattr(console_mod, "Console", None)
-    render_fn = _validate_module_function(
-        getattr(console_cls, "render", None), "rich.console", "Console.render"
-    )
-    if render_fn is not None:
-        _CONSOLE_RENDER = render_fn
-        _CONSOLE_RENDER_CODE = render_fn.__code__
-        return render_fn, _CONSOLE_RENDER_CODE
-    return None, None
-
-
-_get_console_render()
+_CONSOLE_RENDER: object = Console.render
+_TEXT_CONSOLE_METHOD: object = Text.__rich_console__
 
 
 def _set_text_plain(text: Text, plain: str) -> None:
@@ -468,35 +398,11 @@ class Panel(JupyterMixin):
                     )
             return text
 
-        console_type = type(console)
-        console_render, console_render_code = _get_console_render()
-        text_rich_console = _TEXT_RICH_CONSOLE
-        text_wrap = _TEXT_WRAP
-        has_default_console_lookup = (
-            console_type.__getattribute__ is object.__getattribute__
-        )
-        console_dict: object = (
-            getattr(console, "__dict__", None) if has_default_console_lookup else False
-        )
         use_direct_text_render = (
-            console_render is not None
-            and console_render_code is not None
-            and console_render.__code__ is console_render_code
-            and text_rich_console is not None
-            and _TEXT_RICH_CONSOLE_CODE is not None
-            and text_rich_console.__code__ is _TEXT_RICH_CONSOLE_CODE
-            and text_wrap is not None
-            and _TEXT_WRAP_CODE is not None
-            and text_wrap.__code__ is _TEXT_WRAP_CODE
-            and Text.__getattribute__ is object.__getattribute__
-            and getattr(Text, "__rich_console__", None) is text_rich_console
-            and getattr(Text, "wrap", None) is text_wrap
-            and has_default_console_lookup
-            and getattr(console_type, "render", None) is console_render
-            and (
-                console_dict is None
-                or (isinstance(console_dict, dict) and "render" not in console_dict)
-            )
+            type(console) is Console
+            and Console.render is _CONSOLE_RENDER
+            and "render" not in console.__dict__
+            and Text.__rich_console__ is _TEXT_CONSOLE_METHOD
         )
 
         def can_direct_render(aligned: Text, border_char: str) -> bool:
@@ -549,12 +455,7 @@ class Panel(JupyterMixin):
         line_start = Segment(box.mid_left, border_style)
         line_end = Segment(f"{box.mid_right}", border_style)
         new_line = Segment.line()
-        panel_type = type(self)
-        panel_dict: object = (
-            getattr(self, "__dict__", None)
-            if panel_type.__getattribute__ is object.__getattribute__
-            else None
-        )
+        is_exact_panel = type(self) is Panel
         if title_text is None or width <= 4:
             yield Segment(box.get_top([width - 2]), border_style)
         else:
@@ -566,9 +467,9 @@ class Panel(JupyterMixin):
                 border_style,
                 title_length,
                 is_owned=(
-                    isinstance(panel_dict, dict)
-                    and getattr(panel_type, "_title", None) is _PANEL_TITLE
-                    and "_title" not in panel_dict
+                    is_exact_panel
+                    and Panel._title is _PANEL_TITLE
+                    and "_title" not in self.__dict__
                 ),
             )
             if aligned_title is None:
@@ -604,9 +505,9 @@ class Panel(JupyterMixin):
                 border_style,
                 subtitle_length,
                 is_owned=(
-                    isinstance(panel_dict, dict)
-                    and getattr(panel_type, "_subtitle", None) is _PANEL_SUBTITLE
-                    and "_subtitle" not in panel_dict
+                    is_exact_panel
+                    and Panel._subtitle is _PANEL_SUBTITLE
+                    and "_subtitle" not in self.__dict__
                 ),
             )
             if aligned_subtitle is None:
