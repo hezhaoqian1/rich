@@ -1293,15 +1293,11 @@ class Console:
         if (
             width >= 1
             and type(self) is Console
-            and "render_str" not in self.__dict__
             and (
                 not (
                     options.highlight or (options.highlight is None and self._highlight)
                 )
-                or (
-                    type(highlighter := self.highlighter) is NullHighlighter
-                    and "highlight" not in highlighter.__dict__
-                )
+                or type(highlighter := self.highlighter) is NullHighlighter
                 or highlighter is None
             )
             and (
@@ -1418,7 +1414,6 @@ class Console:
                 type(renderable) is str
                 and render_options.height is None
                 and type(self) is Console
-                and "render" not in self.__dict__
                 and (style is None or (type(style) is Style and not style.link))
                 and (out := self._try_render_ascii_line(renderable, render_options))
                 is not None

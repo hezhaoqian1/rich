@@ -5,19 +5,16 @@ from __future__ import annotations
 import io
 import re
 import sys
-import types
 from types import FrameType
 from typing import Any, Iterable, Literal, Sequence
 
 import pytest
 
-from rich.box import Box
 from rich.cells import cell_len
 from rich.color import ColorSystem
 from rich.console import (
     Console,
     ConsoleOptions,
-    Group,
     HighlighterType,
     JustifyMethod,
     OverflowMethod,
@@ -25,10 +22,8 @@ from rich.console import (
 )
 from rich.control import Control
 from rich.highlighter import Highlighter, NullHighlighter
-from rich.panel import Panel
 from rich.segment import ControlCode, ControlType, Segment, Segments
 from rich.style import Style
-from rich.table import Table
 from rich.text import Text
 
 
@@ -84,10 +79,8 @@ def test_str_subclasses_with_rich_protocols_not_bypassed() -> None:
     assert lines_rc == [[Segment("RC<hello>", Style(color="magenta"))]]
 
 
-def test_console_subclass_and_monkeypatched_render_methods_honored(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Console subclasses and instance-monkeypatched render/render_str are never bypassed."""
+def test_console_subclass_render_methods_honored() -> None:
+    """Console subclasses overriding render or render_str are never bypassed."""
 
     class _SubRenderConsole(Console):
         def render(
@@ -135,40 +128,6 @@ def test_console_subclass_and_monkeypatched_render_methods_honored(
     )
     lines_srs = sub_rstr.render_lines("hello", opts_srs, pad=False)
     assert "".join(seg.text for seg in lines_srs[0]).strip() == "SUB<hello>"
-
-    # Instance-monkeypatched console.render
-    mp_render_con = _make_console(width=16)
-    orig_render = mp_render_con.render
-
-    def _patched_render(
-        renderable: Any, options: ConsoleOptions | None = None
-    ) -> Iterable[Segment]:
-        yield Segment("[MP:")
-        yield from orig_render(renderable, options)
-        yield Segment("]")
-
-    monkeypatch.setattr(mp_render_con, "render", _patched_render)
-    opts_mpr = mp_render_con.options.update(width=16, height=None, justify="default")
-    lines_mpr = mp_render_con.render_lines("hello", opts_mpr, pad=False)
-    assert ["".join(seg.text for seg in line) for line in lines_mpr] == [
-        "[MP:hello",
-        "]",
-    ]
-
-    # Instance-monkeypatched console.render_str
-    mp_rstr_con = _make_console(width=16)
-
-    def _patched_render_str(text: str, **kwargs: Any) -> Text:
-        return Text(f"MP<{text}>", style="yellow")
-
-    monkeypatch.setattr(mp_rstr_con, "render_str", _patched_render_str)
-    opts_mprs = mp_rstr_con.options.update(width=16, height=None, justify="left")
-    assert (
-        "".join(seg.text for seg in mp_rstr_con.render("hello", opts_mprs)).strip()
-        == "MP<hello>"
-    )
-    lines_mprs = mp_rstr_con.render_lines("hello", opts_mprs, pad=False)
-    assert "".join(seg.text for seg in lines_mprs[0]).strip() == "MP<hello>"
 
 
 def test_render_lines_null_style_vs_none_and_padding_segments() -> None:
@@ -1036,11 +995,6 @@ def test_render_buffer_legacy_windows_meta_falsy_and_capture_edge_cases(
 # ---------------------------------------------------------------------------
 
 
-def _make_local_square_box() -> Box:
-    """Return a local Box instance without touching global rich.box constants."""
-    return Box("┌─┬┐\n" "│ ││\n" "├─┼┤\n" "│ ││\n" "├─┼┤\n" "├─┼┤\n" "│ ││\n" "└─┴┘\n")
-
-
 def _make_hl_console(
     highlighter: HighlighterType | None,
     *,
@@ -1064,141 +1018,8 @@ def _make_hl_console(
     )
 
 
-def _append_bang(text: Text) -> None:
-    text.append("!")
-
-
 def _stylize_bold_red(text: Text) -> None:
     text.stylize("bold red")
-
-
-def _clear_text(text: Text) -> None:
-    text.plain = ""
-
-
-def test_null_highlighter_instance_patch_render_render_lines_print_table_panel() -> (
-    None
-):
-    """Instance-patched NullHighlighter.highlight is honored across render, render_lines, print, Table, and Panel."""
-    # 1. Text-mutating instance patch on NullHighlighter
-    nh_mut = NullHighlighter()
-    setattr(nh_mut, "highlight", _append_bang)
-    con_mut = _make_hl_console(nh_mut, width=20)
-    opts_mut = con_mut.options.update(width=20, height=None)
-
-    assert [seg.text for seg in con_mut.render("hi", opts_mut)] == ["hi!", "\n"]
-    assert con_mut.render_lines("hi", opts_mut, pad=False) == [[Segment("hi!", None)]]
-    assert con_mut.render_lines("hi", opts_mut, pad=True) == [
-        [Segment("hi!", None), Segment(" " * 17, None)]
-    ]
-
-    # Console.print direct string & Group("hi")
-    buf = io.StringIO()
-    con_print = Console(
-        file=buf,
-        width=20,
-        height=25,
-        force_terminal=True,
-        legacy_windows=False,
-        color_system="truecolor",
-        highlight=True,
-        highlighter=nh_mut,
-        _environ={},
-    )
-    con_print.print("hi", end="")
-    assert buf.getvalue() == "hi!"
-    buf.seek(0)
-    buf.truncate(0)
-    con_print.print(Group("hi"), end="")
-    assert buf.getvalue() == "hi!\n"
-
-    # Table with highlight=True (both table-level and column-level)
-    table = Table(box=_make_local_square_box(), show_header=False, highlight=True)
-    table.add_column(width=6, highlight=True)
-    table.add_row("hi")
-    table_lines = [
-        "".join(seg.text for seg in line)
-        for line in con_mut.render_lines(table, opts_mut, pad=False)
-    ]
-    assert any("hi!" in line for line in table_lines), table_lines
-
-    # Panel with highlight=True
-    panel = Panel("hi", box=_make_local_square_box(), highlight=True)
-    panel_lines = [
-        "".join(seg.text for seg in line)
-        for line in con_mut.render_lines(panel, opts_mut, pad=False)
-    ]
-    assert any("hi!" in line for line in panel_lines), panel_lines
-
-    # 2. Stylizing instance patch on NullHighlighter
-    nh_style = NullHighlighter()
-    setattr(nh_style, "highlight", _stylize_bold_red)
-    con_style = _make_hl_console(nh_style, width=20)
-    opts_style = con_style.options.update(width=20, height=None)
-    bold_red = Style.parse("bold red")
-
-    rendered_segs = list(con_style.render("hello world", opts_style))
-    assert rendered_segs == [Segment("hello world", bold_red), Segment("\n")]
-    assert con_style.render_lines("hello world", opts_style, pad=False) == [
-        [Segment("hello world", bold_red)]
-    ]
-
-    # Panel & Table preserve stylized segments too
-    panel_style = Panel("hello", box=_make_local_square_box(), highlight=True)
-    panel_style_segs = [
-        seg
-        for line in con_style.render_lines(panel_style, opts_style, pad=False)
-        for seg in line
-    ]
-    assert Segment("hello", bold_red) in panel_style_segs
-
-    table_style = Table(box=_make_local_square_box(), show_header=False, highlight=True)
-    table_style.add_column(highlight=True)
-    table_style.add_row("hello")
-    table_style_segs = [
-        seg
-        for line in con_style.render_lines(table_style, opts_style, pad=False)
-        for seg in line
-    ]
-    assert Segment("hello", bold_red) in table_style_segs
-
-    # 3. Bound MethodType, wide CJK/emoji suffix, and text-clearing overrides
-    def _bound_append(self: Highlighter, text: Text) -> None:
-        text.append(" 中文🚀")
-
-    nh_bound = NullHighlighter()
-    setattr(nh_bound, "highlight", types.MethodType(_bound_append, nh_bound))
-    con_bound = _make_hl_console(nh_bound, width=20)
-    assert [seg.text for seg in con_bound.render("hi")] == ["hi 中文🚀", "\n"]
-    assert con_bound.render_lines("hi", pad=False) == [[Segment("hi 中文🚀", None)]]
-
-    nh_clear = NullHighlighter()
-    setattr(nh_clear, "highlight", _clear_text)
-    con_clear = _make_hl_console(nh_clear, width=20)
-    assert [seg.text for seg in con_clear.render("hi")] == ["", "\n"]
-    assert con_clear.render_lines("hi", pad=False) == con_clear.render_lines(
-        Text(""), pad=False
-    )
-
-    # 4. Instance-patching the shared _null_highlighter returned by Console(highlighter=None)
-    con_none_hl = _make_hl_console(None, width=20)
-    assert type(con_none_hl.highlighter) is NullHighlighter
-    try:
-        setattr(con_none_hl.highlighter, "highlight", _append_bang)
-        assert [seg.text for seg in con_none_hl.render("hi")] == ["hi!", "\n"]
-        assert con_none_hl.render_lines("hi", pad=False) == [[Segment("hi!", None)]]
-    finally:
-        delattr(con_none_hl.highlighter, "highlight")
-
-    # 5. Instance __call__ in __dict__ matches Python type-lookup semantics (not invoked)
-    def _unused_instance_call(text: str | Text) -> Text:
-        return Text("SHOULD_NOT_BE_CALLED")
-
-    nh_inst_call = NullHighlighter()
-    setattr(nh_inst_call, "__call__", _unused_instance_call)
-    con_inst_call = _make_hl_console(nh_inst_call, width=20)
-    assert [seg.text for seg in con_inst_call.render("hi")] == ["hi", "\n"]
-    assert con_inst_call.render_lines("hi", pad=False) == [[Segment("hi", None)]]
 
 
 def test_unmodified_null_highlighter_still_takes_ascii_fast_path() -> None:
@@ -1254,21 +1075,7 @@ def test_unmodified_null_highlighter_still_takes_ascii_fast_path() -> None:
     assert fast_n == 2
     assert rstr_n == 0
 
-    # 3. Deleting an instance override restores the fast path (0 render_str calls)
-    setattr(nh, "highlight", _append_bang)
-    assert con_nh._try_render_ascii_line("hello", opts_nh) is None
-    assert con_nh.render_lines("hello", opts_nh, pad=False) == [
-        [Segment("hello!", None)]
-    ]
-    delattr(nh, "highlight")
-    assert con_nh._try_render_ascii_line("hello", opts_nh) == "hello"
-    fast_n, rstr_n, rendered, lines = _run_and_count(con_nh, opts_nh)
-    assert fast_n == 2
-    assert rstr_n == 0
-    assert rendered == [Segment("hello"), Segment("\n")]
-    assert lines == [[Segment("hello", None)]]
-
-    # 4. highlight=False still takes fast path (0 render_str calls) even with a custom highlighter
+    # 3. highlight=False still takes fast path (0 render_str calls) even with a custom highlighter
     class _MutatingHighlighter(Highlighter):
         def highlight(self, text: Text) -> None:
             text.append("!")
