@@ -245,8 +245,6 @@ class Panel(JupyterMixin):
             """
             if not is_owned:
                 text = text.copy()
-            if style:
-                text.stylize_before(style)
             padded_plain = text.plain
             if padded_length is None:
                 padded_length = cell_len(padded_plain)
@@ -382,8 +380,10 @@ class Panel(JupyterMixin):
             if text.style:
                 resolved_style = console.get_style(text.style)
                 if resolved_style:
-                    text.stylize(resolved_style)
+                    text.stylize_before(resolved_style)
                     text.style = ""
+            if style:
+                text.stylize_before(style)
 
             if excess_space:
                 if align == "left":

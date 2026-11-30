@@ -2098,3 +2098,398 @@ def test_panel_ellipsis_no_ghost_space_all_unicode_versions_and_direct_render_pa
                     f"Ghost space in subtitle for version={unicode_version}, "
                     f"sample={sample!r}, align={align}, width={width}: {lines[2]!r}"
                 )
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize(
+    "panel_style,border_style,expected_border_str,expected_base_str,expected_inline_str",
+    [
+        ("none", "none", None, "cyan", "bold red"),
+        ("none", "blue", "blue", "cyan", "bold red"),
+        ("on blue", "none", "on blue", "cyan on blue", "bold red on blue"),
+        ("on blue", "yellow", "yellow on blue", "cyan on blue", "bold red on blue"),
+    ],
+)
+def test_panel_title_and_subtitle_base_style_does_not_override_inline_spans(
+    align: AlignMethod,
+    panel_style: str,
+    border_style: str,
+    expected_border_str: str | None,
+    expected_base_str: str,
+    expected_inline_str: str,
+) -> None:
+    """Base Text.style yields to inline spans while still overriding border_style across aligns and widths."""
+    title = Text.from_markup("[bold red]警告[/] 系统状态 🚀", style="cyan")
+    subtitle = Text.from_markup("[bold red]警告[/] 系统状态 🚀", style="cyan")
+    orig_title_spans = list(title.spans)
+    orig_subtitle_spans = list(subtitle.spans)
+
+    exact_fit_width = cell_len(title.plain) + 6  # padded (+2) + border chrome (+4)
+    expected_base = Style.parse(expected_base_str)
+    expected_inline = Style.parse(expected_inline_str)
+    expected_border = (
+        Style.null()
+        if expected_border_str is None
+        else Style.parse(expected_border_str)
+    )
+
+    for width in (exact_fit_width, exact_fit_width + 10):
+        console = _make_console(width=60)
+        panel = Panel(
+            "正文内容",
+            title=title,
+            title_align=align,
+            subtitle=subtitle,
+            subtitle_align=align,
+            style=panel_style,
+            border_style=border_style,
+            width=width,
+        )
+        rendered_lines = console.render_lines(panel, console.options, pad=False)
+        for line_idx in (0, 2):
+            segs = rendered_lines[line_idx]
+            assert cell_len("".join(seg.text for seg in segs)) == width
+            assert Segment("警告", expected_inline) in segs
+            assert Segment(" 系统状态 🚀 ", expected_base) in segs
+            assert Segment(" ", expected_base) in segs
+            assert segs[0].style == expected_border
+            assert segs[-1].style == expected_border
+
+        # ANSI output for the exact repro never turns bold red into bold cyan
+        ansi_console = _make_console(width=60)
+        ansi_console.print(panel)
+        ansi_output = ansi_console.export_text(styles=True)
+        if panel_style == "none":
+            assert "\x1b[1;31m警告\x1b[0m" in ansi_output
+            assert "\x1b[1;36m警告\x1b[0m" not in ansi_output
+        else:
+            assert "\x1b[1;31;44m警告\x1b[0m" in ansi_output
+            assert "\x1b[1;36;44m警告\x1b[0m" not in ansi_output
+
+    # Caller Text instances must remain unmodified
+    assert title.style == "cyan"
+    assert title.spans == orig_title_spans
+    assert subtitle.style == "cyan"
+    assert subtitle.spans == orig_subtitle_spans
+
+
+def test_panel_title_and_subtitle_base_style_precedence_across_text_builders_and_slow_console() -> (
+    None
+):
+    """from_markup, assemble, stylize, attribute resets, and direct-vs-slow render preserve exact precedence."""
+
+    class _SlowConsole(Console):
+        def render(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+        ) -> Iterable[Segment]:
+            return super().render(renderable, options)
+
+    stylized_title = Text("警告 系统状态 🚀", style="cyan")
+    stylized_title.stylize("bold red", 0, 2)
+    stylized_subtitle = Text("警告 系统状态 🚀", style="cyan")
+    stylized_subtitle.stylize("bold red", 0, 2)
+
+    builders: tuple[tuple[Text, Text], ...] = (
+        (
+            Text.from_markup("[bold red]警告[/] 系统状态 🚀", style="cyan"),
+            Text.from_markup("[bold red]警告[/] 系统状态 🚀", style="cyan"),
+        ),
+        (
+            Text.assemble(("警告", "bold red"), " 系统状态 🚀", style="cyan"),
+            Text.assemble(("警告", "bold red"), " 系统状态 🚀", style="cyan"),
+        ),
+        (stylized_title, stylized_subtitle),
+    )
+
+    fast_console = _make_console(width=60)
+    slow_console = _SlowConsole(
+        file=io.StringIO(),
+        width=60,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    exact_fit_width = cell_len(stylized_title.plain) + 6
+
+    for title_obj, subtitle_obj in builders:
+        for width in (exact_fit_width, exact_fit_width + 8):
+            panel = Panel(
+                "正文内容",
+                title=title_obj,
+                subtitle=subtitle_obj,
+                border_style="blue",
+                width=width,
+            )
+            fast_segs = list(fast_console.render(panel, fast_console.options))
+            slow_segs = list(slow_console.render(panel, slow_console.options))
+            assert fast_segs == slow_segs
+
+            lines = fast_console.render_lines(panel, fast_console.options, pad=False)
+            for line_idx in (0, 2):
+                assert Segment("警告", Style.parse("bold red")) in lines[line_idx]
+                assert Segment(" 系统状态 🚀 ", Style.parse("cyan")) in lines[line_idx]
+
+    # Inline attribute reset ('not bold') overrides base Text.style ('bold cyan') while inheriting border bg
+    reset_title = Text.from_markup("[not bold red]警告[/] 状态", style="bold cyan")
+    reset_subtitle = Text.from_markup("[not bold red]警告[/] 状态", style="bold cyan")
+    reset_panel = Panel(
+        "x",
+        title=reset_title,
+        subtitle=reset_subtitle,
+        style="on black",
+        border_style="underline yellow",
+        width=24,
+    )
+    reset_lines = fast_console.render_lines(
+        reset_panel, fast_console.options, pad=False
+    )
+    expected_reset_inline = Style.parse("not bold underline red on black")
+    expected_reset_base = Style.parse("bold underline cyan on black")
+    for line_idx in (0, 2):
+        assert Segment("警告", expected_reset_inline) in reset_lines[line_idx]
+        assert Segment(" 状态 ", expected_reset_base) in reset_lines[line_idx]
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+def test_panel_truncated_and_unpadded_cjk_emoji_with_base_style_and_inline_spans(
+    align: AlignMethod,
+) -> None:
+    """Truncated (crop/ellipsis) and unpadded narrow CJK/emoji titles keep [border, Text.style, inline] precedence."""
+    console = _make_console(width=40)
+    border_style = Style.parse("yellow on blue")
+    base_style = Style.parse("cyan on blue")
+    inline_style = Style.parse("bold red on blue")
+
+    # 1. Padded crop truncation (width=12 -> available=8: " 警告系 ")
+    crop_title = Text.from_markup("[bold red]警告[/]系统状态🚀", style="cyan")
+    crop_subtitle = Text.from_markup("[bold red]警告[/]系统状态🚀", style="cyan")
+    crop_lines = console.render_lines(
+        Panel(
+            "x",
+            title=crop_title,
+            title_align=align,
+            subtitle=crop_subtitle,
+            subtitle_align=align,
+            style="on blue",
+            border_style="yellow",
+            width=12,
+        ),
+        console.options,
+        pad=False,
+    )
+    for line_idx, left_corner, right_corner in ((0, "╭", "╮"), (2, "╰", "╯")):
+        assert crop_lines[line_idx] == [
+            Segment(f"{left_corner}─", border_style),
+            Segment(" ", base_style),
+            Segment("警告", inline_style),
+            Segment("系 ", base_style),
+            Segment(f"─{right_corner}", border_style),
+        ]
+
+    # 2. Ellipsis with synthetic space stripping (width=15, excess_space=1)
+    ell_title = Text.assemble(
+        ("已切换至", "green"),
+        ("👍🏽", "red"),
+        ("节点", "blue"),
+        style="cyan",
+        overflow="ellipsis",
+    )
+    ell_subtitle = Text.assemble(
+        ("已切换至", "green"),
+        ("👍🏽", "red"),
+        ("节点", "blue"),
+        style="cyan",
+        overflow="ellipsis",
+    )
+    ell_lines = console.render_lines(
+        Panel(
+            "x",
+            title=ell_title,
+            title_align=align,
+            subtitle=ell_subtitle,
+            subtitle_align=align,
+            style="on black",
+            border_style="yellow",
+            width=15,
+        ),
+        console.options,
+        pad=False,
+    )
+    ell_border = Style.parse("yellow on black")
+    ell_base = Style.parse("cyan on black")
+    ell_green = Style.parse("green on black")
+    ell_red = Style.parse("red on black")
+    for line_idx, left_corner, right_corner in ((0, "╭", "╮"), (2, "╰", "╯")):
+        if align == "right":
+            assert ell_lines[line_idx] == [
+                Segment(f"{left_corner}─", ell_border),
+                Segment("─", ell_border),
+                Segment(" ", ell_base),
+                Segment("已切换至", ell_green),
+                Segment("…", ell_red),
+                Segment(f"─{right_corner}", ell_border),
+            ]
+        else:
+            assert ell_lines[line_idx] == [
+                Segment(f"{left_corner}─", ell_border),
+                Segment(" ", ell_base),
+                Segment("已切换至", ell_green),
+                Segment("…", ell_red),
+                Segment("─", ell_border),
+                Segment(f"─{right_corner}", ell_border),
+            ]
+
+    # 3. Narrow unpadded CJK and multi-codepoint emoji (width=6, _unpad_text)
+    for sample, expected_glyph in (
+        ("[bold red]警[/]告", "警"),
+        ("[bold red]👍🏽[/]状态", "👍🏽"),
+    ):
+        unpad_lines = console.render_lines(
+            Panel(
+                "x",
+                title=Text.from_markup(sample, style="cyan"),
+                title_align=align,
+                subtitle=Text.from_markup(sample, style="cyan"),
+                subtitle_align=align,
+                style="on blue",
+                border_style="yellow",
+                width=6,
+            ),
+            console.options,
+            pad=False,
+        )
+        for line_idx, left_corner, right_corner in ((0, "╭", "╮"), (2, "╰", "╯")):
+            assert unpad_lines[line_idx] == [
+                Segment(f"{left_corner}─", border_style),
+                Segment(expected_glyph, inline_style),
+                Segment(f"─{right_corner}", border_style),
+            ]
+
+    # 4. Narrow unpadded ellipsis (width=7 -> "警…": '警' inline, '…' base style)
+    unpad_ell_lines = console.render_lines(
+        Panel(
+            "x",
+            title=Text.from_markup(
+                "[bold red]警[/]告状态", style="cyan", overflow="ellipsis"
+            ),
+            title_align=align,
+            subtitle=Text.from_markup(
+                "[bold red]警[/]告状态", style="cyan", overflow="ellipsis"
+            ),
+            subtitle_align=align,
+            style="on blue",
+            border_style="yellow",
+            width=7,
+        ),
+        console.options,
+        pad=False,
+    )
+    for line_idx, left_corner, right_corner in ((0, "╭", "╮"), (2, "╰", "╯")):
+        assert unpad_ell_lines[line_idx] == [
+            Segment(f"{left_corner}─", border_style),
+            Segment("警", inline_style),
+            Segment("…", base_style),
+            Segment(f"─{right_corner}", border_style),
+        ]
+
+    # 5. Padded multi-codepoint emoji ellipsis (width=8 -> " 👍🏽…")
+    emoji_ell_lines = console.render_lines(
+        Panel(
+            "x",
+            title=Text.from_markup(
+                "[bold red]👍🏽[/]状态", style="cyan", overflow="ellipsis"
+            ),
+            title_align=align,
+            subtitle=Text.from_markup(
+                "[bold red]👍🏽[/]状态", style="cyan", overflow="ellipsis"
+            ),
+            subtitle_align=align,
+            style="on blue",
+            border_style="yellow",
+            width=8,
+        ),
+        console.options,
+        pad=False,
+    )
+    for line_idx, left_corner, right_corner in ((0, "╭", "╮"), (2, "╰", "╯")):
+        assert emoji_ell_lines[line_idx] == [
+            Segment(f"{left_corner}─", border_style),
+            Segment(" ", base_style),
+            Segment("👍🏽", inline_style),
+            Segment("…", base_style),
+            Segment(f"─{right_corner}", border_style),
+        ]
+
+
+def test_panel_title_and_subtitle_inline_links_override_base_style_and_link() -> None:
+    """Inline span links and colors override both border_style and base Text.style (including outer links)."""
+    title = Text.from_markup(
+        "[bold red link=https://inner.example]警告[/] 系统状态 🚀",
+        style="cyan link https://outer.example",
+    )
+    subtitle = Text.from_markup(
+        "[bold green link=https://sub.example]详情[/] 底部状态 🔥",
+        style="magenta link https://outer-sub.example",
+    )
+    console = _make_console(width=60)
+
+    # Normal fit with excess space
+    lines = console.render_lines(
+        Panel(
+            "正文内容",
+            title=title,
+            subtitle=subtitle,
+            border_style="blue",
+            width=36,
+        ),
+        console.options,
+        pad=False,
+    )
+    title_segs = {seg.text: seg.style for seg in lines[0]}
+    assert title_segs["警告"] is not None
+    assert title_segs["警告"].color == Style.parse("red").color
+    assert title_segs["警告"].bold is True
+    assert title_segs["警告"].link == "https://inner.example"
+    assert title_segs[" 系统状态 🚀 "] is not None
+    assert title_segs[" 系统状态 🚀 "].color == Style.parse("cyan").color
+    assert title_segs[" 系统状态 🚀 "].link == "https://outer.example"
+
+    subtitle_segs = {seg.text: seg.style for seg in lines[2]}
+    assert subtitle_segs["详情"] is not None
+    assert subtitle_segs["详情"].color == Style.parse("green").color
+    assert subtitle_segs["详情"].bold is True
+    assert subtitle_segs["详情"].link == "https://sub.example"
+    assert subtitle_segs[" 底部状态 🔥 "] is not None
+    assert subtitle_segs[" 底部状态 🔥 "].color == Style.parse("magenta").color
+    assert subtitle_segs[" 底部状态 🔥 "].link == "https://outer-sub.example"
+
+    # Narrow unpadded width preserves inline link over outer base link
+    narrow_lines = console.render_lines(
+        Panel(
+            "x",
+            title=title,
+            subtitle=subtitle,
+            border_style="blue",
+            width=6,
+        ),
+        console.options,
+        pad=False,
+    )
+    narrow_title_seg = narrow_lines[0][1]
+    assert narrow_title_seg.text == "警"
+    assert narrow_title_seg.style is not None
+    assert narrow_title_seg.style.color == Style.parse("red").color
+    assert narrow_title_seg.style.bold is True
+    assert narrow_title_seg.style.link == "https://inner.example"
+
+    narrow_subtitle_seg = narrow_lines[2][1]
+    assert narrow_subtitle_seg.text == "详"
+    assert narrow_subtitle_seg.style is not None
+    assert narrow_subtitle_seg.style.color == Style.parse("green").color
+    assert narrow_subtitle_seg.style.bold is True
+    assert narrow_subtitle_seg.style.link == "https://sub.example"
