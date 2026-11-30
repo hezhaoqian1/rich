@@ -18,7 +18,13 @@ from rich.cells import (
     set_cell_size,
     split_graphemes,
 )
-from rich.console import Console, ConsoleOptions, RenderResult
+from rich.console import (
+    Console,
+    ConsoleDimensions,
+    ConsoleOptions,
+    RenderableType,
+    RenderResult,
+)
 from rich.control import Control
 from rich.jupyter import (
     JUPYTER_HTML_FORMAT,
@@ -27,6 +33,7 @@ from rich.jupyter import (
     _render_segments,
 )
 from rich.pretty import Pretty, pretty_repr
+from rich.screen import Screen
 from rich.segment import ControlCode, ControlType, Segment, Segments
 from rich.style import Style
 
@@ -1818,3 +1825,243 @@ def test_segment_repr_and_pretty_repr_parameterized_depth_and_subclasses() -> No
     sub_seg = SubSegment("x", Style(bold=True), ())
     assert repr(sub_seg) == "SubSegment('x', Style(bold=True), ())"
     assert pretty_repr(sub_seg) == "SubSegment('x', Style(bold=True), ())"
+
+
+def test_set_shape_crops_height_ascii_cjk_and_emoji() -> None:
+    """Segment.set_shape crops lines to height and adjusts only the retained lines."""
+    pad_style = Style(bgcolor="blue")
+    lines: list[list[Segment]] = [
+        [Segment("a")],
+        [Segment("你好世界")],
+        [Segment("a\u2764\ufe0fb")],
+        [Segment("👩\u200d🔧x")],
+        [Segment("hello world")],
+    ]
+    snapshot = [line[:] for line in lines]
+
+    cropped = Segment.set_shape(lines, width=4, height=2, style=pad_style)
+    assert cropped == [
+        [Segment("a"), Segment("   ", pad_style)],
+        [Segment("你好")],
+    ]
+    assert Segment.get_shape(cropped) == (4, 2)
+    assert lines == snapshot
+
+    # Cropping mid-wide-grapheme on retained lines while dropping trailing lines
+    odd_width = Segment.set_shape(
+        [
+            [Segment("你好")],
+            [Segment("ab\u2764\ufe0fc")],
+            [Segment("👩\u200d🔧")],
+            [Segment("dropped")],
+        ],
+        width=3,
+        height=2,
+    )
+    assert odd_width == [
+        [Segment("你 ")],
+        [Segment("ab ")],
+    ]
+    assert Segment.get_shape(odd_width) == (3, 2)
+
+    # Single-line height crop with new_lines=True adds no blank lines
+    cropped_one = Segment.set_shape(
+        lines, width=3, height=1, style=pad_style, new_lines=True
+    )
+    assert cropped_one == [[Segment("a"), Segment("  ", pad_style)]]
+
+    # height=None keeps all lines and adjusts each to width
+    unchanged_height = Segment.set_shape(lines, width=4, height=None, style=pad_style)
+    assert len(unchanged_height) == 5
+    assert Segment.get_shape(unchanged_height) == (4, 5)
+    assert unchanged_height == [
+        [Segment("a"), Segment("   ", pad_style)],
+        [Segment("你好")],
+        [Segment("a\u2764\ufe0fb")],
+        [Segment("👩\u200d🔧x"), Segment(" ", pad_style)],
+        [Segment("hell")],
+    ]
+
+
+@pytest.mark.parametrize("height", [0, -1, -5])
+@pytest.mark.parametrize("new_lines", [False, True])
+def test_set_shape_zero_and_negative_height_returns_empty(
+    height: int, new_lines: bool
+) -> None:
+    """Explicit height <= 0 returns an empty list rather than keeping lines or slicing from the end."""
+    style = Style(bgcolor="green")
+    lines: list[list[Segment]] = [
+        [Segment("你好")],
+        [Segment("👩\u200d🔧")],
+        [Segment("ascii")],
+        [Control.home().segment, Segment("ctrl")],
+    ]
+    result = Segment.set_shape(
+        lines, width=4, height=height, style=style, new_lines=new_lines
+    )
+    assert result == []
+    assert Segment.get_shape(result) == (0, 0)
+
+    # Empty input with height <= 0 also returns []
+    assert (
+        Segment.set_shape([], width=4, height=height, style=style, new_lines=new_lines)
+        == []
+    )
+
+
+def test_set_shape_padding_style_new_lines_and_zero_width() -> None:
+    """Segment.set_shape handles height padding, new_lines, empty input, and width <= 0 cleanly."""
+    pad_style = Style(color="white", bgcolor="blue")
+
+    # Height padding with new_lines=True and style
+    padded = Segment.set_shape(
+        [[Segment("你")]], width=4, height=3, style=pad_style, new_lines=True
+    )
+    assert padded == [
+        [Segment("你"), Segment("  ", pad_style)],
+        [Segment("    \n", pad_style)],
+        [Segment("    \n", pad_style)],
+    ]
+
+    # Empty input padded to positive height
+    from_empty = Segment.set_shape([], width=3, height=2, style=pad_style)
+    assert from_empty == [
+        [Segment("   ", pad_style)],
+        [Segment("   ", pad_style)],
+    ]
+    assert Segment.get_shape(from_empty) == (3, 2)
+
+    # width=0 with height cropping matches adjust_line_length(..., 0)
+    zero_w_cropped = Segment.set_shape(
+        [[Segment("你好")], [Segment("🚀")], [Segment("abc")]], width=0, height=2
+    )
+    assert zero_w_cropped == [
+        Segment.adjust_line_length([Segment("你好")], 0),
+        Segment.adjust_line_length([Segment("🚀")], 0),
+    ]
+    assert zero_w_cropped == [[Segment("")], [Segment("")]]
+    assert Segment.get_shape(zero_w_cropped) == (0, 2)
+
+    # width=0 with height padding (new_lines=False and new_lines=True)
+    zero_w_padded = Segment.set_shape(
+        [[Segment("你好")]], width=0, height=3, style=pad_style
+    )
+    assert zero_w_padded == [
+        [Segment("")],
+        [Segment("", pad_style)],
+        [Segment("", pad_style)],
+    ]
+    assert Segment.get_shape(zero_w_padded) == (0, 3)
+
+    zero_w_padded_nl = Segment.set_shape(
+        [[Segment("你好")]], width=0, height=3, style=pad_style, new_lines=True
+    )
+    assert zero_w_padded_nl == [
+        [Segment("")],
+        [Segment("\n", pad_style)],
+        [Segment("\n", pad_style)],
+    ]
+
+    assert Segment.set_shape([[Segment("你好")]], width=0, height=0) == []
+
+
+def test_set_shape_control_segments_and_subclass() -> None:
+    """Segment.set_shape preserves controls on retained lines, drops cropped lines, and keeps SubSegment."""
+    home = Control.home().segment
+    empty_ctrl = Segment("ignored", None, ())
+    style = Style(color="yellow")
+
+    lines: list[list[Segment]] = [
+        [home, Segment("你好世界")],
+        [empty_ctrl, Segment("ab")],
+        [home, Segment("dropped")],
+    ]
+    cropped = Segment.set_shape(lines, width=4, height=2, style=style)
+    assert cropped == [
+        [home, Segment("你好")],
+        [empty_ctrl, Segment("ab"), Segment("  ", style)],
+    ]
+    assert cropped[0][0] is home
+    assert cropped[1][0] is empty_ctrl
+    assert Segment.get_shape(cropped) == (4, 2)
+
+    # Control-only lines with height=0 return []
+    assert Segment.set_shape([[home], [empty_ctrl]], width=4, height=0) == []
+
+    # SubSegment preservation across cropping and padding
+    sub_cropped = SubSegment.set_shape(
+        [[SubSegment("你好世界")], [SubSegment("a")], [SubSegment("drop")]],
+        width=4,
+        height=2,
+        style=style,
+    )
+    assert sub_cropped == [
+        [SubSegment("你好")],
+        [SubSegment("a"), SubSegment("   ", style)],
+    ]
+    assert all(type(seg) is SubSegment for line in sub_cropped for seg in line)
+
+    sub_padded = SubSegment.set_shape(
+        [[SubSegment("a")]], width=3, height=2, style=style
+    )
+    assert sub_padded == [
+        [SubSegment("a"), SubSegment("  ", style)],
+        [SubSegment("   ", style)],
+    ]
+    assert all(type(seg) is SubSegment for line in sub_padded for seg in line)
+
+
+def test_screen_crops_excess_height_via_set_shape() -> None:
+    """Screen enforces width x height cropping via Segment.set_shape even when render_lines does not crop."""
+
+    class _UncroppedLinesConsole(Console):
+        def render_lines(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+            *,
+            style: Style | None = None,
+            pad: bool = True,
+            new_lines: bool = False,
+        ) -> list[list[Segment]]:
+            render_options = (options or self.options).update(height=None)
+            return super().render_lines(
+                renderable,
+                render_options,
+                style=style,
+                pad=pad,
+                new_lines=new_lines,
+            )
+
+    content = "你好\n👩\u200d🔧x\nline3\nline4\nline5"
+    screen = Screen(content, style="on blue")
+
+    # Standard Console with CJK/emoji content crops to height=2 and pads/crops width=4
+    std_console = Console(
+        file=io.StringIO(),
+        width=4,
+        height=2,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    std_segments = list(std_console.render(screen, std_console.options))
+    assert "".join(seg.text for seg in std_segments) == "你好\n👩\u200d🔧x "
+
+    # Console subclass whose render_lines ignores options.height relies on Segment.set_shape
+    uncropped_console = _UncroppedLinesConsole(
+        file=io.StringIO(),
+        width=4,
+        height=2,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    cropped_segments = list(uncropped_console.render(screen, uncropped_console.options))
+    assert "".join(seg.text for seg in cropped_segments) == "你好\n👩\u200d🔧x "
+
+    # Screen with height=0 produces no segments even when render_lines returns all lines
+    zero_height_options = uncropped_console.options.copy()
+    zero_height_options.size = ConsoleDimensions(4, 0)
+    zero_segments = list(uncropped_console.render(screen, zero_height_options))
+    assert zero_segments == []

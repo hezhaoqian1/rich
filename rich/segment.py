@@ -418,18 +418,18 @@ class Segment(NamedTuple):
         Returns:
             list[list[Segment]]: New list of lines.
         """
-        _height = height or len(lines)
-
-        blank = (
-            [cls(" " * width + "\n", style)] if new_lines else [cls(" " * width, style)]
-        )
+        _height = len(lines) if height is None else max(0, height)
 
         adjust_line_length = cls.adjust_line_length
-        shaped_lines = lines[:_height]
-        shaped_lines[:] = [
-            adjust_line_length(line, width, style=style) for line in lines
+        shaped_lines = [
+            adjust_line_length(line, width, style=style) for line in lines[:_height]
         ]
         if len(shaped_lines) < _height:
+            blank = (
+                [cls(" " * width + "\n", style)]
+                if new_lines
+                else [cls(" " * width, style)]
+            )
             shaped_lines.extend([blank] * (_height - len(shaped_lines)))
         return shaped_lines
 
