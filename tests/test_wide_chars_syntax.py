@@ -7,6 +7,7 @@ import io
 import pytest
 
 from rich import box
+from rich._unicode_data._versions import VERSIONS
 from rich.cells import cell_len
 from rich.console import Console
 from rich.markdown import Markdown
@@ -305,3 +306,196 @@ def test_syntax_tab_measure_panel_fit_table_dedent_and_edge_options() -> None:
     # 4. Explicit code_width=20 still overrides measured line width (code_width + 1 = 21)
     syn_fixed = Syntax("中\tx", "python", tab_size=4, code_width=20)
     assert syn_fixed.__rich_measure__(console, console.options) == Measurement(0, 21)
+
+
+def _expand_tabs_full_prefix_oracle(line: str, tab_size: int) -> str:
+    """Reference tab expansion measuring the full emitted prefix before each tab."""
+    if tab_size <= 0:
+        return line.replace("\t", "")
+    parts = line.split("\t")
+    expanded = parts[0]
+    for part in parts[1:]:
+        col = cell_len(expanded)
+        expanded += " " * (tab_size - (col % tab_size))
+        expanded += part
+    return expanded
+
+
+@pytest.mark.parametrize(
+    "code,marker,tab_size,expected_line,expected_col",
+    [
+        ("a\t\u200d🔥\tb", "b", 4, "a   \u200d🔥    b", 8),
+        ("\t\u200d🔥\tb", "b", 4, "    \u200d🔥    b", 8),
+        ("a\t\u0301\u200d🔥\tb", "b", 4, "a   \u0301\u200d🔥    b", 8),
+        ("a\t\u200d\u200d🔥\tb", "b", 4, "a   \u200d\u200d🔥  b", 8),
+        ("a\t\u200d\u200d\u200d🔥\tb", "b", 4, "a   \u200d\u200d\u200d🔥    b", 8),
+        ("中文\t\u200d🔥\t测试", "测试", 4, "中文    \u200d🔥    测试", 12),
+        ("a\t\u200d🔥\tb", "b", 1, "a \u200d🔥 b", 3),
+        ("a\t\u200d🔥\tb", "b", 8, "a       \u200d🔥        b", 16),
+        ("\t\u200d🔥\tb", "b", 8, "        \u200d🔥        b", 16),
+        ("中文\t\u200d🔥\t测试", "测试", 8, "中文    \u200d🔥        测试", 16),
+        ("a\t\u200d\u2764\ufe0f\tb", "b", 4, "a   \u200d\u2764\ufe0f    b", 8),
+        ("a\u200d\t\u200d🔥\tb", "b", 4, "a\u200d   \u200d🔥    b", 8),
+        ("a\t\u200d🔥x\tb", "b", 4, "a   \u200d🔥x   b", 8),
+    ],
+)
+def test_syntax_post_tab_zwj_alignment_exact_tab_stops(
+    code: str,
+    marker: str,
+    tab_size: int,
+    expected_line: str,
+    expected_col: int,
+) -> None:
+    """Post-tab ZWJ sequences account for joining onto preceding tab-expanded spaces."""
+    syn = Syntax(code, "text", tab_size=tab_size, background_color="default")
+    assert syn._process_code(code) == (False, f"{expected_line}\n")
+
+    console = _make_console(width=40)
+    assert syn.__rich_measure__(console, console.options) == Measurement(
+        0, cell_len(expected_line)
+    )
+    console.print(syn)
+    lines = console.export_text(styles=False).splitlines()
+    assert lines == [expected_line]
+
+    col_before_marker = cell_len(lines[0].split(marker)[0])
+    assert col_before_marker == expected_col
+    assert col_before_marker % tab_size == 0
+
+    # Default (background-padded) Syntax also aligns the marker to expected_col
+    console_default = _make_console(width=40)
+    console_default.print(Syntax(code, "text", tab_size=tab_size))
+    default_lines = console_default.export_text(styles=False).splitlines()
+    assert [line.rstrip(" ") for line in default_lines] == [expected_line]
+    assert cell_len(default_lines[0]) == 40
+    assert cell_len(default_lines[0].split(marker)[0]) == expected_col
+
+
+@pytest.mark.parametrize("tab_size", [0, -1])
+@pytest.mark.parametrize(
+    "code,expected_line",
+    [
+        ("\t\u200d🔥\tb", "\u200d🔥b"),
+        ("a\t\u200d🔥\tb", "a\u200d🔥b"),
+        ("a\t\u0301\u200d🔥\tb", "a\u0301\u200d🔥b"),
+        ("a\t\u200d\u200d🔥\tb", "a\u200d\u200d🔥b"),
+        ("中文\t\u200d🔥\t测试", "中文\u200d🔥测试"),
+    ],
+)
+def test_syntax_post_tab_zwj_non_positive_tab_size(
+    tab_size: int, code: str, expected_line: str
+) -> None:
+    """Non-positive tab_size strips tabs without emitting spaces before ZWJ chunks."""
+    syn = Syntax(code, "text", tab_size=tab_size, background_color="default")
+    assert syn._process_code(code) == (False, f"{expected_line}\n")
+
+    console = _make_console(width=40)
+    assert syn.__rich_measure__(console, console.options) == Measurement(
+        0, cell_len(expected_line)
+    )
+    console.print(syn)
+    assert console.export_text(styles=False).splitlines() == [expected_line]
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+@pytest.mark.parametrize("tab_size", [0, 1, 4, 8])
+def test_syntax_post_tab_zwj_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    unicode_version: str,
+    tab_size: int,
+) -> None:
+    """Post-tab ZWJ expansion matches full-prefix cell width across all 21 Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    cases = [
+        ("\t\u200d🔥\tb", "b"),
+        ("a\t\u200d🔥\tb", "b"),
+        ("a\t\u0301\u200d🔥\tb", "b"),
+        ("a\t\u200d\u200d🔥\tb", "b"),
+        ("中文\t\u200d🔥\t测试", "测试"),
+        ("\u200d🔥\tb", "b"),
+        ("a\t\u200d\U0001f1fa\U0001f1f8\tb", "b"),
+    ]
+    console = _make_console(width=40)
+    for code, marker in cases:
+        expected_line = _expand_tabs_full_prefix_oracle(code, tab_size)
+        syn = Syntax(code, "text", tab_size=tab_size, background_color="default")
+        assert syn._process_code(code) == (False, f"{expected_line}\n")
+        assert syn.__rich_measure__(console, console.options) == Measurement(
+            0, cell_len(expected_line)
+        )
+
+        render_console = _make_console(width=40)
+        render_console.print(syn)
+        rendered_lines = render_console.export_text(styles=False).splitlines()
+        assert rendered_lines == [expected_line]
+        if tab_size > 0:
+            col_before_marker = cell_len(rendered_lines[0].split(marker)[0])
+            assert col_before_marker > 0
+            assert col_before_marker % tab_size == 0
+
+
+def test_syntax_post_tab_zwj_multiline_and_panel_fit() -> None:
+    """Multi-line ZWJ tabbed code renders aligned tab stops, line numbers, and intact Panel.fit."""
+    multiline_code = (
+        "\t\u200d🔥\tb\n"
+        "a\t\u200d🔥\tb\r\n"
+        "a\t\u0301\u200d🔥\tb\n"
+        "a\t\u200d\u200d🔥\tb\n"
+        "中文\t\u200d🔥\t测试"
+    )
+    expected_lines = [
+        "    \u200d🔥    b",
+        "a   \u200d🔥    b",
+        "a   \u0301\u200d🔥    b",
+        "a   \u200d\u200d🔥  b",
+        "中文    \u200d🔥    测试",
+    ]
+    expected_markers_and_cols = [
+        ("b", 8),
+        ("b", 8),
+        ("b", 8),
+        ("b", 8),
+        ("测试", 12),
+    ]
+
+    syn = Syntax(multiline_code, "text", tab_size=4, background_color="default")
+    console = _make_console(width=40)
+    console.print(syn)
+    lines = console.export_text(styles=False).splitlines()
+    assert lines == expected_lines
+    for line, (marker, expected_col) in zip(lines, expected_markers_and_cols):
+        col_before = cell_len(line.split(marker)[0])
+        assert col_before == expected_col
+        assert col_before % 4 == 0
+
+    # Rendered with line numbers preserves tab-stop alignment on code portion
+    numbered_console = _make_console(width=40)
+    numbered_console.print(
+        Syntax(multiline_code, "text", tab_size=4, line_numbers=True)
+    )
+    numbered_lines = numbered_console.export_text(styles=False).splitlines()
+    assert len(numbered_lines) == 5
+    assert all(cell_len(line) == 40 for line in numbered_lines)
+    for line, expected_line in zip(numbered_lines, expected_lines):
+        assert line.rstrip(" ").endswith(expected_line)
+
+    # Panel.fit measures expanded width accurately (16 cells) and does not crop trailing markers
+    panel_console = _make_console(width=40)
+    panel_console.print(Panel.fit(Syntax(multiline_code, "text", tab_size=4)))
+    panel_lines = panel_console.export_text(styles=False).splitlines()
+    assert len(panel_lines) == 7
+    assert all(cell_len(line) == 20 for line in panel_lines)
+    for body_line, expected_line in zip(panel_lines[1:-1], expected_lines):
+        inner = body_line[2:-2]
+        assert inner.rstrip(" ") == expected_line
+
+    # Multi-line Python comments with post-tab ZWJ align to identical visual columns
+    py_comments = "# a\t\u200d🔥\tb\n# \t\u200d🔥\tb"
+    py_console = _make_console(width=40)
+    py_console.print(
+        Syntax(py_comments, "python", tab_size=4, background_color="default")
+    )
+    py_lines = py_console.export_text(styles=False).splitlines()
+    assert py_lines == ["# a \u200d🔥    b", "#   \u200d🔥    b"]
+    assert cell_len(py_lines[0].split("b")[0]) == 8
+    assert cell_len(py_lines[1].split("b")[0]) == 8

@@ -862,8 +862,13 @@ def _expand_tabs(code: str, tab_size: int) -> str:
         for part_index, part in enumerate(parts):
             if part:
                 expanded.append(part)
-                col += cell_len(part)
             if part_index < last_part:
+                if part:
+                    col += (
+                        cell_len(f" {part}") - 1
+                        if part_index and "\u200d" in part
+                        else cell_len(part)
+                    )
                 spaces = tab_size - (col % tab_size)
                 expanded.append(" " * spaces)
                 col += spaces
