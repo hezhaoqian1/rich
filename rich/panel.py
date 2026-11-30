@@ -10,46 +10,17 @@ from .style import Style, StyleType
 from .text import Span, Text, TextType
 
 
-def _set_text_plain(text: Text, plain: str) -> None:
-    """Replace text.plain with an already-sanitized truncated string and trim spans."""
-    if type(text) is Text:
-        text._text = [plain]
-        old_length = text._length
-        new_length = len(plain)
-        text._length = new_length
-        if old_length > new_length and text._spans:
-            text._trim_spans()
-    else:
-        text.plain = plain
-
-
-def _unpad_text(text: Text, plain: str | None = None) -> Text:
+def _unpad_text(text: Text, plain: str) -> Text:
     """Return a copy of text with one leading and one trailing pad space removed."""
-    new_plain = text.plain[1:-1] if plain is None else plain
-    max_offset = len(new_plain)
+    max_offset = len(plain)
     spans: list[Span] = []
-    source_spans = text._spans if type(text) is Text else text.spans
-    if source_spans and max_offset > 0:
-        for start, end, span_style in source_spans:
+    if max_offset > 0:
+        for start, end, span_style in text.spans:
             new_start = max(0, start - 1)
             new_end = min(max_offset, end - 1)
             if new_start < new_end:
                 spans.append(Span(new_start, new_end, span_style))
-    if type(text) is Text:
-        unpadded = Text(
-            "",
-            style=text.style,
-            justify=None,
-            overflow="crop" if text.overflow == "ignore" else text.overflow,
-            no_wrap=text.no_wrap,
-            end=text.end,
-            tab_size=text.tab_size,
-            spans=spans,
-        )
-        unpadded._text = [new_plain]
-        unpadded._length = max_offset
-        return unpadded
-    unpadded = text.blank_copy(new_plain)
+    unpadded = text.blank_copy(plain)
     unpadded.justify = None
     if unpadded.overflow == "ignore":
         unpadded.overflow = "crop"
@@ -227,7 +198,6 @@ class Panel(JupyterMixin):
             character: str,
             style: Style,
             padded_length: int | None = None,
-            is_owned: bool = True,
         ) -> Text | None:
             """Gets new aligned text.
 
@@ -238,13 +208,11 @@ class Panel(JupyterMixin):
                 character (str): Character for alignment.
                 style (Style): Border style
                 padded_length (int | None, optional): Precomputed cell length of text.plain.
-                is_owned (bool, optional): True if text is a fresh instance safe to mutate.
 
             Returns:
                 Text | None: New text instance, or None if no visible text fits.
             """
-            if not is_owned:
-                text = text.copy()
+            text = text.copy()
             padded_plain = text.plain
             if padded_length is None:
                 padded_length = cell_len(padded_plain)
@@ -273,7 +241,7 @@ class Panel(JupyterMixin):
 
                 if not _has_visible_content(raw_plain, raw_length):
                     # Whitespace-only title/subtitle: crop without fabricating an ellipsis.
-                    _set_text_plain(text, split_text(padded_plain, width)[0])
+                    text.plain = split_text(padded_plain, width)[0]
                     text.overflow = "crop"
                     text.justify = None
                     excess_space = 0
@@ -301,6 +269,16 @@ class Panel(JupyterMixin):
                             padded_prefix, target_width
                         )
 
+                    def fits_literal_ellipsis() -> bool:
+                        return (
+                            is_ellipsis
+                            and "…" in raw_plain
+                            and not _has_visible_content(raw_plain.replace("…", ""))
+                            and _has_visible_content(
+                                split_text(raw_plain, width)[0], width
+                            )
+                        )
+
                     if padded_survives:
                         if (
                             is_ellipsis
@@ -311,10 +289,9 @@ class Panel(JupyterMixin):
                             excess_space = 1
                         else:
                             excess_space = 0
-                        final_plain = (
+                        text.plain = (
                             f"{padded_prefix}…" if is_ellipsis else padded_prefix
                         )
-                        _set_text_plain(text, final_plain)
                         if text.overflow == "ignore":
                             text.overflow = "crop"
                         text.justify = None
@@ -331,19 +308,8 @@ class Panel(JupyterMixin):
                             raw_survives = target_width > 0 and _has_visible_content(
                                 raw_prefix, target_width
                             )
-                            if not raw_survives:
-                                ignore_ellipsis = (
-                                    is_ellipsis
-                                    and "…" in raw_plain
-                                    and not _has_visible_content(
-                                        raw_plain.replace("…", "")
-                                    )
-                                    and _has_visible_content(
-                                        split_text(raw_plain, width)[0], width
-                                    )
-                                )
-                                if not ignore_ellipsis:
-                                    return None
+                            if not raw_survives and not fits_literal_ellipsis():
+                                return None
                             if (
                                 is_ellipsis
                                 and raw_prefix.endswith(" ")
@@ -357,23 +323,10 @@ class Panel(JupyterMixin):
                                 f"{raw_prefix}…" if is_ellipsis else raw_prefix
                             )
                             text = _unpad_text(text, final_plain)
+                    elif not fits_literal_ellipsis():
+                        return None
                     else:
-                        ignore_ellipsis = (
-                            is_ellipsis
-                            and "…" in raw_plain
-                            and not _has_visible_content(raw_plain.replace("…", ""))
-                            and _has_visible_content(
-                                split_text(raw_plain, width)[0], width
-                            )
-                        )
-                        if not ignore_ellipsis:
-                            return None
-                        final_plain = (
-                            f"{padded_prefix}…" if is_ellipsis else padded_prefix
-                        )
-                        _set_text_plain(text, final_plain)
-                        if text.overflow == "ignore":
-                            text.overflow = "crop"
+                        text.plain = f"{padded_prefix}…"
                         text.justify = None
                         excess_space = 0
 
@@ -411,27 +364,6 @@ class Panel(JupyterMixin):
                     )
             return text
 
-        use_direct_text_render = type(console) is Console
-
-        def can_direct_render(aligned: Text, border_char: str) -> bool:
-            if (
-                not use_direct_text_render
-                or type(aligned) is not Text
-                or aligned.style
-                or not aligned.no_wrap
-                or aligned.end
-                or len(border_char) != 1
-                or border_char.isalnum()
-                or border_char in ("#", "*")
-                or (
-                    not (border_char.isascii() and border_char.isprintable())
-                    and not ("\u2500" <= border_char <= "\u257f")
-                )
-            ):
-                return False
-            plain = aligned.plain
-            return "\n" not in plain and "\t" not in plain
-
         title_text = self._title
         subtitle_text = self._subtitle
 
@@ -463,7 +395,6 @@ class Panel(JupyterMixin):
         line_start = Segment(box.mid_left, border_style)
         line_end = Segment(f"{box.mid_right}", border_style)
         new_line = Segment.line()
-        is_exact_panel = type(self) is Panel
         if title_text is None or width <= 4:
             yield Segment(box.get_top([width - 2]), border_style)
         else:
@@ -474,21 +405,17 @@ class Panel(JupyterMixin):
                 box.top,
                 border_style,
                 title_length,
-                is_owned=is_exact_panel,
             )
             if aligned_title is None:
                 yield Segment(box.get_top([width - 2]), border_style)
             else:
                 yield Segment(box.top_left + box.top, border_style)
-                if can_direct_render(aligned_title, box.top):
-                    yield from aligned_title.render(console, end="")
-                else:
-                    yield from console.render(
-                        aligned_title,
-                        child_options.update(
-                            width=width - 4, justify="default", overflow="crop"
-                        ),
-                    )
+                yield from console.render(
+                    aligned_title,
+                    child_options.update(
+                        width=width - 4, justify="default", overflow="crop"
+                    ),
+                )
                 yield Segment(box.top + box.top_right, border_style)
 
         yield new_line
@@ -508,21 +435,17 @@ class Panel(JupyterMixin):
                 box.bottom,
                 border_style,
                 subtitle_length,
-                is_owned=is_exact_panel,
             )
             if aligned_subtitle is None:
                 yield Segment(box.get_bottom([width - 2]), border_style)
             else:
                 yield Segment(box.bottom_left + box.bottom, border_style)
-                if can_direct_render(aligned_subtitle, box.bottom):
-                    yield from aligned_subtitle.render(console, end="")
-                else:
-                    yield from console.render(
-                        aligned_subtitle,
-                        child_options.update(
-                            width=width - 4, justify="default", overflow="crop"
-                        ),
-                    )
+                yield from console.render(
+                    aligned_subtitle,
+                    child_options.update(
+                        width=width - 4, justify="default", overflow="crop"
+                    ),
+                )
                 yield Segment(box.bottom + box.bottom_right, border_style)
 
         yield new_line

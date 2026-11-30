@@ -15,11 +15,9 @@ from rich.cells import cell_len
 from rich.console import (
     Console,
     ConsoleOptions,
-    JustifyMethod,
     OverflowMethod,
     RenderableType,
 )
-from rich.containers import Lines
 from rich.measure import Measurement
 from rich.padding import PaddingDimensions
 from rich.panel import Panel
@@ -1749,45 +1747,6 @@ def test_panel_narrow_unpad_preserves_computed_spans_on_text_subclass() -> None:
     expected_combined = Style.parse("yellow") + Style.parse("bold magenta")
     assert styled_lines[0][1] == Segment("中", expected_combined)
     assert styled_lines[2][1] == Segment("副", expected_combined)
-
-
-def test_panel_direct_render_fast_path_skips_text_wrap_when_unmodified(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Unmodified Panel + Console + Text takes the direct render fast path with zero Text.wrap calls."""
-    orig_wrap = Text.wrap
-    wrap_calls: list[str] = []
-
-    def _spy_wrap(
-        self: Text,
-        console: Console,
-        width: int,
-        *,
-        justify: JustifyMethod | None = None,
-        overflow: OverflowMethod | None = None,
-        tab_size: int = 8,
-        no_wrap: bool | None = None,
-    ) -> Lines:
-        wrap_calls.append(self.plain)
-        return orig_wrap(
-            self,
-            console,
-            width,
-            justify=justify,
-            overflow=overflow,
-            tab_size=tab_size,
-            no_wrap=no_wrap,
-        )
-
-    monkeypatch.setattr(Text, "wrap", _spy_wrap)
-    console = _make_console(width=40)
-    panel = Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
-    console.print(panel)
-
-    lines = console.export_text(styles=False).splitlines()
-    assert lines[0] == "┌─中─┐"
-    assert lines[2] == "└─副─┘"
-    assert wrap_calls == []
 
 
 @pytest.mark.parametrize(
