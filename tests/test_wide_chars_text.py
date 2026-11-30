@@ -14,7 +14,7 @@ from rich import box
 from rich._unicode_data._versions import VERSIONS as UNICODE_VERSIONS
 from rich._wrap import divide_line
 from rich.align import AlignMethod
-from rich.cells import cell_len
+from rich.cells import cell_len, split_graphemes
 from rich.console import Console, JustifyMethod, OverflowMethod
 from rich.highlighter import ISO8601Highlighter, NullHighlighter, ReprHighlighter
 from rich.measure import Measurement
@@ -2058,3 +2058,359 @@ def test_text_align_styled_spans_edge_cases_and_unicode_version(
     t_v17_right.align("right", 7, character="🚀")
     assert t_v17_right.plain == " 🚀中文"
     assert cell_len(t_v17_right.plain, "17.0.0") == 7
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _render_raw_ansi_lines(renderable: object, width: int = 80) -> list[str]:
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        width=width,
+        height=40,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    console.print(renderable)
+    return buffer.getvalue().splitlines()
+
+
+def _assert_no_mid_grapheme_ansi_line(
+    raw_line: str, unicode_version: str = "auto"
+) -> None:
+    plain = _ANSI_ESCAPE_RE.sub("", raw_line)
+    graphemes, _ = split_graphemes(plain, unicode_version)
+    boundaries: set[int] = {0, len(plain)}
+    for g_start, g_end, _ in graphemes:
+        boundaries.add(g_start)
+        boundaries.add(g_end)
+    plain_offset = 0
+    cursor = 0
+    for match in _ANSI_ESCAPE_RE.finditer(raw_line):
+        plain_offset += match.start() - cursor
+        assert plain_offset in boundaries, (
+            f"ANSI escape {match.group(0)!r} split grapheme at offset {plain_offset} "
+            f"in {plain!r} (raw={raw_line!r})"
+        )
+        cursor = match.end()
+
+
+def test_highlight_keycap_and_zwj_panel_fit_alignment_and_no_truncation() -> None:
+    """highlight_regex and highlight_words never split keycap/ZWJ graphemes or corrupt Panel.fit."""
+    # Bug 1: keycap 1️⃣ with highlight_regex(r"\d+") and highlight_words(["1"])
+    keycap_plain = "步骤 1\ufe0f\u20e3 完成"
+    baseline_keycap = [
+        _ANSI_ESCAPE_RE.sub("", line)
+        for line in _render_raw_ansi_lines(
+            Panel.fit(Text(keycap_plain), box=box.SQUARE), width=40
+        )
+    ]
+    expected_kc_width = cell_len(baseline_keycap[0])
+    assert [cell_len(line) for line in baseline_keycap] == [expected_kc_width] * 3
+
+    t_kc_regex = Text(keycap_plain)
+    assert t_kc_regex.highlight_regex(r"\d+", "cyan") == 0
+    assert t_kc_regex.spans == []
+
+    t_kc_words = Text(keycap_plain)
+    assert t_kc_words.highlight_words(["1"], "cyan") == 0
+    assert t_kc_words.spans == []
+
+    for candidate in (t_kc_regex, t_kc_words):
+        raw_lines = _render_raw_ansi_lines(
+            Panel.fit(candidate, box=box.SQUARE), width=40
+        )
+        plain_lines = [_ANSI_ESCAPE_RE.sub("", line) for line in raw_lines]
+        assert len(raw_lines) == 3
+        assert plain_lines == baseline_keycap
+        assert [cell_len(line) for line in plain_lines] == [expected_kc_width] * 3
+        assert "1\ufe0f\u20e3" in raw_lines[1]
+        for raw_line in raw_lines:
+            _assert_no_mid_grapheme_ansi_line(raw_line)
+
+    # Bug 2: ZWJ 👩‍🔧 with highlight_words(["👩"]) / highlight_regex("👩") keeps trailing "师" intact
+    zwj_plain = "团队 👩\u200d🔧 工程师"
+    baseline_zwj = [
+        _ANSI_ESCAPE_RE.sub("", line)
+        for line in _render_raw_ansi_lines(
+            Panel.fit(Text(zwj_plain), box=box.SQUARE), width=40
+        )
+    ]
+    expected_zwj_width = cell_len(baseline_zwj[0])
+    assert [cell_len(line) for line in baseline_zwj] == [expected_zwj_width] * 3
+
+    t_zwj_words = Text(zwj_plain)
+    assert t_zwj_words.highlight_words(["👩"], "bold") == 0
+    assert t_zwj_words.spans == []
+
+    t_zwj_regex = Text(zwj_plain)
+    assert t_zwj_regex.highlight_regex("👩", "bold") == 0
+    assert t_zwj_regex.spans == []
+
+    for candidate in (t_zwj_words, t_zwj_regex):
+        raw_lines = _render_raw_ansi_lines(
+            Panel.fit(candidate, box=box.SQUARE), width=40
+        )
+        plain_lines = [_ANSI_ESCAPE_RE.sub("", line) for line in raw_lines]
+        assert len(raw_lines) == 3
+        assert plain_lines == baseline_zwj
+        assert "工程师" in plain_lines[1]
+        assert "👩\u200d🔧" in raw_lines[1]
+        assert [cell_len(line) for line in plain_lines] == [expected_zwj_width] * 3
+        for raw_line in raw_lines:
+            _assert_no_mid_grapheme_ansi_line(raw_line)
+
+
+@pytest.mark.parametrize(
+    "sample,partial,whole",
+    [
+        ("步骤 1\ufe0f\u20e3 完成", "1", "1\ufe0f\u20e3"),
+        ("步骤 1\u20e3 完成", "1", "1\u20e3"),
+        ("团队 👩\u200d🔧 工程师", "👩", "👩\u200d🔧"),
+        ("团队 👩\u200d🔧 工程师", "🔧", "👩\u200d🔧"),
+        ("天气 ☀\ufe0f 晴朗", "☀", "☀\ufe0f"),
+        ("喜欢 ❤\ufe0f 你", "❤", "❤\ufe0f"),
+        ("指示 ☝\U0001f3fd 方向", "☝", "☝\U0001f3fd"),
+        ("点赞 👍\U0001f3fd 完成", "👍", "👍\U0001f3fd"),
+        ("国旗 🇨🇳 欢迎", "🇨", "🇨🇳"),
+        ("国旗 🇨🇳 欢迎", "🇳", "🇨🇳"),
+        (
+            "旗帜 🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f 好",
+            "🏴",
+            "🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",
+        ),
+    ],
+)
+def test_highlight_regex_and_words_protect_all_emoji_grapheme_categories(
+    sample: str, partial: str, whole: str
+) -> None:
+    """Partial mid-grapheme matches are skipped while whole-grapheme matches succeed cleanly."""
+    whole_start = sample.index(whole)
+    whole_end = whole_start + len(whole)
+
+    # Partial matches must be rejected by both highlight_regex and highlight_words
+    t_partial_regex = Text(sample)
+    assert t_partial_regex.highlight_regex(re.escape(partial), "cyan") == 0
+    assert t_partial_regex.spans == []
+
+    t_partial_words = Text(sample)
+    assert t_partial_words.highlight_words([partial], "cyan") == 0
+    assert t_partial_words.spans == []
+
+    # Whole-grapheme matches must succeed and render with aligned borders and 0 splits
+    t_whole_regex = Text(sample)
+    assert t_whole_regex.highlight_regex(re.escape(whole), "cyan") == 1
+    assert t_whole_regex.spans == [Span(whole_start, whole_end, "cyan")]
+
+    t_whole_words = Text(sample)
+    assert t_whole_words.highlight_words([whole], "cyan") == 1
+    assert t_whole_words.spans == [Span(whole_start, whole_end, "cyan")]
+
+    baseline_width = cell_len(sample) + 4
+    for candidate in (t_whole_regex, t_whole_words):
+        raw_lines = _render_raw_ansi_lines(
+            Panel.fit(candidate, box=box.SQUARE), width=60
+        )
+        plain_lines = [_ANSI_ESCAPE_RE.sub("", line) for line in raw_lines]
+        assert len(raw_lines) == 3
+        assert [cell_len(line) for line in plain_lines] == [baseline_width] * 3
+        assert whole in raw_lines[1]
+        for raw_line in raw_lines:
+            _assert_no_mid_grapheme_ansi_line(raw_line)
+
+
+def test_highlight_mixed_protected_and_standalone_matches() -> None:
+    """Mid-grapheme matches are skipped while standalone and adjacent whole graphemes still match."""
+    sample = "步骤 1\ufe0f\u20e3 和 1"
+    t_regex = Text(sample)
+    assert t_regex.highlight_regex(r"\d+", "cyan") == 1
+    assert t_regex.spans == [Span(9, 10, "cyan")]
+
+    t_words = Text(sample)
+    assert t_words.highlight_words(["1"], "cyan") == 1
+    assert t_words.spans == [Span(9, 10, "cyan")]
+
+    # Case-insensitive highlight_words skips mid-grapheme "A" in ZWJ and highlights standalone "a"
+    t_ci = Text("A\u200d🔥 a")
+    assert t_ci.highlight_words(["a"], "bold", case_sensitive=False) == 1
+    assert t_ci.spans == [Span(4, 5, "bold")]
+
+    # Whole grapheme directly adjacent to CJK (no ASCII space separator) still matches cleanly
+    t_adj = Text("步骤1\ufe0f\u20e3完成")
+    assert t_adj.highlight_words(["1\ufe0f\u20e3"], "cyan") == 1
+    assert t_adj.spans == [Span(2, 5, "cyan")]
+
+    t_adj_regex = Text("步骤1\ufe0f\u20e3完成")
+    assert t_adj_regex.highlight_regex(r"1\ufe0f\u20e3", "cyan") == 1
+    assert t_adj_regex.spans == [Span(2, 5, "cyan")]
+
+
+def test_highlight_regex_callable_style_named_groups_and_count_semantics() -> None:
+    """Callable style, named groups, style=None, and duck regexes preserve exact count semantics."""
+    # 1. Callable style is NOT called on skipped mid-grapheme match, IS called on valid match
+    #    and preserves count += 1 even when returning None.
+    seen: list[str] = []
+
+    def return_none(matched: str) -> Style | None:
+        seen.append(matched)
+        return None
+
+    t_call = Text("步骤 1\ufe0f\u20e3 和 1")
+    assert t_call.highlight_regex(r"\d+", return_none) == 1
+    assert seen == ["1"]
+    assert t_call.spans == []
+
+    seen.clear()
+    t_call_skip_all = Text("步骤 1\ufe0f\u20e3 完成")
+    assert t_call_skip_all.highlight_regex(r"\d+", return_none) == 0
+    assert seen == []
+    assert t_call_skip_all.spans == []
+
+    # 2. Named-group partial survival matching ReprHighlighter: x=1️⃣ keeps attrib_name, drops attrib_value
+    t_named = Text("x=1\ufe0f\u20e3")
+    assert (
+        t_named.highlight_regex(
+            r"(?P<attrib_name>x)=(?P<attrib_value>\d+)", style_prefix="repr."
+        )
+        == 1
+    )
+    assert t_named.spans == [Span(0, 1, "repr.attrib_name")]
+
+    # 3. Named-group where every group splits protected grapheme -> count == 0, spans == []
+    t_named_all_split = Text("步骤 1\ufe0f\u20e3 完成")
+    assert t_named_all_split.highlight_regex(r"(?P<num>\d+)") == 0
+    assert t_named_all_split.spans == []
+
+    # 4. Whole-match callable + named groups: whole match splits (callable skipped), valid group survives
+    seen.clear()
+    t_mixed_call = Text("x=1\ufe0f\u20e3")
+    assert (
+        t_mixed_call.highlight_regex(
+            r"(?P<attrib_name>x)=(?P<attrib_value>\d+)", style=return_none
+        )
+        == 1
+    )
+    assert seen == []
+    assert t_mixed_call.spans == [Span(0, 1, "attrib_name")]
+
+    # 5. style=None with no named groups skips mid-grapheme match and counts standalone match
+    t_none_style = Text("步骤 1\ufe0f\u20e3 和 1")
+    assert t_none_style.highlight_regex(r"\d+", style=None) == 1
+    assert t_none_style.spans == []
+
+    # 6. Unhashable duck-typed regex (groupdict() path) protects mid-grapheme groups
+    duck = _UnhashableDuckRegex(r"(?P<attrib_name>x)=(?P<attrib_value>\d+)")
+    t_duck = Text("x=1\ufe0f\u20e3")
+    assert (
+        t_duck.highlight_regex(cast("re.Pattern[str]", duck), style_prefix="repr.") == 1
+    )
+    assert t_duck.spans == [Span(0, 1, "repr.attrib_name")]
+
+
+def test_highlight_regex_and_words_unicode_version_nfd_and_lazy_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dynamic UNICODE_VERSION, NFD/ASCII/CJK invariance, and lazy O(1) fast path all hold."""
+    # 1. Dynamic UNICODE_VERSION: RI flags ("17.0.0" merges pair vs "5.2.0" splits pair)
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    t_ri_17_words = Text("🇨🇳")
+    assert t_ri_17_words.highlight_words(["🇨"], "cyan") == 0
+    assert t_ri_17_words.spans == []
+    t_ri_17_regex = Text("🇨🇳")
+    assert t_ri_17_regex.highlight_regex("🇨", "cyan") == 0
+    assert t_ri_17_regex.spans == []
+    t_ri_17_whole = Text("🇨🇳")
+    assert t_ri_17_whole.highlight_words(["🇨🇳"], "cyan") == 1
+    assert t_ri_17_whole.spans == [Span(0, 2, "cyan")]
+
+    monkeypatch.setenv("UNICODE_VERSION", "5.2.0")
+    t_ri_52_words = Text("🇨🇳")
+    assert t_ri_52_words.highlight_words(["🇨"], "cyan") == 1
+    assert t_ri_52_words.spans == [Span(0, 1, "cyan")]
+    t_ri_52_regex = Text("🇨🇳")
+    assert t_ri_52_regex.highlight_regex("🇨", "cyan") == 1
+    assert t_ri_52_regex.spans == [Span(0, 1, "cyan")]
+
+    # 2. Dynamic UNICODE_VERSION: skin-tone (7.0.0 unmerged vs 8.0.0 width-1 merged vs 9.0.0 width-2 merged) & VS16
+    monkeypatch.setenv("UNICODE_VERSION", "7.0.0")
+    t_skin_7 = Text("☝\U0001f3fd")
+    assert t_skin_7.highlight_words(["☝"], "cyan") == 1
+    assert t_skin_7.spans == [Span(0, 1, "cyan")]
+
+    for version, expected_skin_w in (("8.0.0", 1), ("9.0.0", 2)):
+        monkeypatch.setenv("UNICODE_VERSION", version)
+        for sample, partial in (
+            ("☝\U0001f3fd", "☝"),
+            ("👍\U0001f3fd", "👍"),
+            ("☀\ufe0f", "☀"),
+        ):
+            tw = Text(sample)
+            assert tw.highlight_words([partial], "cyan") == 0
+            assert tw.spans == []
+            tr = Text(sample)
+            assert tr.highlight_regex(re.escape(partial), "cyan") == 0
+            assert tr.spans == []
+            t_whole = Text(sample)
+            assert t_whole.highlight_words([sample], "cyan") == 1
+            assert t_whole.spans == [Span(0, len(sample), "cyan")]
+            raw_lines = _render_raw_ansi_lines(
+                Panel.fit(t_whole, box=box.SQUARE), width=40
+            )
+            plain_lines = [_ANSI_ESCAPE_RE.sub("", line) for line in raw_lines]
+            expected_panel_w = (2 if sample == "☀\ufe0f" else expected_skin_w) + 4
+            assert [cell_len(line, version) for line in plain_lines] == [
+                expected_panel_w
+            ] * 3
+            for raw_line in raw_lines:
+                _assert_no_mid_grapheme_ansi_line(raw_line, unicode_version=version)
+
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+
+    # 3. Ordinary NFD combining marks, pure ASCII, pure CJK, single-codepoint emoji stay invariant
+    t_nfd_regex = Text("cafe\u0301")
+    assert t_nfd_regex.highlight_regex(r"\w+", "cyan") == 1
+    assert t_nfd_regex.spans == [Span(0, 4, "cyan")]
+
+    t_nfd_words = Text("cafe\u0301")
+    assert t_nfd_words.highlight_words(["cafe"], "cyan") == 1
+    assert t_nfd_words.spans == [Span(0, 4, "cyan")]
+
+    t_plain_mix = Text("你好 🚀 hello")
+    assert t_plain_mix.highlight_words(["你好", "🚀", "hello"], "bold") == 3
+    assert t_plain_mix.spans == [
+        Span(0, 2, "bold"),
+        Span(3, 4, "bold"),
+        Span(5, 10, "bold"),
+    ]
+
+    # 4. O(1) lazy fast path: split_graphemes is NOT called for ASCII/CJK/NFD/single-emoji
+    #    or when match boundaries do not touch protected graphemes.
+    calls = 0
+    real_split_graphemes = split_graphemes
+
+    def _counting_split_graphemes(
+        text: str, unicode_version: str = "auto"
+    ) -> tuple[list[tuple[int, int, int]], int]:
+        nonlocal calls
+        calls += 1
+        return real_split_graphemes(text, unicode_version)
+
+    monkeypatch.setattr(rich_text, "split_graphemes", _counting_split_graphemes)
+
+    for fast_sample, pattern, word in (
+        ("hello 123 world", r"\d+", "123"),
+        ("简体中文 456 测试", r"\d+", "456"),
+        ("cafe\u0301 789", r"\w+", "cafe"),
+        ("rocket 🚀 launch", r"🚀", "🚀"),
+        ("hello 1\ufe0f\u20e3 world", r"hello|world", "hello"),
+    ):
+        assert Text(fast_sample).highlight_regex(pattern, "cyan") >= 1
+        assert Text(fast_sample).highlight_words([word], "cyan") >= 1
+    assert calls == 0
+
+    # Touching a protected grapheme boundary invokes split_graphemes lazily and skips the split
+    assert Text("步骤 1\ufe0f\u20e3 完成").highlight_words(["1"], "cyan") == 0
+    assert calls > 0

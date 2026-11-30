@@ -2,14 +2,7 @@ import re
 from abc import ABC, abstractmethod
 from typing import ClassVar, Sequence
 
-from .cells import split_graphemes
-from .text import Span, Text
-
-_LAYOUT_CONTROL_CHARS = frozenset("\n\t\r\x07\x08\x0b\x0c")
-_CONTROL_CHARS_RE = re.compile(r"[\n\t\r\x07\x08\x0b\x0c]+")
-_PROTECTED_GRAPHEME_RE = re.compile(
-    r"[\u200d\u20e3\ufe0e\ufe0f\U0001f1e6-\U0001f1ff\U0001f3fb-\U0001f3ff\U000e0020-\U000e007f]"
-)
+from .text import Span, Text, _remove_mid_grapheme_spans
 
 
 def _combine_regex(*regexes: str) -> str:
@@ -19,91 +12,6 @@ def _combine_regex(*regexes: str) -> str:
         str: New regex with all regexes ORed together.
     """
     return "|".join(regexes)
-
-
-def _may_split_grapheme(plain: str, index: int, plain_len: int) -> bool:
-    """Fast O(1) check whether a span boundary at ``index`` may fall mid-grapheme."""
-    if index <= 0 or index >= plain_len:
-        return False
-    char = plain[index]
-    if " " <= char <= "~":
-        return plain[index - 1] == "\u200d"
-    return (
-        char not in _LAYOUT_CONTROL_CHARS
-        and plain[index - 1] not in _LAYOUT_CONTROL_CHARS
-    )
-
-
-def _add_protected_interior_offsets(
-    interior: set[int], chunk: str, chunk_start: int
-) -> None:
-    """Add interior offsets of protected multi-codepoint graphemes in ``chunk``."""
-    if chunk.isascii() or _PROTECTED_GRAPHEME_RE.search(chunk) is None:
-        return
-    graphemes, _ = split_graphemes(chunk)
-    search_protected = _PROTECTED_GRAPHEME_RE.search
-    for g_start, g_end, _ in graphemes:
-        if g_end - g_start > 1 and search_protected(chunk, g_start, g_end) is not None:
-            interior.update(range(chunk_start + g_start + 1, chunk_start + g_end))
-
-
-def _interior_grapheme_offsets(plain: str) -> set[int]:
-    """Return string indices strictly inside protected multi-codepoint graphemes.
-
-    Only graphemes containing emoji presentation, joining, keycap, skin-tone,
-    Regional Indicator, or tag codepoints are protected; ordinary width-additive
-    combining marks (NFD Latin, Indic, Arabic, Thai, etc.) remain split-safe.
-
-    Layout and stripped control characters (such as newlines, tabs, and
-    carriage returns) are treated as hard boundaries so multiline text is not
-    merged across line breaks.
-    """
-    interior: set[int] = set()
-    chunk_start = 0
-    for match in _CONTROL_CHARS_RE.finditer(plain):
-        chunk_end = match.start()
-        if chunk_end > chunk_start:
-            _add_protected_interior_offsets(
-                interior, plain[chunk_start:chunk_end], chunk_start
-            )
-        chunk_start = match.end()
-    if chunk_start < len(plain):
-        chunk = plain[chunk_start:] if chunk_start else plain
-        _add_protected_interior_offsets(interior, chunk, chunk_start)
-    return interior
-
-
-def _remove_mid_grapheme_spans(text: Text, start_index: int) -> None:
-    """Drop newly added spans whose start or end falls inside a protected grapheme."""
-    spans = text.spans
-    if len(spans) <= start_index:
-        return
-    plain = text.plain
-    if plain.isascii() or _PROTECTED_GRAPHEME_RE.search(plain) is None:
-        return
-    plain_len = len(plain)
-    may_split = _may_split_grapheme
-    interior: set[int] | None = None
-    filtered: list[Span] | None = None
-    for offset in range(start_index, len(spans)):
-        span = spans[offset]
-        if interior is None:
-            if not (
-                may_split(plain, span.start, plain_len)
-                or may_split(plain, span.end, plain_len)
-            ):
-                continue
-            interior = _interior_grapheme_offsets(plain)
-            if not interior:
-                return
-        if span.start in interior or span.end in interior:
-            if filtered is None:
-                filtered = spans[start_index:offset]
-            continue
-        if filtered is not None:
-            filtered.append(span)
-    if filtered is not None:
-        spans[start_index:] = filtered
 
 
 class Highlighter(ABC):
@@ -164,11 +72,9 @@ class RegexHighlighter(Highlighter):
 
         """
 
-        start_index = len(text.spans)
         highlight_regex = text.highlight_regex
         for re_highlight in self.highlights:
             highlight_regex(re_highlight, style_prefix=self.base_style)
-        _remove_mid_grapheme_spans(text, start_index)
 
 
 class ReprHighlighter(RegexHighlighter):

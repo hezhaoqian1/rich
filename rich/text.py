@@ -9,7 +9,12 @@ from ._loop import loop_last
 from ._pick import pick_bool
 from ._wrap import divide_line
 from .align import AlignMethod
-from .cells import cell_len, get_character_cell_size, set_cell_size
+from .cells import (
+    cell_len,
+    get_character_cell_size,
+    set_cell_size,
+    split_graphemes,
+)
 from .containers import Lines
 from .control import strip_control_codes
 from .emoji import EmojiVariant
@@ -26,6 +31,97 @@ DEFAULT_OVERFLOW: "OverflowMethod" = "fold"
 
 
 _re_whitespace = re.compile(r"\s+$")
+
+_LAYOUT_CONTROL_CHARS = frozenset("\n\t\r\x07\x08\x0b\x0c")
+_CONTROL_CHARS_RE = re.compile(r"[\n\t\r\x07\x08\x0b\x0c]+")
+_PROTECTED_GRAPHEME_RE = re.compile(
+    r"[\u200d\u20e3\ufe0e\ufe0f\U0001f1e6-\U0001f1ff\U0001f3fb-\U0001f3ff\U000e0020-\U000e007f]"
+)
+
+
+def _may_split_grapheme(plain: str, index: int, plain_len: int) -> bool:
+    """Fast O(1) check whether a span boundary at ``index`` may fall mid-grapheme."""
+    if index <= 0 or index >= plain_len:
+        return False
+    char = plain[index]
+    if " " <= char <= "~":
+        return plain[index - 1] == "\u200d"
+    return (
+        char not in _LAYOUT_CONTROL_CHARS
+        and plain[index - 1] not in _LAYOUT_CONTROL_CHARS
+    )
+
+
+def _add_protected_interior_offsets(
+    interior: set[int], chunk: str, chunk_start: int
+) -> None:
+    """Add interior offsets of protected multi-codepoint graphemes in ``chunk``."""
+    if chunk.isascii() or _PROTECTED_GRAPHEME_RE.search(chunk) is None:
+        return
+    graphemes, _ = split_graphemes(chunk)
+    search_protected = _PROTECTED_GRAPHEME_RE.search
+    for g_start, g_end, _ in graphemes:
+        if g_end - g_start > 1 and search_protected(chunk, g_start, g_end) is not None:
+            interior.update(range(chunk_start + g_start + 1, chunk_start + g_end))
+
+
+def _interior_grapheme_offsets(plain: str) -> set[int]:
+    """Return string indices strictly inside protected multi-codepoint graphemes.
+
+    Only graphemes containing emoji presentation, joining, keycap, skin-tone,
+    Regional Indicator, or tag codepoints are protected; ordinary width-additive
+    combining marks (NFD Latin, Indic, Arabic, Thai, etc.) remain split-safe.
+
+    Layout and stripped control characters (such as newlines, tabs, and
+    carriage returns) are treated as hard boundaries so multiline text is not
+    merged across line breaks.
+    """
+    interior: set[int] = set()
+    chunk_start = 0
+    for match in _CONTROL_CHARS_RE.finditer(plain):
+        chunk_end = match.start()
+        if chunk_end > chunk_start:
+            _add_protected_interior_offsets(
+                interior, plain[chunk_start:chunk_end], chunk_start
+            )
+        chunk_start = match.end()
+    if chunk_start < len(plain):
+        chunk = plain[chunk_start:] if chunk_start else plain
+        _add_protected_interior_offsets(interior, chunk, chunk_start)
+    return interior
+
+
+def _remove_mid_grapheme_spans(text: "Text", start_index: int) -> None:
+    """Drop newly added spans whose start or end falls inside a protected grapheme."""
+    spans = text.spans
+    if len(spans) <= start_index:
+        return
+    plain = text.plain
+    if plain.isascii() or _PROTECTED_GRAPHEME_RE.search(plain) is None:
+        return
+    plain_len = len(plain)
+    may_split = _may_split_grapheme
+    interior: set[int] | None = None
+    filtered: list[Span] | None = None
+    for offset in range(start_index, len(spans)):
+        span = spans[offset]
+        if interior is None:
+            if not (
+                may_split(plain, span.start, plain_len)
+                or may_split(plain, span.end, plain_len)
+            ):
+                continue
+            interior = _interior_grapheme_offsets(plain)
+            if not interior:
+                return
+        if span.start in interior or span.end in interior:
+            if filtered is None:
+                filtered = spans[start_index:offset]
+            continue
+        if filtered is not None:
+            filtered.append(span)
+    if filtered is not None:
+        spans[start_index:] = filtered
 
 
 @lru_cache(maxsize=256)
@@ -624,25 +720,76 @@ class Text(JupyterMixin):
             )
         else:
             named_groups = None
+
+        if plain.isascii() or _PROTECTED_GRAPHEME_RE.search(plain) is None:
+            for match in re_highlight.finditer(plain):
+                get_span = match.span
+                if style:
+                    start, end = get_span()
+                    match_style = style(plain[start:end]) if callable(style) else style
+                    if match_style is not None and end > start:
+                        append_span(_Span(start, end, match_style))
+
+                count += 1
+                if named_groups:
+                    for group_index, group_style in named_groups:
+                        start, end = get_span(group_index)
+                        if start != -1 and end > start:
+                            append_span(_Span(start, end, group_style))
+                elif named_groups is None:
+                    for name in match.groupdict().keys():
+                        start, end = get_span(name)
+                        if start != -1 and end > start:
+                            append_span(_Span(start, end, f"{style_prefix}{name}"))
+            return count
+
+        plain_len = len(plain)
+        may_split = _may_split_grapheme
+        interior: set[int] | None = None
+
+        def _splits_protected(start: int, end: int) -> bool:
+            nonlocal interior
+            if interior is None:
+                if not (
+                    may_split(plain, start, plain_len)
+                    or may_split(plain, end, plain_len)
+                ):
+                    return False
+                interior = _interior_grapheme_offsets(plain)
+            return bool(interior) and (start in interior or end in interior)
+
         for match in re_highlight.finditer(plain):
             get_span = match.span
+            attempted = False
+            kept = False
             if style:
+                attempted = True
                 start, end = get_span()
-                match_style = style(plain[start:end]) if callable(style) else style
-                if match_style is not None and end > start:
-                    append_span(_Span(start, end, match_style))
+                if not _splits_protected(start, end):
+                    kept = True
+                    match_style = style(plain[start:end]) if callable(style) else style
+                    if match_style is not None and end > start:
+                        append_span(_Span(start, end, match_style))
 
-            count += 1
             if named_groups:
                 for group_index, group_style in named_groups:
                     start, end = get_span(group_index)
                     if start != -1 and end > start:
-                        append_span(_Span(start, end, group_style))
+                        attempted = True
+                        if not _splits_protected(start, end):
+                            kept = True
+                            append_span(_Span(start, end, group_style))
             elif named_groups is None:
                 for name in match.groupdict().keys():
                     start, end = get_span(name)
                     if start != -1 and end > start:
-                        append_span(_Span(start, end, f"{style_prefix}{name}"))
+                        attempted = True
+                        if not _splits_protected(start, end):
+                            kept = True
+                            append_span(_Span(start, end, f"{style_prefix}{name}"))
+
+            if kept or (not attempted and not _splits_protected(*get_span())):
+                count += 1
         return count
 
     def highlight_words(
@@ -666,10 +813,27 @@ class Text(JupyterMixin):
         add_span = self._spans.append
         count = 0
         _Span = Span
-        for match in re.finditer(
-            re_words, self.plain, flags=0 if case_sensitive else re.IGNORECASE
-        ):
+        plain = self.plain
+        flags = 0 if case_sensitive else re.IGNORECASE
+        if plain.isascii() or _PROTECTED_GRAPHEME_RE.search(plain) is None:
+            for match in re.finditer(re_words, plain, flags=flags):
+                start, end = match.span(0)
+                add_span(_Span(start, end, style))
+                count += 1
+            return count
+
+        plain_len = len(plain)
+        may_split = _may_split_grapheme
+        interior: set[int] | None = None
+        for match in re.finditer(re_words, plain, flags=flags):
             start, end = match.span(0)
+            if interior is None:
+                if may_split(plain, start, plain_len) or may_split(
+                    plain, end, plain_len
+                ):
+                    interior = _interior_grapheme_offsets(plain)
+            if interior and (start in interior or end in interior):
+                continue
             add_span(_Span(start, end, style))
             count += 1
         return count

@@ -10,7 +10,7 @@ from typing import ClassVar, Sequence
 
 import pytest
 
-import rich.highlighter as highlighter_module
+import rich.text as text_module
 from rich import box
 from rich._emoji_codes import EMOJI
 from rich.cells import cell_len, split_graphemes
@@ -1242,9 +1242,7 @@ def test_large_json_with_quoted_emoji_skips_split_graphemes(
         calls += 1
         return real_split_graphemes(text, unicode_version)
 
-    monkeypatch.setattr(
-        highlighter_module, "split_graphemes", _counting_split_graphemes
-    )
+    monkeypatch.setattr(text_module, "split_graphemes", _counting_split_graphemes)
 
     data: dict[str, object] = {"badge": "1\ufe0f\u20e3", "zwj": "a\u200d\U0001f525"}
     for i in range(500):
