@@ -203,11 +203,17 @@ def test_rule_zwj_title_wide_chars_preserves_trailing_fill_space() -> None:
     assert rendered_left == "👨‍👩‍👧‍👦 中 \n"
     assert cell_len(rendered_left.rstrip("\n")) == 6
 
-    rendered_center = _render_rule_plain(
+    rendered_center_fallback = _render_rule_plain(
         Rule("👨‍👩‍👧‍👦", characters="中文", align="center"), width=6
     )
-    assert rendered_center == "  👨‍👩‍👧‍👦  \n"
-    assert cell_len(rendered_center.rstrip("\n")) == 6
+    assert rendered_center_fallback == "中文中\n"
+    assert cell_len(rendered_center_fallback.rstrip("\n")) == 6
+
+    rendered_center = _render_rule_plain(
+        Rule("👨‍👩‍👧‍👦", characters="中文", align="center"), width=9
+    )
+    assert rendered_center == "中 👨‍👩‍👧‍👦 中 \n"
+    assert cell_len(rendered_center.rstrip("\n")) == 9
 
     rendered_right = _render_rule_plain(
         Rule("👨‍👩‍👧‍👦 ", characters="─", align="right"), width=8
@@ -316,3 +322,243 @@ def test_rule_exact_width_across_all_unicode_versions(
                     lines = rendered.splitlines()
                     assert len(lines) == 1
                     assert cell_len(lines[0], unicode_version=unicode_version) == width
+
+
+@pytest.mark.parametrize("characters", ["⭐", "✨", "＝", "🔥", "👨‍👩‍👧‍👦"])
+@pytest.mark.parametrize("width", [20, 80])
+def test_rule_wide_characters_exact_single_space_gap_and_symmetric_margins(
+    characters: str, width: int
+) -> None:
+    """Wide-char Rules shift split-glyph padding to the outer left edge, avoiding double spaces before title."""
+    title = "中文标题"  # 8 cells
+
+    center_console = _make_console(width=width)
+    center_console.print(
+        Rule(title, characters=characters, align="center", style="red on blue")
+    )
+    center_line = center_console.export_text(clear=False, styles=False).splitlines()[0]
+    center_styled = center_console.export_text(styles=True)
+    side_count = ((width - 8) // 2 - 1) // 2
+    expected_center = f" {characters * side_count} {title} {characters * side_count} "
+    assert center_line == expected_center
+    assert cell_len(center_line) == width
+    assert f"  {title}" not in center_line
+    assert f"{title}  " not in center_line
+    assert f"\x1b[31;44m {characters * side_count} \x1b[0m" in center_styled
+
+    right_console = _make_console(width=width)
+    right_console.print(
+        Rule(title, characters=characters, align="right", style="red on blue")
+    )
+    right_line = right_console.export_text(clear=False, styles=False).splitlines()[0]
+    right_styled = right_console.export_text(styles=True)
+    right_count = (width - 8 - 1) // 2
+    expected_right = f" {characters * right_count} {title}"
+    assert right_line == expected_right
+    assert cell_len(right_line) == width
+    assert f"  {title}" not in right_line
+    assert f"\x1b[31;44m {characters * right_count}\x1b[0m " in right_styled
+
+    left_line = _render_rule_plain(
+        Rule(title, characters=characters, align="left"), width=width
+    ).rstrip("\n")
+    expected_left = f"{title} {characters * right_count} "
+    assert left_line == expected_left
+    assert cell_len(left_line) == width
+    assert f"{title}  " not in left_line
+
+
+def test_rule_mixed_width_and_space_patterns_preserve_legitimate_spaces() -> None:
+    """Mixed-width patterns shift only synthetic split spaces while preserving legitimate pattern spaces."""
+    # Wide + narrow pattern: split space shifts to outer left edge
+    center_mixed = _render_rule_plain(
+        Rule("中文", characters="⭐-", align="center"), width=14
+    ).rstrip("\n")
+    assert center_mixed == " ⭐- 中文 ⭐- "
+    assert cell_len(center_mixed) == 14
+
+    right_mixed = _render_rule_plain(
+        Rule("中文", characters="⭐-", align="right"), width=9
+    ).rstrip("\n")
+    assert right_mixed == " ⭐- 中文"
+    assert cell_len(right_mixed) == 9
+
+    # Narrow + wide pattern: split space shifts cleanly to outer left edge
+    center_narrow_wide = _render_rule_plain(
+        Rule("A", characters="-⭐", align="center"), width=7
+    ).rstrip("\n")
+    assert center_narrow_wide == " - A - "
+    assert cell_len(center_narrow_wide) == 7
+
+    # Pattern with legitimate trailing space ("⭐ "):
+    # At left_length=3, "⭐ " is an exact prefix -> legitimate trailing space stays
+    right_legit = _render_rule_plain(
+        Rule("中文", characters="⭐ ", align="right"), width=8
+    ).rstrip("\n")
+    assert right_legit == "⭐  中文"
+    assert cell_len(right_legit) == 8
+
+    # At left_length=4, "⭐  " has a synthetic split space -> only the synthetic space shifts left
+    right_split = _render_rule_plain(
+        Rule("中文", characters="⭐ ", align="right"), width=9
+    ).rstrip("\n")
+    assert right_split == " ⭐  中文"
+    assert cell_len(right_split) == 9
+
+    # Leading ZWJ in characters never collapses width during left-shift
+    for align in ("left", "center", "right"):
+        for width in range(1, 16):
+            line = _render_rule_plain(
+                Rule("中文", characters="\u200d🔥", align=align), width=width
+            ).rstrip("\n")
+            assert cell_len(line) == width
+
+
+@pytest.mark.parametrize(
+    "width,expected",
+    [
+        (4, "⭐⭐"),
+        (5, "⭐⭐ "),
+        (6, "⭐⭐⭐"),
+        (7, "⭐ … ⭐"),
+        (8, "⭐  … ⭐"),
+        (9, "⭐ 中… ⭐"),
+        (10, "⭐ 中文 ⭐"),
+        (11, "⭐ 中文 ⭐ "),
+        (12, " ⭐ 中文 ⭐ "),
+    ],
+)
+def test_rule_wide_characters_narrow_center_preserves_both_sides(
+    width: int, expected: str
+) -> None:
+    """Narrow center-aligned wide-char Rules never erase rule glyphs or become lopsided."""
+    line = _render_rule_plain(
+        Rule("中文", characters="⭐", align="center"), width=width
+    ).rstrip("\n")
+    assert line == expected
+    assert cell_len(line) == width
+
+
+@pytest.mark.parametrize(
+    "align,width,expected",
+    [
+        ("left", 3, "⭐ "),
+        ("left", 4, "… ⭐"),
+        ("left", 6, "中… ⭐"),
+        ("left", 7, "中文 ⭐"),
+        ("left", 8, "中文 ⭐ "),
+        ("right", 3, "⭐ "),
+        ("right", 4, "⭐ …"),
+        ("right", 6, "⭐ 中…"),
+        ("right", 7, "⭐ 中文"),
+        ("right", 8, " ⭐ 中文"),
+    ],
+)
+def test_rule_wide_characters_narrow_left_right_preserves_rule_glyphs(
+    align: AlignMethod, width: int, expected: str
+) -> None:
+    """Narrow left/right wide-char Rules fall back cleanly or keep at least one full rule glyph."""
+    line = _render_rule_plain(
+        Rule("中文", characters="⭐", align=align), width=width
+    ).rstrip("\n")
+    assert line == expected
+    assert cell_len(line) == width
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize(
+    "characters,first_glyph",
+    [("⭐", "⭐"), ("🔥", "🔥"), ("⭐-", "⭐"), ("👨‍👩‍👧‍👦", "👨‍👩‍👧‍👦")],
+)
+@pytest.mark.parametrize("title", ["中文", "中文标题", "🚀", "A"])
+@pytest.mark.parametrize("width", range(4, 13))
+def test_rule_wide_characters_narrow_widths_visible_glyph_invariant(
+    align: AlignMethod, characters: str, first_glyph: str, title: str, width: int
+) -> None:
+    """Whenever width > required_space, wide-char Rules show the first glyph on every rule side."""
+    line = _render_rule_plain(
+        Rule(title, characters=characters, align=align), width=width
+    ).rstrip("\n")
+    assert cell_len(line) == width
+    required_space = 6 if align == "center" else 3
+    if width > required_space:
+        if align == "center":
+            assert line.count(first_glyph) >= 2
+        else:
+            assert first_glyph in line
+
+
+def test_rule_wide_characters_dynamic_unicode_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rule adapts first-grapheme required space and split-space shifting dynamically to UNICODE_VERSION."""
+    rule_center = Rule("A", characters="🚀", align="center")
+    rule_right = Rule("中文", characters="🚀", align="right")
+
+    # Unicode 8.0.0: 🚀 is 1 cell -> required_space=4 (center), no split-space shift
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    center_v8 = _render_rule_plain(rule_center, width=5).rstrip("\n")
+    assert center_v8 == "🚀 A 🚀"
+    assert cell_len(center_v8, unicode_version="8.0.0") == 5
+
+    right_v8 = _render_rule_plain(rule_right, width=10).rstrip("\n")
+    assert right_v8 == "🚀🚀🚀🚀🚀 中文"
+    assert cell_len(right_v8, unicode_version="8.0.0") == 10
+
+    # Unicode 17.0.0: 🚀 is 2 cells -> required_space=6 (center), split-space shifts left
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    center_v17_narrow = _render_rule_plain(rule_center, width=5).rstrip("\n")
+    assert center_v17_narrow == "🚀🚀 "
+    assert cell_len(center_v17_narrow, unicode_version="17.0.0") == 5
+
+    center_v17_fit = _render_rule_plain(rule_center, width=7).rstrip("\n")
+    assert center_v17_fit == "🚀 A 🚀"
+    assert cell_len(center_v17_fit, unicode_version="17.0.0") == 7
+
+    right_v17 = _render_rule_plain(rule_right, width=10).rstrip("\n")
+    assert right_v17 == " 🚀🚀 中文"
+    assert cell_len(right_v17, unicode_version="17.0.0") == 10
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_rule_wide_characters_no_double_space_across_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Wide-char Rules keep exact cell width and single-space title gaps across all 21 Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    title = "中文标题"
+    for characters in ("⭐", "🚀", "👨‍👩‍👧‍👦"):
+        for align in ("left", "center", "right"):
+            line = _render_rule_plain(
+                Rule(title, characters=characters, align=align), width=20
+            ).rstrip("\n")
+            assert cell_len(line, unicode_version=unicode_version) == 20
+            assert f"  {title}" not in line
+            assert f"{title}  " not in line
+
+
+@pytest.mark.parametrize(
+    "characters,align,width,expected",
+    [
+        ("─", "center", 4, "────"),
+        ("─", "center", 5, "─ … ─"),
+        ("─", "center", 16, "───── foo ──────"),
+        ("─", "left", 2, "──"),
+        ("─", "left", 3, "… ─"),
+        ("─", "right", 2, "──"),
+        ("─", "right", 3, "─ …"),
+        ("═", "center", 16, "═════ foo ══════"),
+        ("+*", "center", 16, "+*+*+ foo +*+*+*"),
+        (".,", "right", 16, ".,.,.,.,.,., foo"),
+    ],
+)
+def test_rule_single_cell_characters_unchanged(
+    characters: str, align: AlignMethod, width: int, expected: str
+) -> None:
+    """Single-cell fill characters keep identical rendering across alignments and widths."""
+    title = "ABCD" if width <= 5 else "foo"
+    line = _render_rule_plain(
+        Rule(title, characters=characters, align=align), width=width
+    ).rstrip("\n")
+    assert line == expected
+    assert cell_len(line) == width

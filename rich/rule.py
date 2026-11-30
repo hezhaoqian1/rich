@@ -1,10 +1,37 @@
 from .align import AlignMethod
-from .cells import cell_len, set_cell_size
+from .cells import _is_single_cell_widths, cell_len, set_cell_size, split_graphemes
 from .console import Console, ConsoleOptions, RenderResult
 from .jupyter import JupyterMixin
 from .measure import Measurement
 from .style import Style
 from .text import Text
+
+
+def _first_grapheme_width(characters: str) -> int:
+    """Return the cell width of the first visible grapheme in ``characters``."""
+    if _is_single_cell_widths(characters):
+        return 1
+    spans, _ = split_graphemes(characters)
+    for _, _, span_width in spans:
+        if span_width:
+            return span_width
+    return 1
+
+
+def _left_rule_chars(characters: str, chars_len: int, width: int) -> str:
+    """Build a left-side rule fill of ``width`` cells.
+
+    If truncating a repeated multi-cell character introduces a synthetic trailing space
+    at the split boundary, shift that padding space to the outer left edge so the
+    title remains separated by a single space.
+    """
+    left_chars = characters * (width // chars_len + 1)
+    left_plain = set_cell_size(left_chars, width)
+    if left_plain.endswith(" ") and not left_chars.startswith(left_plain):
+        shifted = " " + left_plain[:-1]
+        if "\u200d" not in left_plain or cell_len(shifted) == width:
+            return shifted
+    return left_plain
 
 
 class Rule(JupyterMixin):
@@ -68,7 +95,12 @@ class Rule(JupyterMixin):
         title_text.plain = title_text.plain.replace("\n", " ")
         title_text.expand_tabs()
 
-        required_space = 4 if self.align == "center" else 2
+        first_char_width = _first_grapheme_width(characters)
+        required_space = (
+            (first_char_width + 1) * 2
+            if self.align == "center"
+            else first_char_width + 1
+        )
         truncate_width = max(0, width - required_space)
         if not truncate_width:
             yield self._rule_line(chars_len, width, characters)
@@ -78,12 +110,11 @@ class Rule(JupyterMixin):
         if self.align == "center":
             title_text.truncate(truncate_width, overflow="ellipsis")
             side_width = (width - cell_len(title_text.plain)) // 2
-            left = Text(characters * (side_width // chars_len + 1))
-            left.truncate(side_width - 1)
-            right_length = width - cell_len(left.plain) - cell_len(title_text.plain) - 2
+            left_plain = _left_rule_chars(characters, chars_len, side_width - 1)
+            right_length = width - cell_len(left_plain) - cell_len(title_text.plain) - 2
             right = Text(characters * (right_length // chars_len + 1))
             right.truncate(right_length)
-            rule_text.append(left.plain + " ", self.style)
+            rule_text.append(left_plain + " ", self.style)
             rule_text.append(title_text)
             rule_text.append(" " + right.plain, self.style)
         elif self.align == "left":
@@ -97,9 +128,8 @@ class Rule(JupyterMixin):
         elif self.align == "right":
             title_text.truncate(truncate_width, overflow="ellipsis")
             left_length = width - title_text.cell_len - 1
-            left = Text(characters * (left_length // chars_len + 1))
-            left.truncate(left_length)
-            rule_text.append(left.plain, self.style)
+            left_plain = _left_rule_chars(characters, chars_len, left_length)
+            rule_text.append(left_plain, self.style)
             rule_text.append(" ")
             rule_text.append(title_text)
 
