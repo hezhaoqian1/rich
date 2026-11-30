@@ -9,7 +9,7 @@ from itertools import islice
 from math import ceil
 from os import PathLike
 from time import monotonic
-from types import FrameType, FunctionType, ModuleType, TracebackType
+from types import FrameType, ModuleType, TracebackType
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -28,7 +28,6 @@ from typing import (
 from rich._null_file import NULL_FILE
 
 from . import errors, themes
-from . import highlighter as _highlighter_module
 from ._emoji_replace import _emoji_replace
 from ._export_format import CONSOLE_HTML_FORMAT, CONSOLE_SVG_FORMAT
 from ._fileno import get_fileno
@@ -37,7 +36,7 @@ from .align import Align, AlignMethod
 from .color import ColorSystem, blend_rgb
 from .control import Control
 from .emoji import EmojiVariant
-from .highlighter import Highlighter, NullHighlighter, ReprHighlighter
+from .highlighter import NullHighlighter, ReprHighlighter
 from .markup import render as render_markup
 from .measure import Measurement, measure_renderables
 from .pager import Pager, SystemPager
@@ -266,75 +265,6 @@ RenderableType = ConsoleRenderable | RichCast | str
 RenderResult = Iterable[RenderableType | Segment]
 
 _null_highlighter = NullHighlighter()
-
-
-def _default_highlighter_method(
-    cls: type[object], attr: str, qualname: str
-) -> FunctionType | None:
-    """Return the unmodified method function from rich.highlighter, or None."""
-    fn = cls.__dict__.get(attr)
-    module_file: object = getattr(_highlighter_module, "__file__", None)
-    if (
-        isinstance(fn, FunctionType)
-        and fn.__module__ == _highlighter_module.__name__
-        and fn.__qualname__ == qualname
-        and "__wrapped__" not in fn.__dict__
-        and isinstance(module_file, str)
-        and module_file.endswith(".py")
-        and os.path.normcase(os.path.abspath(fn.__code__.co_filename))
-        == os.path.normcase(os.path.abspath(module_file))
-    ):
-        return fn
-    return None
-
-
-_DEFAULT_HIGHLIGHTER_CALL = _default_highlighter_method(
-    Highlighter, "__call__", "Highlighter.__call__"
-)
-_DEFAULT_HIGHLIGHTER_CALL_CODE = (
-    _DEFAULT_HIGHLIGHTER_CALL.__code__
-    if _DEFAULT_HIGHLIGHTER_CALL is not None
-    else None
-)
-_DEFAULT_NULL_HIGHLIGHT = _default_highlighter_method(
-    NullHighlighter, "highlight", "NullHighlighter.highlight"
-)
-_DEFAULT_NULL_HIGHLIGHT_CODE = (
-    _DEFAULT_NULL_HIGHLIGHT.__code__ if _DEFAULT_NULL_HIGHLIGHT is not None else None
-)
-_DEFAULT_NULL_MRO: tuple[type[object], ...] = (
-    NullHighlighter,
-    Highlighter,
-    ABC,
-    object,
-)
-_NULL_HIGHLIGHTER_DICT = NullHighlighter.__dict__
-_HIGHLIGHTER_DICT = Highlighter.__dict__
-_ABC_DICT = ABC.__dict__
-
-
-def _is_noop_highlighter(highlighter: object) -> bool:
-    """Return True only when highlighter is None or an unmodified NullHighlighter."""
-    if highlighter is None:
-        return True
-    if type(highlighter) is not NullHighlighter:
-        return False
-    default_null_highlight = _DEFAULT_NULL_HIGHLIGHT
-    default_highlighter_call = _DEFAULT_HIGHLIGHTER_CALL
-    if default_null_highlight is None or default_highlighter_call is None:
-        return False
-    return (
-        NullHighlighter.__mro__ == _DEFAULT_NULL_MRO
-        and default_null_highlight.__code__ is _DEFAULT_NULL_HIGHLIGHT_CODE
-        and default_highlighter_call.__code__ is _DEFAULT_HIGHLIGHTER_CALL_CODE
-        and _NULL_HIGHLIGHTER_DICT.get("highlight") is default_null_highlight
-        and "__call__" not in _NULL_HIGHLIGHTER_DICT
-        and "__getattribute__" not in _NULL_HIGHLIGHTER_DICT
-        and _HIGHLIGHTER_DICT.get("__call__") is default_highlighter_call
-        and "__getattribute__" not in _HIGHLIGHTER_DICT
-        and "__getattribute__" not in _ABC_DICT
-        and "highlight" not in highlighter.__dict__
-    )
 
 
 class CaptureError(Exception):
@@ -1363,15 +1293,16 @@ class Console:
         if (
             width >= 1
             and type(self) is Console
-            and _CONSOLE_DICT.get("render_str") is _CONSOLE_RENDER_STR
-            and _CONSOLE_RENDER_STR.__code__ is _CONSOLE_RENDER_STR_CODE
-            and "__getattribute__" not in _CONSOLE_DICT
             and "render_str" not in self.__dict__
             and (
                 not (
                     options.highlight or (options.highlight is None and self._highlight)
                 )
-                or _is_noop_highlighter(self.highlighter)
+                or (
+                    type(highlighter := self.highlighter) is NullHighlighter
+                    and "highlight" not in highlighter.__dict__
+                )
+                or highlighter is None
             )
             and (
                 not (options.markup or (options.markup is None and self._markup))
@@ -1487,9 +1418,6 @@ class Console:
                 type(renderable) is str
                 and render_options.height is None
                 and type(self) is Console
-                and _CONSOLE_DICT.get("render") is _CONSOLE_RENDER
-                and _CONSOLE_RENDER.__code__ is _CONSOLE_RENDER_CODE
-                and "__getattribute__" not in _CONSOLE_DICT
                 and "render" not in self.__dict__
                 and (style is None or (type(style) is Style and not style.link))
                 and (out := self._try_render_ascii_line(renderable, render_options))
@@ -2852,13 +2780,6 @@ class Console:
         )
         with open(path, "w", encoding="utf-8") as write_file:
             write_file.write(svg)
-
-
-_CONSOLE_DICT = Console.__dict__
-_CONSOLE_RENDER = Console.render
-_CONSOLE_RENDER_CODE = _CONSOLE_RENDER.__code__
-_CONSOLE_RENDER_STR = Console.render_str
-_CONSOLE_RENDER_STR_CODE = _CONSOLE_RENDER_STR.__code__
 
 
 if __name__ == "__main__":  # pragma: no cover
