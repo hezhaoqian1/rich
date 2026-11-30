@@ -2669,11 +2669,12 @@ class Console:
                             _class=f"{unique_id}-{class_name}",
                             x=x * char_width,
                             y=y * line_height + char_height,
-                            textLength=char_width * len(text),
+                            textLength=char_width
+                            * (1 if text == "\n" else text_length),
                             clip_path=f"url(#{unique_id}-line-{y})",
                         )
                     )
-                x += cell_len(text)
+                x += text_length
 
         line_offsets = [line_no * line_height + 1.5 for line_no in range(y)]
         lines = "\n".join(f"""<clipPath id="{unique_id}-line-{line_no}">

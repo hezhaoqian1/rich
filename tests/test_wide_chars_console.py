@@ -10,6 +10,7 @@ from typing import Any, Iterable, Literal, Sequence
 
 import pytest
 
+from rich._unicode_data._versions import VERSIONS
 from rich.cells import cell_len
 from rich.color import ColorSystem
 from rich.console import (
@@ -22,8 +23,10 @@ from rich.console import (
 )
 from rich.control import Control
 from rich.highlighter import Highlighter, NullHighlighter
+from rich.panel import Panel
 from rich.segment import ControlCode, ControlType, Segment, Segments
 from rich.style import Style
+from rich.table import Table
 from rich.text import Text
 
 
@@ -1149,3 +1152,132 @@ def test_null_highlighter_subclasses_bypass_fast_path() -> None:
         assert con._try_render_ascii_line("hi", opts) is None
         assert list(con.render("hi", opts)) == expected_render
         assert con.render_lines("hi", opts, pad=False) == expected_lines
+
+
+_SVG_TEXT_RE = re.compile(
+    r'<text[^>]* x="([0-9.]+)" y="([0-9.]+)" textLength="([0-9.]+)"[^>]*>(.*?)</text>',
+    re.DOTALL,
+)
+_SVG_RECT_RE = re.compile(
+    r'<rect fill="[^"]+" x="([0-9.]+)" y="([0-9.]+)" width="([0-9.]+)" height="([0-9.]+)"'
+)
+
+
+def _make_record_console(width: int = 20) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=width,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        record=True,
+        _environ={},
+    )
+
+
+def test_export_svg_cjk_panel_text_length_matches_cell_width_and_background_rect() -> (
+    None
+):
+    """CJK Panel title/body <text textLength> matches cell_len * char_width and background <rect>."""
+    char_width = 12.2  # default char_height=20 * font_aspect_ratio=0.61
+    console = _make_record_console(width=20)
+    console.print(Panel("你好世界", title="中文标题", style="white on blue"))
+    svg = console.export_svg(unique_id="cjk-panel")
+
+    text_tags = _SVG_TEXT_RE.findall(svg)
+    rect_tags = _SVG_RECT_RE.findall(svg)
+
+    title_hits = [
+        (float(x), float(tl), content)
+        for x, _y, tl, content in text_tags
+        if "中文标题" in content
+    ]
+    assert len(title_hits) == 1
+    title_x, title_tl, title_content = title_hits[0]
+    title_plain = title_content.replace("&#160;", " ")
+    assert title_tl == pytest.approx(cell_len(title_plain) * char_width)
+
+    body_hits = [
+        (float(x), float(tl), content)
+        for x, _y, tl, content in text_tags
+        if "你好世界" in content
+    ]
+    assert len(body_hits) == 1
+    body_x, body_tl, body_content = body_hits[0]
+    body_plain = body_content.replace("&#160;", " ")
+    assert body_tl == pytest.approx(cell_len(body_plain) * char_width)
+    # Matching background rect at the exact same x has identical pixel width.
+    assert any(
+        float(rx) == pytest.approx(body_x) and float(rw) == pytest.approx(body_tl)
+        for rx, _ry, rw, _rh in rect_tags
+    )
+    # Body right border starts cleanly at body_x + body_tl (or after padding), never overlapped.
+    assert title_x + title_tl <= 20 * char_width + 1e-6
+
+
+def test_export_svg_fullwidth_punct_zwj_keycap_flag_and_combining_text_length() -> None:
+    """Multi-codepoint emojis, fullwidth punctuation, and combining marks never squash or overflow."""
+    char_width = 12.2
+
+    # 1. Right-justified ZWJ emoji must stay inside terminal_width (not pushed off-screen!).
+    con_zwj = _make_record_console(width=20)
+    con_zwj.print("👨‍👩‍👧‍👦", justify="right")
+    svg_zwj = con_zwj.export_svg(unique_id="zwj-right")
+    zwj_hits = [
+        (float(x), float(tl), content)
+        for x, _y, tl, content in _SVG_TEXT_RE.findall(svg_zwj)
+        if "👨‍👩‍👧‍👦" in content
+    ]
+    assert len(zwj_hits) == 1
+    zwj_x, zwj_tl, zwj_content = zwj_hits[0]
+    zwj_plain = zwj_content.replace("&#160;", " ")
+    assert zwj_tl == pytest.approx(cell_len(zwj_plain) * char_width)
+    assert zwj_x + zwj_tl == pytest.approx(20 * char_width)
+
+    # 2. Table with CJK, full-width punctuation, ZWJ, keycaps, RI flags, and combining marks.
+    con_tbl = _make_record_console(width=60)
+    table = Table(title="状态看板：中文🚀")
+    table.add_column("模块")
+    table.add_column("详情")
+    table.add_row("支付", "你好，世界！1️⃣2️⃣3️⃣ 🏳️‍🌈 🇨🇳 Cafe\u0301")
+    table.add_row("值班", "👨‍👩‍👧‍👦 hi 👍🏿")
+    con_tbl.print(table)
+    svg_tbl = con_tbl.export_svg(unique_id="cjk-table")
+
+    for _x, _y, tl, content in _SVG_TEXT_RE.findall(svg_tbl):
+        plain = content.replace("&#160;", " ")
+        if plain == "\n":
+            assert float(tl) == pytest.approx(char_width)
+        else:
+            assert float(tl) == pytest.approx(cell_len(plain) * char_width)
+
+
+def test_export_svg_zero_width_non_newline_and_unicode_version_consistency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero-width non-newline segments emit textLength=0 and export_svg honors UNICODE_VERSION."""
+    char_width = 12.2
+
+    con_zw = _make_record_console(width=10)
+    con_zw._record_buffer.extend([Segment("\u200b"), Segment("A"), Segment("\n")])
+    svg_zw = con_zw.export_svg(unique_id="zero-width")
+    hits = _SVG_TEXT_RE.findall(svg_zw)
+    zw_entries = [float(tl) for _x, _y, tl, content in hits if content == "\u200b"]
+    nl_entries = [float(tl) for _x, _y, tl, content in hits if content == "\n"]
+    assert zw_entries == [pytest.approx(0.0)]
+    assert nl_entries == [pytest.approx(char_width)]
+
+    for version in (VERSIONS[0], "8.0.0", "9.0.0", VERSIONS[-1]):
+        monkeypatch.setenv("UNICODE_VERSION", version)
+        con_v = _make_record_console(width=12)
+        con_v.print("🚀❤‍🔥中文", style="on green")
+        svg_v = con_v.export_svg(unique_id=f"u-{version}")
+        expected_cells = cell_len("🚀❤‍🔥中文", unicode_version=version)
+        sample_hits = [
+            (float(x), float(tl))
+            for x, _y, tl, content in _SVG_TEXT_RE.findall(svg_v)
+            if "🚀❤‍🔥中文" in content
+        ]
+        assert len(sample_hits) == 1
+        assert sample_hits[0][1] == pytest.approx(expected_cells * char_width)
