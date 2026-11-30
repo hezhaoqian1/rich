@@ -9,9 +9,11 @@ import pytest
 from rich import box
 from rich._unicode_data._versions import VERSIONS
 from rich.cells import cell_len
+from rich.color import Color
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.measure import Measurement
+from rich.padding import PaddingDimensions
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
@@ -303,9 +305,15 @@ def test_syntax_tab_measure_panel_fit_table_dedent_and_edge_options() -> None:
     zero_console.print(syn_zero)
     assert zero_console.export_text(styles=False).splitlines() == ["中x"]
 
-    # 4. Explicit code_width=20 still overrides measured line width (code_width + 1 = 21)
+    # 4. Explicit code_width=20 overrides measured line width without extra gutter cell when line_numbers=False
     syn_fixed = Syntax("中\tx", "python", tab_size=4, code_width=20)
-    assert syn_fixed.__rich_measure__(console, console.options) == Measurement(0, 21)
+    assert syn_fixed.__rich_measure__(console, console.options) == Measurement(0, 20)
+    syn_fixed_numbered = Syntax(
+        "中\tx", "python", tab_size=4, code_width=20, line_numbers=True
+    )
+    assert syn_fixed_numbered.__rich_measure__(console, console.options) == Measurement(
+        3, 24
+    )
 
 
 def _expand_tabs_full_prefix_oracle(line: str, tab_size: int) -> str:
@@ -499,3 +507,309 @@ def test_syntax_post_tab_zwj_multiline_and_panel_fit() -> None:
     assert py_lines == ["# a \u200d🔥    b", "#   \u200d🔥    b"]
     assert cell_len(py_lines[0].split("b")[0]) == 8
     assert cell_len(py_lines[1].split("b")[0]) == 8
+
+
+@pytest.mark.parametrize(
+    "code,lexer_name,tab_size,expected_plain,expected_cols,marker",
+    [
+        (
+            "中文\t状态\n中\t状态\n",
+            "python",
+            4,
+            "中文    状态\n中  状态\n",
+            [8, 4],
+            "状态",
+        ),
+        (
+            "中文\t状态\n中\t状态\n",
+            "python",
+            8,
+            "中文    状态\n中      状态\n",
+            [8, 8],
+            "状态",
+        ),
+        (
+            "👩\u200d🔧\t状态\nab\t状态\n",
+            "python",
+            4,
+            "👩\u200d🔧  状态\nab  状态\n",
+            [4, 4],
+            "状态",
+        ),
+        (
+            "e\u0301\t状态\na\t状态\n",
+            "python",
+            4,
+            "e\u0301   状态\na   状态\n",
+            [4, 4],
+            "状态",
+        ),
+        (
+            "a\t\u200d🔥\tb\n中文\t\u200d🔥\t测试\n",
+            "text",
+            4,
+            "a   \u200d🔥    b\n中文    \u200d🔥    测试\n",
+            [8, 12],
+            None,
+        ),
+        (
+            "中文\t状态\n中\t状态\n",
+            "python",
+            0,
+            "中文状态\n中状态\n",
+            [4, 2],
+            "状态",
+        ),
+        (
+            "中文\t状态\n中\t状态\n",
+            "python",
+            -1,
+            "中文状态\n中状态\n",
+            [4, 2],
+            "状态",
+        ),
+    ],
+    ids=[
+        "cjk_tab4",
+        "cjk_tab8",
+        "zwj_emoji_tab4",
+        "combining_mark_tab4",
+        "post_tab_zwj_tab4",
+        "cjk_tab0",
+        "cjk_tab_neg1",
+    ],
+)
+def test_syntax_highlight_direct_cjk_emoji_zwj_tabs_and_console_parity(
+    code: str,
+    lexer_name: str,
+    tab_size: int,
+    expected_plain: str,
+    expected_cols: list[int],
+    marker: str | None,
+) -> None:
+    """Direct Syntax.highlight() expands tabs by terminal cell width and matches console.print()."""
+    syntax = Syntax(code, lexer_name, tab_size=tab_size, background_color="default")
+    highlighted = syntax.highlight(code)
+    assert highlighted.plain == expected_plain
+    assert "\t" not in highlighted.plain
+
+    highlighted_lines = highlighted.plain.splitlines()
+    if marker is not None:
+        for line, expected_col in zip(highlighted_lines, expected_cols):
+            assert cell_len(line.split(marker)[0]) == expected_col
+    else:
+        assert cell_len(highlighted_lines[0].split("b")[0]) == expected_cols[0]
+        assert cell_len(highlighted_lines[1].split("测试")[0]) == expected_cols[1]
+
+    # Exact parity with full console.print(Syntax(...)) pipeline
+    console = _make_console(width=40)
+    console.print(syntax)
+    rendered_lines = console.export_text(styles=False).splitlines()
+    # Trailing newline in code produces an extra empty trailing line in Syntax rendering
+    assert rendered_lines[: len(highlighted_lines)] == highlighted_lines
+
+
+def test_syntax_highlight_direct_lexer_instance_and_line_range() -> None:
+    """Direct Syntax.highlight() expands tabs cleanly with explicit Lexer instances and line_range."""
+    code = "中文\t状态\n中\t状态\n"
+
+    # Explicit Lexer instance with Pygments default tabsize=0 still honors Syntax.tab_size
+    lexer_instance = Syntax("", "python", tab_size=0).lexer
+    assert lexer_instance is not None
+    syntax_instance = Syntax(code, lexer_instance, tab_size=4)
+    assert syntax_instance.highlight(code).plain == "中文    状态\n中  状态\n"
+
+    # line_range preserves cell-aware tab alignment on selected line
+    syntax_range = Syntax(code, "python", tab_size=4)
+    ranged = syntax_range.highlight(code, line_range=(2, 2))
+    assert ranged.plain == "中文    状态\n中  状态\n"
+    assert "\t" not in ranged.plain
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+@pytest.mark.parametrize("tab_size", [0, 1, 4, 8])
+def test_syntax_highlight_direct_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    unicode_version: str,
+    tab_size: int,
+) -> None:
+    """Direct Syntax.highlight() matches full-prefix cell oracle across all 21 Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    cases = [
+        ("中文\t状态", "状态"),
+        ("中\t状态", "状态"),
+        ("👩\u200d🔧\t状态", "状态"),
+        ("a\t\u200d🔥\tb", "b"),
+        ("中文\t\u200d🔥\t测试", "测试"),
+    ]
+    for code, marker in cases:
+        expected_line = _expand_tabs_full_prefix_oracle(code, tab_size)
+        syntax = Syntax(code, "text", tab_size=tab_size, background_color="default")
+
+        highlighted = syntax.highlight(code)
+        assert highlighted.plain.splitlines() == [expected_line]
+        if tab_size > 0:
+            col_before = cell_len(highlighted.plain.splitlines()[0].split(marker)[0])
+            assert col_before > 0
+            assert col_before % tab_size == 0
+
+        console = _make_console(width=40)
+        console.print(syntax)
+        assert console.export_text(styles=False).splitlines() == [expected_line]
+
+
+@pytest.mark.parametrize(
+    "theme,background_color,expected_bgcolor,legacy_windows,expected_pointer",
+    [
+        ("monokai", None, "#272822", False, "❱ "),
+        ("monokai", "blue", "blue", False, "❱ "),
+        ("ansi_dark", "blue", "blue", False, "❱ "),
+        ("monokai", None, "#272822", True, "> "),
+        ("ansi_dark", None, None, False, "❱ "),
+        ("monokai", "default", None, False, "❱ "),
+    ],
+    ids=[
+        "monokai_default_bg",
+        "monokai_custom_bg",
+        "ansi_dark_custom_bg",
+        "monokai_legacy_windows",
+        "ansi_dark_transparent",
+        "monokai_transparent_override",
+    ],
+)
+def test_syntax_highlight_lines_pointer_preserves_background_style(
+    theme: str,
+    background_color: str | None,
+    expected_bgcolor: str | None,
+    legacy_windows: bool,
+    expected_pointer: str,
+) -> None:
+    """Highlighted line pointer carries Syntax background_style without creating a background hole."""
+    code = 'a = "中文"\nb = "状态"\nc = "完成"\n'
+    console = Console(
+        file=io.StringIO(),
+        width=40,
+        height=20,
+        record=True,
+        force_terminal=True,
+        legacy_windows=legacy_windows,
+        color_system="truecolor",
+        _environ={},
+    )
+    syntax = Syntax(
+        code,
+        "python",
+        theme=theme,
+        background_color=background_color,
+        line_numbers=True,
+        highlight_lines={2},
+        word_wrap=True,
+    )
+    segments = list(console.render(syntax))
+    pointer_segments = [seg for seg in segments if seg.text == expected_pointer]
+    assert len(pointer_segments) == 1
+    pointer_style = pointer_segments[0].style
+    assert pointer_style is not None
+    assert pointer_style.color == Color.parse("red")
+    if expected_bgcolor is None:
+        assert pointer_style.bgcolor is None
+    else:
+        assert pointer_style.bgcolor == Color.parse(expected_bgcolor)
+
+
+@pytest.mark.parametrize("code_width", [0, 10, 20])
+@pytest.mark.parametrize(
+    "padding,horizontal_pad",
+    [(0, 0), ((0, 2), 4), ((1, 3), 6)],
+    ids=["pad0", "pad0_2", "pad1_3"],
+)
+@pytest.mark.parametrize("word_wrap", [False, True])
+def test_syntax_measure_code_width_without_line_numbers(
+    code_width: int,
+    padding: PaddingDimensions,
+    horizontal_pad: int,
+    word_wrap: bool,
+) -> None:
+    """Syntax.__rich_measure__ only adds the 1-cell line-number separator when line_numbers=True."""
+    console = _make_console(width=60)
+    code = 'msg = "中文"\n'
+
+    syn_no_nums = Syntax(
+        code,
+        "python",
+        code_width=code_width,
+        line_numbers=False,
+        padding=padding,
+        word_wrap=word_wrap,
+    )
+    assert syn_no_nums.__rich_measure__(console, console.options) == Measurement(
+        0, code_width + horizontal_pad
+    )
+
+    syn_with_nums = Syntax(
+        code,
+        "python",
+        code_width=code_width,
+        line_numbers=True,
+        padding=padding,
+        word_wrap=word_wrap,
+    )
+    assert syn_with_nums.__rich_measure__(console, console.options) == Measurement(
+        3, code_width + 3 + horizontal_pad + 1
+    )
+
+
+@pytest.mark.parametrize("word_wrap", [False, True])
+@pytest.mark.parametrize(
+    "padding,expected_inner_width",
+    [(0, 20), ((0, 2), 24)],
+    ids=["no_padding", "horizontal_padding"],
+)
+def test_syntax_code_width_panel_fit_no_unstyled_gap(
+    word_wrap: bool,
+    padding: PaddingDimensions,
+    expected_inner_width: int,
+) -> None:
+    """Syntax(code_width=20, line_numbers=False) renders exact measured width inside Panel.fit with no gap."""
+    syn = Syntax(
+        'msg = "中文"',
+        "python",
+        code_width=20,
+        line_numbers=False,
+        padding=padding,
+        word_wrap=word_wrap,
+    )
+
+    # Direct rendering without padding has exact cell width 20
+    if padding == 0:
+        direct_console = _make_console(width=60)
+        direct_console.print(syn)
+        direct_lines = direct_console.export_text(styles=False).splitlines()
+        assert [cell_len(line) for line in direct_lines] == [20]
+
+    # Panel.fit wraps Syntax tightly at expected_inner_width with zero unstyled trailing cell
+    panel_console = _make_console(width=60)
+    panel = Panel.fit(syn, padding=0)
+    panel_segments = list(panel_console.render(panel))
+    panel_console.print(panel)
+    panel_lines = panel_console.export_text(styles=False).splitlines()
+
+    assert len(panel_lines) == 3
+    assert all(cell_len(line) == expected_inner_width + 2 for line in panel_lines)
+    assert cell_len(panel_lines[1][1:-1]) == expected_inner_width
+
+    # Every inner text segment on the body row must carry the monokai background color (no naked space gap)
+    body_segments = []
+    line_index = 0
+    for seg in panel_segments:
+        if seg.text == "\n":
+            line_index += 1
+            continue
+        if line_index == 1 and seg.text != "│":
+            body_segments.append(seg)
+    assert body_segments
+    expected_bg = Color.parse("#272822")
+    assert all(
+        seg.style is not None and seg.style.bgcolor == expected_bg
+        for seg in body_segments
+    )

@@ -468,6 +468,8 @@ class Syntax(JupyterMixin):
         Returns:
             Text: A text instance containing highlighted syntax.
         """
+        if "\t" in code:
+            code = _expand_tabs(code, self.tab_size)
 
         base_style = self._get_base_style()
         justify: JustifyMethod = (
@@ -615,7 +617,12 @@ class Syntax(JupyterMixin):
         _, right, _, left = self.padding
         padding = left + right
         if self.code_width is not None:
-            width = self.code_width + self._numbers_column_width + padding + 1
+            width = (
+                self.code_width
+                + self._numbers_column_width
+                + padding
+                + (1 if self.line_numbers else 0)
+            )
             return Measurement(self._numbers_column_width, width)
         code = self.code
         if self.dedent or "\t" in code:
@@ -769,7 +776,9 @@ class Syntax(JupyterMixin):
                     if first:
                         line_column = str(line_no).rjust(numbers_column_width - 2) + " "
                         if highlight_line(line_no):
-                            yield _Segment(line_pointer, Style(color="red"))
+                            yield _Segment(
+                                line_pointer, background_style + Style(color="red")
+                            )
                             yield _Segment(line_column, highlight_number_style)
                         else:
                             yield _Segment("  ", highlight_number_style)
