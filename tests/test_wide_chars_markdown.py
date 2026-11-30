@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import io
 
 import pytest
@@ -812,50 +813,149 @@ def _measure_markdown(markdown: Markdown, *, width: int = 80) -> Measurement:
 
 
 def test_markdown_table_wide_cjk_emoji_wraps_without_ellipsis() -> None:
-    """80-col Markdown table with CJK, emoji, punctuation, and long tokens wraps cleanly without truncation."""
-    markup = (
-        "| 编号 | 服务名称 | 状态 | 详细说明（含全角标点与组合表情） |\n"
-        "|---|---|---|---|\n"
-        "| 1️⃣ | 订单中心服务名称超长测试 | ❤‍🔥异常状态 | "
-        "用户下单后自动扣减库存，涉及👨‍👩‍👧‍👦家庭共享账户并发锁竞争，"
-        "详情见https://internal.example.com/alerts/order-center-2026！ |\n"
-        "| 2️⃣ | 支付网关 | ✅ 正常 | "
-        "`order_center_payment_gateway_idempotency_check_v2` 跨境结算回调均已完成幂等校验。 |\n"
-    )
-    rendered = _render_plain(Markdown(markup), width=80)
-    assert "…" not in rendered
-
-    # Every non-empty table line has exact rectangular width 80.
-    non_empty_lines = [line for line in rendered.splitlines() if line]
-    assert len(non_empty_lines) >= 8
-    widths = {cell_len(line) for line in non_empty_lines}
-    assert widths == {80}
-
-    # Reconstruct text without whitespace/newlines/rule characters and verify zero lost content.
-    compact = "".join(ch for ch in rendered if not ch.isspace() and ch != "─")
-    for token in (
-        "1️⃣",
-        "2️⃣",
-        "❤‍🔥异常状态",
-        "👨‍👩‍👧‍👦",
-        "订单中心服务名称超长测试",
-        "用户下单后自动扣减库存，涉及",
-        "家庭共享账户并发锁竞争，",
-        "https://internal.example.com/alerts/order-center-2026！",
-        "order_center_payment_gateway_idempotency_check_v2",
-        "跨境结算回调均已完成幂等校验。",
+    """CJK, mixed CJK+English, full-width punctuation, and emoji Markdown tables soft-wrap without truncation."""
+    cells = (
+        "编号",
+        "服务名称",
+        "状态",
         "详细说明（含全角标点与组合表情）",
-    ):
-        assert token in compact
+        "1️⃣",
+        "订单中心服务名称超长测试",
+        "❤‍🔥异常状态",
+        (
+            "用户下单后自动扣减库存，涉及👨‍👩‍👧‍👦家庭共享账户并发锁竞争，"
+            "状态正常，已切换至华东主备节点，请核查！"
+        ),
+        "2️⃣",
+        "支付网关",
+        "✅ 正常",
+        "支持中英API混排与跨境结算回调，均已完成幂等校验。",
+    )
+    markup = (
+        f"| {cells[0]} | {cells[1]} | {cells[2]} | {cells[3]} |\n"
+        "|---|---|---|---|\n"
+        f"| {cells[4]} | {cells[5]} | {cells[6]} | {cells[7]} |\n"
+        f"| {cells[8]} | {cells[9]} | {cells[10]} | {cells[11]} |\n"
+    )
+    expected_chars = Counter(ch for cell in cells for ch in cell if not ch.isspace())
 
-    # Narrower 50-col console must also wrap cleanly with zero ellipsis truncation.
-    narrow = _render_plain(Markdown(markup), width=50)
-    assert "…" not in narrow
-    narrow_lines = [line for line in narrow.splitlines() if line]
-    assert {cell_len(line) for line in narrow_lines} == {50}
-    narrow_compact = "".join(ch for ch in narrow if not ch.isspace() and ch != "─")
-    assert "order-center-2026！" in narrow_compact
-    assert "order_center_payment_gateway_idempotency_check_v2" in narrow_compact
+    for width in (80, 50, 40):
+        rendered = _render_plain(Markdown(markup), width=width)
+        assert "…" not in rendered
+
+        non_empty_lines = [line for line in rendered.splitlines() if line]
+        assert len(non_empty_lines) >= 8
+        assert {cell_len(line) for line in non_empty_lines} == {width}
+
+        rendered_chars = Counter(
+            ch for ch in rendered if not ch.isspace() and ch != "─"
+        )
+        assert rendered_chars == expected_chars
+
+        # Multi-codepoint emoji clusters must remain intact on a single line (never split mid-grapheme).
+        for emoji_cluster in ("1️⃣", "2️⃣", "❤‍🔥", "👨‍👩‍👧‍👦", "✅"):
+            assert emoji_cluster in rendered
+
+    # At width=80 only the description column wraps, so every cell token stays contiguous.
+    compact_80 = "".join(
+        ch
+        for ch in _render_plain(Markdown(markup), width=80)
+        if not ch.isspace() and ch != "─"
+    )
+    for cell in cells:
+        assert "".join(cell.split()) in compact_80
+
+    # Narrow Panel(Markdown(...)) wrapping must also preserve every CJK/emoji character.
+    panel_cells = (
+        "服务",
+        "详情",
+        "华东节点",
+        "状态正常，已切换至华东主备节点，请核查！",
+        "支付网关",
+        "支持中英mixed混排、API调用与🚀状态同步，无丢字。",
+    )
+    panel_markup = (
+        f"| {panel_cells[0]} | {panel_cells[1]} |\n"
+        "|---|---|\n"
+        f"| {panel_cells[2]} | {panel_cells[3]} |\n"
+        f"| {panel_cells[4]} | {panel_cells[5]} |\n"
+    )
+    panel_rendered = _render_plain(Panel(Markdown(panel_markup)), width=40)
+    assert "…" not in panel_rendered
+    panel_lines = panel_rendered.splitlines()
+    assert {cell_len(line) for line in panel_lines} == {40}
+    panel_compact = "".join(
+        ch for ch in panel_rendered if not ch.isspace() and ch not in "╭╮╰╯│─"
+    )
+    assert Counter(panel_compact) == Counter(
+        ch for cell in panel_cells for ch in cell if not ch.isspace()
+    )
+    for cell in panel_cells:
+        assert "".join(cell.split()) in panel_compact
+
+
+def test_markdown_table_ascii_unbreakable_tokens_preserve_ellipsis_parity() -> None:
+    """Pure-ASCII unbreakable URL/identifier tokens in Markdown tables preserve upstream ellipsis overflow."""
+    url_markdown = Markdown(
+        "| Service | Endpoint |\n"
+        "|---|---|\n"
+        "| api | https://api.example.com/v1/deployments/status |"
+    )
+    url_rendered = _render_plain(url_markdown, width=40)
+    expected_url = (
+        "\n"
+        "                                        \n"
+        " Service  Endpoint                      \n"
+        " ────────────────────────────────────── \n"
+        " api      https://api.example.com/v1/d… \n"
+        "                                        \n"
+    )
+    assert url_rendered == expected_url
+
+    ident_markdown = Markdown(
+        "| Key | Identifier |\n"
+        "|---|---|\n"
+        "| k1 | order_center_payment_gateway_idempotency_check_v2 |"
+    )
+    ident_rendered = _render_plain(ident_markdown, width=36)
+    expected_ident = (
+        "\n"
+        "                                    \n"
+        " Key  Identifier                    \n"
+        " ────────────────────────────────── \n"
+        " k1   order_center_payment_gateway… \n"
+        "                                    \n"
+    )
+    assert ident_rendered == expected_ident
+
+    justified_markdown = Markdown(
+        "| Left | Center | Right |\n"
+        "|:---|:---:|---:|\n"
+        "| a | https://api.example.com/v1/deployments/status | 100 |"
+    )
+    justified_rendered = _render_plain(justified_markdown, width=40)
+    expected_justified = (
+        "\n"
+        "                                        \n"
+        " Left           Center            Right \n"
+        " ────────────────────────────────────── \n"
+        " a     https://api.example.com/…    100 \n"
+        "                                        \n"
+    )
+    assert justified_rendered == expected_justified
+
+    # When CJK prose and an unbreakable ASCII URL share a cell, CJK wraps intact while the URL truncates.
+    mixed_markdown = Markdown(
+        "| 服务 | 详情 |\n"
+        "|---|---|\n"
+        "| api | 状态正常，详情见 https://api.example.com/v1/deployments/status 请核查！ |"
+    )
+    mixed_rendered = _render_plain(mixed_markdown, width=40)
+    mixed_lines = [line for line in mixed_rendered.splitlines() if line]
+    assert {cell_len(line) for line in mixed_lines} == {40}
+    assert "状态正常，详情见" in mixed_rendered
+    assert "请核查！" in mixed_rendered
+    assert "https://api.example.com/v1/depl…" in mixed_rendered
 
 
 @pytest.mark.parametrize(

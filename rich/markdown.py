@@ -312,7 +312,7 @@ class TableElement(MarkdownElement):
             for column in self.header.row.cells:
                 heading = column.content.copy()
                 heading.stylize("markdown.table.header")
-                table.add_column(heading, overflow="fold")
+                table.add_column(heading)
 
         if self.body is not None:
             for row in self.body.rows:
