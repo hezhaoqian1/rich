@@ -9,7 +9,7 @@ from ._loop import loop_last
 from ._pick import pick_bool
 from ._wrap import divide_line
 from .align import AlignMethod
-from .cells import cell_len, set_cell_size
+from .cells import cell_len, get_character_cell_size, set_cell_size
 from .containers import Lines
 from .control import strip_control_codes
 from .emoji import EmojiVariant
@@ -1026,14 +1026,46 @@ class Text(JupyterMixin):
         self.truncate(width)
         excess_space = width - cell_len(self.plain)
         if excess_space > 0:
-            if align == "left":
-                self.pad_right(excess_space, character)
-            elif align == "center":
-                left = excess_space // 2
-                self.pad_left(left, character)
-                self.pad_right(excess_space - left, character)
+            if character == " ":
+                char_width = 1
             else:
-                self.pad_left(excess_space, character)
+                assert len(character) == 1, "Character must be a string of length 1"
+                char_width = get_character_cell_size(character)
+            if char_width <= 1:
+                if align == "left":
+                    self.pad_right(excess_space, character)
+                elif align == "center":
+                    left = excess_space // 2
+                    self.pad_left(left, character)
+                    self.pad_right(excess_space - left, character)
+                else:
+                    self.pad_left(excess_space, character)
+            else:
+                if align == "left":
+                    count, remainder = divmod(excess_space, char_width)
+                    if count:
+                        self.pad_right(count, character)
+                    if remainder:
+                        self.pad_right(remainder, " ")
+                elif align == "center":
+                    left_cells = excess_space // 2
+                    right_cells = excess_space - left_cells
+                    left_count, left_remainder = divmod(left_cells, char_width)
+                    if left_count:
+                        self.pad_left(left_count, character)
+                    if left_remainder:
+                        self.pad_left(left_remainder, " ")
+                    right_count, right_remainder = divmod(right_cells, char_width)
+                    if right_count:
+                        self.pad_right(right_count, character)
+                    if right_remainder:
+                        self.pad_right(right_remainder, " ")
+                else:
+                    count, remainder = divmod(excess_space, char_width)
+                    if count:
+                        self.pad_left(count, character)
+                    if remainder:
+                        self.pad_left(remainder, " ")
 
     def append(self, text: "Text | str", style: "str | Style | None" = None) -> "Text":
         """Add text with an optional style.
@@ -1445,7 +1477,7 @@ class Text(JupyterMixin):
         lines: Lines = Lines()
         append = lines.append
         for line in self.split():
-            line.set_length(width)
+            line.truncate(width, overflow="crop", pad=True)
             append(line)
         return lines
 

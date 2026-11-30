@@ -1763,3 +1763,298 @@ def test_expand_tabs_and_measure_tab_zwj_all_unicode_versions(
                     c, c.options
                 )
                 assert measured.maximum == expected_width, (version, tab_size, sample)
+
+
+def test_text_fit_cjk_emoji_combining_and_graphemes() -> None:
+    """Text.fit crops and pads by terminal cell width without splitting graphemes."""
+    # Core CJK + ASCII repro
+    cjk_lines = Text("中文测试\nHello").fit(4)
+    assert [line.plain for line in cjk_lines] == ["中文", "Hell"]
+    assert [cell_len(line.plain) for line in cjk_lines] == [4, 4]
+
+    # Multi-codepoint ZWJ emoji & regional indicator flag must not be sliced in half
+    emoji_lines = Text("👩\u200d🔧\n🇨🇳").fit(2)
+    assert [line.plain for line in emoji_lines] == ["👩\u200d🔧", "🇨🇳"]
+    assert [cell_len(line.plain) for line in emoji_lines] == [2, 2]
+
+    # Padding short wide/emoji/combining lines uses cell width, not codepoint count
+    padded_cjk = Text("中文\nHi").fit(6)
+    assert [line.plain for line in padded_cjk] == ["中文  ", "Hi    "]
+    assert [cell_len(line.plain) for line in padded_cjk] == [6, 6]
+
+    padded_emoji = Text("👩\u200d🔧\n🇨🇳").fit(4)
+    assert [line.plain for line in padded_emoji] == ["👩\u200d🔧  ", "🇨🇳  "]
+    assert [cell_len(line.plain) for line in padded_emoji] == [4, 4]
+
+    padded_combining = Text("e\u0301\na").fit(3)
+    assert [line.plain for line in padded_combining] == ["e\u0301  ", "a  "]
+    assert [cell_len(line.plain) for line in padded_combining] == [3, 3]
+
+    exact_combining = Text("e\u0301").fit(1)
+    assert [line.plain for line in exact_combining] == ["e\u0301"]
+    assert [cell_len(line.plain) for line in exact_combining] == [1]
+
+    # Odd widths replace split wide CJK/emoji graphemes with space (no dangling ZWJ)
+    assert [line.plain for line in Text("中文测试").fit(3)] == ["中 "]
+    assert [cell_len(line.plain) for line in Text("中文测试").fit(3)] == [3]
+    assert [line.plain for line in Text("中文测试").fit(1)] == [" "]
+    assert [line.plain for line in Text("👩\u200d🔧\n🇨🇳").fit(1)] == [" ", " "]
+    assert "\u200d" not in Text("👩\u200d🔧\n🇨🇳").fit(1)[0].plain
+    assert [line.plain for line in Text("a👩\u200d🔧b").fit(2)] == ["a "]
+    assert [line.plain for line in Text("a👩\u200d🔧b").fit(3)] == ["a👩\u200d🔧"]
+
+    # Empty text pads cleanly to requested width
+    empty_fitted = Text("").fit(4)
+    assert [line.plain for line in empty_fitted] == ["    "]
+    assert [cell_len(line.plain) for line in empty_fitted] == [4]
+
+
+def test_text_fit_spans_overflow_non_positive_and_unicode_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text.fit preserves/trims spans, honors width<=0, ignores instance overflow, and tracks UNICODE_VERSION."""
+    # Spans preserved when padded and trimmed cleanly when cropped
+    spanned = Text(
+        "中文测试\n👩\u200d🔧ok",
+        spans=[Span(0, 4, "bold red"), Span(5, 8, "cyan"), Span(8, 10, "green")],
+    )
+    fit4 = spanned.fit(4)
+    assert [(line.plain, line.spans) for line in fit4] == [
+        ("中文", [Span(0, 2, "bold red")]),
+        ("👩\u200d🔧ok", [Span(0, 3, "cyan"), Span(3, 5, "green")]),
+    ]
+    assert all(len(line) == len(line.plain) and line.cell_len == 4 for line in fit4)
+
+    fit3 = spanned.fit(3)
+    assert [(line.plain, line.spans) for line in fit3] == [
+        ("中 ", [Span(0, 2, "bold red")]),
+        ("👩\u200d🔧o", [Span(0, 3, "cyan"), Span(3, 4, "green")]),
+    ]
+    assert all(len(line) == len(line.plain) and line.cell_len == 3 for line in fit3)
+
+    fit6 = spanned.fit(6)
+    assert [(line.plain, line.spans) for line in fit6] == [
+        ("中文测", [Span(0, 3, "bold red")]),
+        ("👩\u200d🔧ok  ", [Span(0, 3, "cyan"), Span(3, 5, "green")]),
+    ]
+    assert all(len(line) == len(line.plain) and line.cell_len == 6 for line in fit6)
+
+    # Non-positive widths clear text and spans cleanly for all lines
+    for width in (0, -1, -5):
+        cleared = spanned.fit(width)
+        assert len(cleared) == 2
+        for line in cleared:
+            assert line.plain == ""
+            assert len(line) == 0
+            assert line.cell_len == 0
+            assert line.spans == []
+
+        empty_cleared = Text("").fit(width)
+        assert [line.plain for line in empty_cleared] == [""]
+        assert [line.spans for line in empty_cleared] == [[]]
+
+    # Instance overflow="ignore" or "ellipsis" must not prevent fit() from cropping/padding
+    for inst_overflow in ("ignore", "ellipsis", "fold", "crop"):
+        ov: OverflowMethod = inst_overflow
+        fitted = Text("中文测试\nHi", overflow=ov).fit(4)
+        assert [line.plain for line in fitted] == ["中文", "Hi  "]
+        assert [line.cell_len for line in fitted] == [4, 4]
+
+    # Dynamic UNICODE_VERSION tracking (U+1F680 width 1 in 8.0.0 vs width 2 in 17.0.0)
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    fit_v8_single = Text("🚀").fit(2)
+    assert [line.plain for line in fit_v8_single] == ["🚀 "]
+    assert cell_len(fit_v8_single[0].plain, "8.0.0") == 2
+    fit_v8_pair = Text("🚀🚀").fit(2)
+    assert [line.plain for line in fit_v8_pair] == ["🚀🚀"]
+    assert cell_len(fit_v8_pair[0].plain, "8.0.0") == 2
+
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    fit_v17_single = Text("🚀").fit(2)
+    assert [line.plain for line in fit_v17_single] == ["🚀"]
+    assert cell_len(fit_v17_single[0].plain, "17.0.0") == 2
+    fit_v17_pair = Text("🚀🚀").fit(2)
+    assert [line.plain for line in fit_v17_pair] == ["🚀"]
+    assert cell_len(fit_v17_pair[0].plain, "17.0.0") == 2
+
+
+@pytest.mark.parametrize(
+    "align,width,expected",
+    [
+        ("left", 10, "中文＝＝＝"),
+        ("left", 9, "中文＝＝ "),
+        ("left", 5, "中文 "),
+        ("left", 4, "中文"),
+        ("right", 10, "＝＝＝中文"),
+        ("right", 9, " ＝＝中文"),
+        ("right", 5, " 中文"),
+        ("right", 4, "中文"),
+        ("center", 10, " ＝中文＝ "),
+        ("center", 9, "＝中文＝ "),
+        ("center", 8, "＝中文＝"),
+        ("center", 7, " 中文＝"),
+        ("center", 6, " 中文 "),
+        ("center", 5, "中文 "),
+        ("center", 4, "中文"),
+    ],
+)
+def test_text_align_wide_fill_character_exact_outputs(
+    align: AlignMethod, width: int, expected: str
+) -> None:
+    """Text.align with 2-cell fill characters hits exact cell width with outer-edge remainder spaces."""
+    text = Text("中文")
+    text.align(align, width, character="＝")
+    assert text.plain == expected
+    assert cell_len(text.plain) == width
+    assert len(text) == len(text.plain)
+
+
+@pytest.mark.parametrize("character", ["＝", "\u3000", "⭐"])
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize("sample", ["", "a", "Hi", "中文", "👩\u200d🔧", "e\u0301"])
+def test_text_align_wide_fill_matrix_and_span_shifts(
+    character: str, align: AlignMethod, sample: str
+) -> None:
+    """Wide fill alignment holds exact cell width, outer-edge remainder, and accurate span shifts."""
+    sample_width = cell_len(sample)
+    for width in range(sample_width, sample_width + 9):
+        spans = [Span(0, len(sample), "bold green")] if sample else []
+        text = Text(sample, style="on blue", spans=list(spans))
+        text.align(align, width, character=character)
+
+        assert cell_len(text.plain) == width
+        assert len(text) == len(text.plain)
+        assert text.style == "on blue"
+
+        excess = width - sample_width
+        if align == "left":
+            cnt, rem = divmod(excess, 2)
+            expected_left = ""
+            expected_right = character * cnt + " " * rem
+        elif align == "right":
+            cnt, rem = divmod(excess, 2)
+            expected_left = " " * rem + character * cnt
+            expected_right = ""
+        else:
+            left_cells = excess // 2
+            right_cells = excess - left_cells
+            lcnt, lrem = divmod(left_cells, 2)
+            rcnt, rrem = divmod(right_cells, 2)
+            expected_left = " " * lrem + character * lcnt
+            expected_right = character * rcnt + " " * rrem
+
+        assert text.plain == f"{expected_left}{sample}{expected_right}"
+        if sample:
+            shift = len(expected_left)
+            assert text.spans == [Span(shift, shift + len(sample), "bold green")]
+            assert text.plain[text.spans[0].start : text.spans[0].end] == sample
+        else:
+            assert text.spans == []
+
+
+def test_text_align_styled_spans_edge_cases_and_unicode_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text.align handles multi-span shifts, fast-path chars, invalid chars, and dynamic UNICODE_VERSION."""
+    # Multi-span styled CJK text shifted across double pad_left (count + outer remainder space)
+    styled = Text(
+        "中文",
+        style="on blue",
+        spans=[Span(0, 1, "red"), Span(1, 2, "bold")],
+    )
+    styled.align("center", 10, character="＝")
+    assert styled.plain == " ＝中文＝ "
+    assert cell_len(styled.plain) == 10
+    assert styled.spans == [Span(2, 3, "red"), Span(3, 4, "bold")]
+    assert styled.plain[2:3] == "中"
+    assert styled.plain[3:4] == "文"
+
+    console = _make_console(width=20)
+    rendered_segs = list(console.render(styled, console.options.update(width=20)))
+    rendered_line = "".join(seg.text for seg in rendered_segs).rstrip("\n")
+    assert rendered_line == " ＝中文＝ "
+    assert cell_len(rendered_line) == 10
+
+    # Styled ZWJ emoji with wide fill character
+    zwj_w7 = Text("👩\u200d🔧", spans=[Span(0, 3, "cyan")])
+    zwj_w7.align("center", 7, character="⭐")
+    assert zwj_w7.plain == "⭐👩\u200d🔧⭐ "
+    assert cell_len(zwj_w7.plain) == 7
+    assert zwj_w7.spans == [Span(1, 4, "cyan")]
+    assert zwj_w7.plain[1:4] == "👩\u200d🔧"
+
+    zwj_w8 = Text("👩\u200d🔧", spans=[Span(0, 3, "cyan")])
+    zwj_w8.align("center", 8, character="⭐")
+    assert zwj_w8.plain == " ⭐👩\u200d🔧⭐ "
+    assert cell_len(zwj_w8.plain) == 8
+    assert zwj_w8.spans == [Span(2, 5, "cyan")]
+    assert zwj_w8.plain[2:5] == "👩\u200d🔧"
+
+    # Single-cell fill characters (default space & ASCII '-') match upstream behavior
+    for fill in (" ", "-"):
+        t_left = Text("中文", spans=[Span(0, 2, "red")])
+        t_left.align("left", 7, character=fill)
+        assert t_left.plain == f"中文{fill * 3}"
+        assert t_left.spans == [Span(0, 2, "red")]
+
+        t_center = Text("中文", spans=[Span(0, 2, "red")])
+        t_center.align("center", 7, character=fill)
+        assert t_center.plain == f"{fill}中文{fill * 2}"
+        assert t_center.spans == [Span(1, 3, "red")]
+
+        t_right = Text("中文", spans=[Span(0, 2, "red")])
+        t_right.align("right", 7, character=fill)
+        assert t_right.plain == f"{fill * 3}中文"
+        assert t_right.spans == [Span(3, 5, "red")]
+
+    # Non-positive and truncating widths with wide fill character
+    t_zero = Text("中文测试", spans=[Span(0, 4, "bold")])
+    t_zero.align("center", 0, character="＝")
+    assert t_zero.plain == ""
+    assert t_zero.spans == []
+
+    t_crop = Text("中文测试", spans=[Span(0, 4, "bold")])
+    t_crop.align("center", 3, character="＝")
+    assert t_crop.plain == "中 "
+    assert cell_len(t_crop.plain) == 3
+    assert t_crop.spans == [Span(0, 2, "bold")]
+
+    # Invalid multi-codepoint / empty fill character raises AssertionError when padding is needed
+    for bad_char in ("", "==", "👩\u200d🔧"):
+        with pytest.raises(AssertionError, match="length 1"):
+            Text("中文").align("left", 5, character=bad_char)
+
+    # Dynamic UNICODE_VERSION: U+1F680 is width 1 in 8.0.0 and width 2 in 17.0.0
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    t_v8_center = Text("中文", spans=[Span(0, 2, "yellow")])
+    t_v8_center.align("center", 10, character="🚀")
+    assert t_v8_center.plain == "🚀🚀🚀中文🚀🚀🚀"
+    assert cell_len(t_v8_center.plain, "8.0.0") == 10
+    assert t_v8_center.spans == [Span(3, 5, "yellow")]
+
+    t_v8_left = Text("中文")
+    t_v8_left.align("left", 7, character="🚀")
+    assert t_v8_left.plain == "中文🚀🚀🚀"
+    assert cell_len(t_v8_left.plain, "8.0.0") == 7
+
+    t_v8_right = Text("中文")
+    t_v8_right.align("right", 7, character="🚀")
+    assert t_v8_right.plain == "🚀🚀🚀中文"
+    assert cell_len(t_v8_right.plain, "8.0.0") == 7
+
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    t_v17_center = Text("中文", spans=[Span(0, 2, "yellow")])
+    t_v17_center.align("center", 10, character="🚀")
+    assert t_v17_center.plain == " 🚀中文🚀 "
+    assert cell_len(t_v17_center.plain, "17.0.0") == 10
+    assert t_v17_center.spans == [Span(2, 4, "yellow")]
+
+    t_v17_left = Text("中文")
+    t_v17_left.align("left", 7, character="🚀")
+    assert t_v17_left.plain == "中文🚀 "
+    assert cell_len(t_v17_left.plain, "17.0.0") == 7
+
+    t_v17_right = Text("中文")
+    t_v17_right.align("right", 7, character="🚀")
+    assert t_v17_right.plain == " 🚀中文"
+    assert cell_len(t_v17_right.plain, "17.0.0") == 7
