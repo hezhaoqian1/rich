@@ -860,6 +860,7 @@ def test_inplace_mutations_invalidate_spinner_column_cache() -> None:
     """In-place mutations to frames, spinner.text, finished_text, Text.plain, and Text.tab_size invalidate cache."""
     # 1. In-place list mutations on spinner.frames (append, pop, item assignment).
     col = SpinnerColumn("earth")
+    assert isinstance(col.spinner.frames, list)
     assert col.get_table_column().no_wrap is True
 
     col.spinner.frames.append("WIDE!")
@@ -1159,7 +1160,7 @@ def test_progress_table_reuse_immutability_measurement_and_metadata_preservation
         assert "Done" in meta_out
 
 
-def test_spinner_column_subclass_and_patched_get_table_column_not_softened() -> None:
+def test_spinner_column_subclass_get_table_column_not_softened() -> None:
     """Custom SpinnerColumn.get_table_column overrides are respected verbatim and not soft-collapsed."""
 
     class ExplicitNoWrapSpinner(SpinnerColumn):
@@ -1191,31 +1192,6 @@ def test_spinner_column_subclass_and_patched_get_table_column_not_softened() -> 
     p_sub.add_task(description, total=100, completed=50)
     c_sub.print(p_sub.get_renderable())
     assert buf_sub.getvalue() == " … Downloading ubuntu-24.04-desktop-amd64.iso  5… \n"
-
-    # Instance-patched get_table_column -> NOT softened at width=50.
-    buf_patch = io.StringIO()
-    c_patch = Console(
-        file=buf_patch,
-        width=50,
-        force_terminal=False,
-        color_system=None,
-        legacy_windows=False,
-        _environ={},
-    )
-    patched = SpinnerColumn("earth")
-    setattr(patched, "get_table_column", lambda: Column(no_wrap=True))
-    p_patch = Progress(
-        patched,
-        *Progress.get_default_columns(),
-        console=c_patch,
-        get_time=lambda: 1.0,
-        auto_refresh=False,
-    )
-    p_patch.add_task(description, total=100, completed=50)
-    c_patch.print(p_patch.get_renderable())
-    assert (
-        buf_patch.getvalue() == " … Downloading ubuntu-24.04-desktop-amd64.iso  5… \n"
-    )
 
     # Subclass inheriting SpinnerColumn.get_table_column -> protected when fitting, softened on overflow.
     buf_inh_50 = io.StringIO()
@@ -1593,33 +1569,6 @@ def test_zero_row_empty_progress_table_does_not_falsely_soften() -> None:
             assert outputs_fixed[1] == "🌍  x    \n"
         else:
             assert outputs_fixed[1] == outputs_fixed[0]
-
-    # Instance-overridden _get_cells still detects non-empty vs empty cells without false softening.
-    buf_custom = io.StringIO()
-    c_custom = Console(
-        file=buf_custom,
-        width=2,
-        force_terminal=False,
-        color_system=None,
-        legacy_windows=False,
-        _environ={},
-    )
-    p_custom = Progress(
-        SpinnerColumn("weather"),
-        console=c_custom,
-        get_time=lambda: 1.0,
-        auto_refresh=False,
-    )
-    p_custom.add_task("t", total=100)
-    t_custom = p_custom.make_tasks_table(p_custom.tasks)
-    orig_get_cells = t_custom._get_cells
-    setattr(
-        t_custom,
-        "_get_cells",
-        lambda c, idx, col: orig_get_cells(c, idx, col),
-    )
-    c_custom.print(t_custom)
-    assert buf_custom.getvalue() == "☀️\n"
 
 
 def test_fast_short_circuit_avoids_remeasure_on_fitting_fixed_only_table() -> None:

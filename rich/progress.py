@@ -779,10 +779,7 @@ class _ProgressTable(Table):
         ):
             return None
 
-        default_get_cells = (
-            type(self)._get_cells is Table._get_cells
-            and "_get_cells" not in self.__dict__
-        )
+        default_get_cells = type(self)._get_cells is Table._get_cells
 
         # When every fixed column holds width-independent str/Text cells and has positive
         # final width, last-resort ratio_reduce cannot leave sum(widths) < options.max_width.
@@ -792,7 +789,6 @@ class _ProgressTable(Table):
             and not self.show_footer
             and default_get_cells
             and type(console).render_str is Console.render_str
-            and "render_str" not in console.__dict__
             and all(
                 type(column) is Column
                 and widths[index] > 0
@@ -1031,9 +1027,6 @@ class SpinnerColumn(ProgressColumn):
             else self.spinner.render(task.get_time())
         )
         return text
-
-
-_DEFAULT_SPINNER_GET_TABLE_COLUMN = SpinnerColumn.get_table_column
 
 
 class TextColumn(ProgressColumn):
@@ -1999,8 +1992,7 @@ class Progress(JupyterMixin):
             elif (
                 isinstance(_column, SpinnerColumn)
                 and _column._table_column is None
-                and type(_column).get_table_column is _DEFAULT_SPINNER_GET_TABLE_COLUMN
-                and "get_table_column" not in _column.__dict__
+                and type(_column).get_table_column is SpinnerColumn.get_table_column
             ):
                 if _column._should_use_compact_no_wrap():
                     table_columns.append(Column(no_wrap=True))
