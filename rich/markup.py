@@ -154,7 +154,11 @@ def render(
         if plain_text is not None:
             # Handle open brace escapes, where the brace is not part of a tag.
             plain_text = plain_text.replace("\\[", "[")
-            append(emoji_replace(plain_text) if emoji else plain_text)
+            append(
+                emoji_replace(plain_text, default_variant=emoji_variant)
+                if emoji
+                else plain_text
+            )
         elif tag is not None:
             if tag.name.startswith("/"):  # Closing tag
                 style_name = tag.name[1:].strip()

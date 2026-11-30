@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import io
 import time
 
 import pytest
 
+from rich.cells import cell_len
+from rich.console import Console
+from rich.emoji import EmojiVariant
 from rich.markup import RE_TAGS, _parse, _ReSubCallable, escape, render
+from rich.table import Table
 from rich.text import Span, Text
 
 
@@ -258,3 +263,153 @@ def test_re_tags_preserves_capture_groups_and_adjacent_tags() -> None:
     ]
     assert escape(backslash_inside) == r"\[bold\]\\\[italic]"
     assert render(escape(backslash_inside)).plain == backslash_inside
+
+
+@pytest.mark.parametrize(
+    ("variant", "expected_emoji", "expected_cell_width"),
+    [
+        ("emoji", "\u2139\ufe0f", 2),
+        ("text", "\u2139\ufe0e", 1),
+        (None, "\u2139", 1),
+    ],
+)
+def test_render_preserves_emoji_variant_with_brackets(
+    variant: EmojiVariant | None,
+    expected_emoji: str,
+    expected_cell_width: int,
+) -> None:
+    """render() applies emoji_variant identically when '[' is present (styled, literal, or escaped)."""
+    fast_path = render(":information: 服务正常", emoji_variant=variant)
+    styled = render("[bold yellow]:information: 服务告警[/]", emoji_variant=variant)
+    literal_bracket = render("节点[1]: :information: 同步中", emoji_variant=variant)
+    escaped_bracket = render(r"\[bold]:information: 中文", emoji_variant=variant)
+
+    assert fast_path.plain == f"{expected_emoji} 服务正常"
+    assert styled.plain == f"{expected_emoji} 服务告警"
+    assert styled.spans == [Span(0, len(styled.plain), "bold yellow")]
+    assert literal_bracket.plain == f"节点[1]: {expected_emoji} 同步中"
+    assert literal_bracket.spans == []
+    assert escaped_bracket.plain == f"[bold]{expected_emoji} 中文"
+    assert escaped_bracket.spans == []
+
+    fast_emoji = fast_path.plain.split(" ")[0]
+    assert styled.plain.split(" ")[0] == fast_emoji
+    assert literal_bracket.plain.split(" ")[1] == fast_emoji
+    assert cell_len(fast_emoji) == expected_cell_width
+
+
+def test_render_explicit_emoji_variant_suffix_overrides_default_with_brackets() -> None:
+    """Explicit -text / -emoji suffix still overrides default emoji_variant when '[' is present."""
+    assert (
+        render("[bold]:information-text: 中文[/]", emoji_variant="emoji").plain
+        == "\u2139\ufe0e 中文"
+    )
+    assert (
+        render("[bold]:information-emoji: 中文[/]", emoji_variant="text").plain
+        == "\u2139\ufe0f 中文"
+    )
+    assert (
+        render("节点[1]: :information-text:", emoji_variant="emoji").plain
+        == "节点[1]: \u2139\ufe0e"
+    )
+
+
+def test_render_emoji_false_leaves_codes_literal_with_emoji_variant() -> None:
+    """emoji=False leaves :information: literal even when emoji_variant='emoji'."""
+    fast = render(":information: 服务正常", emoji=False, emoji_variant="emoji")
+    styled = render(
+        "[bold yellow]:information: 服务告警[/]",
+        emoji=False,
+        emoji_variant="emoji",
+    )
+    literal_bracket = render(
+        "节点[1]: :information: 同步中", emoji=False, emoji_variant="emoji"
+    )
+    from_markup = Text.from_markup(
+        "[green]:warning: 中文[/]", emoji=False, emoji_variant="emoji"
+    )
+
+    assert fast.plain == ":information: 服务正常"
+    assert styled.plain == ":information: 服务告警"
+    assert styled.spans == [Span(0, len(":information: 服务告警"), "bold yellow")]
+    assert literal_bracket.plain == "节点[1]: :information: 同步中"
+    assert literal_bracket.spans == []
+    assert from_markup.plain == ":warning: 中文"
+    assert from_markup.spans == [Span(0, len(":warning: 中文"), "green")]
+
+
+def test_text_from_markup_preserves_emoji_variant() -> None:
+    """Text.from_markup() forwards emoji_variant to styled markup identically to plain text."""
+    as_emoji = Text.from_markup("[green]:warning: 中文[/]", emoji_variant="emoji")
+    as_text = Text.from_markup("[green]:warning: 中文[/]", emoji_variant="text")
+    as_default = Text.from_markup("[green]:warning: 中文[/]")
+
+    plain_emoji = Text.from_markup(":warning: 中文", emoji_variant="emoji")
+    plain_text = Text.from_markup(":warning: 中文", emoji_variant="text")
+
+    assert as_emoji.plain == "\u26a0\ufe0f 中文"
+    assert as_text.plain == "\u26a0\ufe0e 中文"
+    assert as_default.plain == "\u26a0 中文"
+    assert as_emoji.plain == plain_emoji.plain
+    assert as_text.plain == plain_text.plain
+    assert cell_len(as_emoji.plain.split(" ")[0]) == 2
+    assert cell_len(as_text.plain.split(" ")[0]) == 1
+    assert as_emoji.spans == [Span(0, len(as_emoji.plain), "green")]
+    assert as_text.spans == [Span(0, len(as_text.plain), "green")]
+
+
+def test_table_console_emoji_variant_aligns_chinese_rows() -> None:
+    """Table on Console(width=40, emoji_variant='emoji') renders 2-cell emoji and aligns Chinese columns."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=40,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system=None,
+        emoji_variant="emoji",
+        _environ={},
+    )
+    table = Table("状态", "说明")
+    table.add_row(":information: 服务正常", "中文说明")
+    table.add_row("[bold yellow]:information: 服务告警[/]", "中文说明")
+    table.add_row("节点[1]: :information: 同步中", "中文说明")
+
+    console.print(table)
+    lines = buf.getvalue().splitlines()
+    assert lines
+
+    # Exact rectangular borders within console width
+    line_widths = {cell_len(line) for line in lines}
+    assert len(line_widths) == 1
+    assert next(iter(line_widths)) <= 40
+
+    data_rows = [line for line in lines if "中文说明" in line]
+    assert len(data_rows) == 3
+
+    # Every row must render the 2-cell emoji-presentation U+2139 U+FE0F, never bare U+2139
+    assert cell_len("\u2139\ufe0f") == 2
+    for row in data_rows:
+        assert "\u2139\ufe0f" in row
+        assert "\u2139" not in row.replace("\u2139\ufe0f", "")
+
+    # Chinese text in column 1 (plain vs styled) starts at the exact same display column
+    col_row0 = cell_len(data_rows[0][: data_rows[0].index("服务正常")])
+    col_row1 = cell_len(data_rows[1][: data_rows[1].index("服务告警")])
+    assert col_row0 == col_row1
+
+    # Row 2's literal-bracket prefix followed by 2-cell emoji + space aligns "同步中" accurately
+    emoji_col_row2 = cell_len(data_rows[2][: data_rows[2].index("\u2139\ufe0f")])
+    sync_col_row2 = cell_len(data_rows[2][: data_rows[2].index("同步中")])
+    assert sync_col_row2 == emoji_col_row2 + 3
+
+    # Chinese text in column 2 and all vertical borders align at the exact same display columns across all 3 rows
+    col2_starts = {cell_len(row[: row.index("中文说明")]) for row in data_rows}
+    assert len(col2_starts) == 1
+
+    border_positions = [
+        [cell_len(row[:idx]) for idx, ch in enumerate(row) if ch == "│"]
+        for row in data_rows
+    ]
+    assert border_positions[0] == border_positions[1] == border_positions[2]
+    assert len(border_positions[0]) == 3
