@@ -144,16 +144,23 @@ class Align(JupyterMixin):
         self, console: "Console", options: "ConsoleOptions"
     ) -> "RenderResult":
         align = self.align
-        width = console.measure(self.renderable, options=options).maximum
+        measure_options = (
+            options
+            if self.width is None
+            else options.update_width(min(options.max_width, self.width))
+        )
+        width = console.measure(self.renderable, options=measure_options).maximum
         rendered = console.render(
             Constrain(
-                self.renderable, width if self.width is None else min(width, self.width)
+                self.renderable,
+                width if self.width is None else min(width, max(0, self.width)),
             ),
             options.update(height=None),
         )
         lines = list(Segment.split_lines(rendered))
         width, height = Segment.get_shape(lines)
-        lines = Segment.set_shape(lines, width, height)
+        if self.pad:
+            lines = Segment.set_shape(lines, width, height)
         new_line = Segment.line()
         excess_space = options.max_width - width
         style = console.get_style(self.style) if self.style is not None else None
@@ -235,6 +242,8 @@ class Align(JupyterMixin):
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> Measurement:
+        if self.width is not None:
+            options = options.update_width(min(options.max_width, self.width))
         measurement = Measurement.get(console, options, self.renderable)
         return measurement
 
