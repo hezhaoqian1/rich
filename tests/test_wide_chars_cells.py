@@ -2773,3 +2773,232 @@ def test_unicode_version_env_get_descriptor_class_access_runtime_error_falls_bac
         assert load_unicode_data("auto").unicode_version == "5.2.0"
         assert cell_len("🇺🇸\u200d🇬🇧") == 3
         assert desc.calls >= 6
+
+
+UNQUALIFIED_NARROW_BASE_WIDE_EMOJI_ZWJ: tuple[str, ...] = (
+    "\u2764\u200d\U0001f525",  # ❤‍🔥 Heart on Fire (unqualified)
+    "\u2764\u200d\U0001fa79",  # ❤‍🩹 Mending Heart (unqualified)
+    "\U0001f3f3\u200d\U0001f308",  # 🏳‍🌈 Rainbow Flag (unqualified)
+    "\u26d3\u200d\U0001f4a5",  # ⛓‍💥 Broken Chain (unqualified)
+)
+
+
+@pytest.mark.parametrize(
+    "sequence",
+    UNQUALIFIED_NARROW_BASE_WIDE_EMOJI_ZWJ
+    + (
+        "\U0001f62e\u200d\U0001f4a8",  # 😮‍💨 Face Exhaling (wide base)
+        "\U0001f426\u200d\U0001f525",  # 🐦‍🔥 Phoenix (wide base)
+        "\U0001f3f3\u200d\u26a7\ufe0f",  # 🏳‍⚧️ Transgender Flag (unqualified + VS16)
+        "\U0001f441\u200d\U0001f5e8\ufe0f",  # 👁‍🗨️ Eye in Speech Bubble (unqualified + VS16)
+        "\U0001f575\u200d\u2640\ufe0f",  # 🕵‍♀️ Woman Detective (unqualified + VS16)
+    ),
+)
+def test_unqualified_narrow_base_wide_emoji_zwj_five_way_parity(
+    sequence: str,
+) -> None:
+    """Unqualified narrow-base + wide-emoji ZWJ sequences measure width 2 across all cells APIs."""
+    assert cell_len(sequence) == 2
+    assert cached_cell_len(sequence) == 2
+    assert _cell_len(sequence, "17.0.0") == 2
+
+    # Uncached long-string _cell_len path (len >= 512)
+    long_seq = sequence * 180
+    assert len(long_seq) >= 512
+    assert cell_len(long_seq) == 360
+
+    assert split_graphemes(sequence) == ([(0, len(sequence), 2)], 2)
+    assert split_text(sequence, 1) == (" ", " ")
+    assert _split_text(sequence, 1) == (" ", " ")
+
+    for sample, expected_width in ((sequence, 2), (f"a{sequence}b", 4)):
+        spans, total = split_graphemes(sample)
+        assert total == expected_width
+        assert cell_len(sample) == expected_width
+        _assert_contiguous_spans(sample, spans)
+        for cut in range(-1, expected_width + 2):
+            expected_pair = _expected_split_from_graphemes(sample, cut)
+            assert split_text(sample, cut) == expected_pair
+            assert _split_text(sample, cut) == expected_pair
+            left, right = expected_pair
+            assert cell_len(left) == min(max(0, cut), expected_width)
+            assert cell_len(left) + cell_len(right) == expected_width
+
+    assert set_cell_size(sequence, 0) == ""
+    assert set_cell_size(sequence, 1) == " "
+    assert set_cell_size(sequence, 2) == sequence
+    assert set_cell_size(sequence, 3) == f"{sequence} "
+
+    assert chop_cells(sequence, 1) == [sequence]
+    assert chop_cells(sequence, 2) == [sequence]
+    assert chop_cells(f"{sequence}{sequence}", 2) == [sequence, sequence]
+    assert chop_cells(f"a{sequence}b", 2) == ["a", sequence, "b"]
+    assert chop_cells(f"a{sequence}b", 3) == [f"a{sequence}", "b"]
+
+
+def test_all_emoji_catalog_zwj_base_vs16_stripped_width_two() -> None:
+    """Every ZWJ emoji in rich._emoji_codes.EMOJI stays width 2 even if base VS16 is omitted."""
+    zwj_emojis = sorted({value for value in EMOJI.values() if "\u200d" in value})
+    assert len(zwj_emojis) == 718
+    for seq in zwj_emojis:
+        parts = seq.split("\u200d")
+        if len(parts[0]) >= 2 and parts[0][1] == "\ufe0f":
+            stripped = parts[0][0] + parts[0][2:] + "\u200d" + "\u200d".join(parts[1:])
+            assert cell_len(stripped) == 2
+            assert _cell_len(stripped, "17.0.0") == 2
+            assert split_graphemes(stripped) == ([(0, len(stripped), 2)], 2)
+            assert _split_text(stripped, 1) == (" ", " ")
+
+
+def test_unqualified_narrow_base_wide_emoji_zwj_all_21_unicode_versions() -> None:
+    """Narrow-base + wide-emoji ZWJ sequences respect all 21 Unicode version tables consistently."""
+    assert len(UNICODE_VERSIONS) == 21
+    # Verify version-specific wide-emoji transition for ❤‍🔥, 🏳‍🌈, ⛓‍💥 (9.0.0+) and ❤‍🩹 (12.0.0+).
+    version_cases: tuple[tuple[str, int], ...] = (
+        ("\u2764\u200d\U0001f525", 9),  # ❤‍🔥 (🔥 widened in 9.0.0)
+        ("\U0001f3f3\u200d\U0001f308", 9),  # 🏳‍🌈 (🌈 widened in 9.0.0)
+        ("\u26d3\u200d\U0001f4a5", 9),  # ⛓‍💥 (💥 widened in 9.0.0)
+        ("\u2764\u200d\U0001fa79", 12),  # ❤‍🩹 (🩹 widened in 12.0.0)
+    )
+    for version in UNICODE_VERSIONS:
+        major = int(version.split(".")[0])
+        for seq, wide_since in version_cases:
+            expected = 2 if major >= wide_since else 1
+            assert cell_len(seq, version) == expected
+            assert _cell_len(seq, version) == expected
+            assert split_graphemes(seq, version) == (
+                [(0, len(seq), expected)],
+                expected,
+            )
+            for cut in (-1, 0, 1, 2, 3):
+                left, right = split_text(seq, cut, version)
+                expected_pair = _expected_split_from_graphemes(seq, cut, version)
+                assert (left, right) == expected_pair
+                assert _split_text(seq, cut, version) == expected_pair
+                assert _cell_len(left, version) == min(max(0, cut), expected)
+                assert _cell_len(left, version) + _cell_len(right, version) == expected
+            if expected == 2:
+                assert set_cell_size(seq, 1, version) == " "
+                assert set_cell_size(seq, 2, version) == seq
+            else:
+                assert set_cell_size(seq, 1, version) == seq
+                assert set_cell_size(seq, 2, version) == f"{seq} "
+            assert chop_cells(seq, 1, version) == [seq]
+
+        # Narrow+narrow ZWJ without VS16 (🏳‍⚧, 👁‍🗨) stays width 1 across all 21 versions
+        # while their trailing-VS16 forms (🏳‍⚧️, 👁‍🗨️, 🕵‍♀️) stay width 2 (matching narrow_to_wide).
+        for bare_seq in ("\U0001f3f3\u200d\u26a7", "\U0001f441\u200d\U0001f5e8"):
+            assert cell_len(bare_seq, version) == 1
+            assert _cell_len(bare_seq, version) == 1
+            assert split_graphemes(bare_seq, version) == ([(0, len(bare_seq), 1)], 1)
+            assert _split_text(bare_seq, 1, version) == (bare_seq, "")
+            assert set_cell_size(bare_seq, 1, version) == bare_seq
+            assert chop_cells(bare_seq, 1, version) == [bare_seq]
+
+
+@pytest.mark.parametrize(
+    "text,expected_spans,expected_width",
+    [
+        # Non-emoji ASCII / keycap digits / punctuation / box-drawing + ZWJ + wide emoji stay narrow
+        ("1\u200d\U0001f525", [(0, 3, 1)], 1),
+        ("0\u200d\U0001f525", [(0, 3, 1)], 1),
+        ("#\u200d\U0001f525", [(0, 3, 1)], 1),
+        ("*\u200d\U0001f525", [(0, 3, 1)], 1),
+        ("a\u200d\U0001f525", [(0, 3, 1)], 1),
+        ("'a'\u200d\U0001f525", [(0, 1, 1), (1, 2, 1), (2, 5, 1)], 3),
+        ("X\u200d\U0001f525", [(0, 3, 1)], 1),
+        (" \u200d\U0001f525", [(0, 3, 1)], 1),
+        ("─\u200d\U0001f525", [(0, 3, 1)], 1),
+        # Intervening zero-width before ZWJ blocks widening
+        ("\u2764\u200b\u200d\U0001f525", [(0, 4, 1)], 1),
+        ("\u2764\ufe0e\u200d\U0001f525", [(0, 4, 1)], 1),
+        ("\u2764\u0301\u200d\U0001f525", [(0, 4, 1)], 1),
+        # No double-widening to 3 on trailing VS16, skin tone, or chained ZWJ
+        ("\u2764\u200d\U0001f525\ufe0f", [(0, 4, 2)], 2),
+        ("\u2764\u200d\U0001f525\U0001f3fd", [(0, 4, 2)], 2),
+        ("\u2764\u200d\U0001f525\u200d\U0001f525", [(0, 5, 2)], 2),
+        ("\u2764\u200d\U0001f525\u200d\u2640\ufe0f", [(0, 6, 2)], 2),
+        ("\u2764\ufe0f\u200d\U0001f525", [(0, 4, 2)], 2),
+        ("\u270c\U0001f3fd\u200d\U0001f525", [(0, 4, 2)], 2),
+        # Chained narrow + narrow + wide widens once to 2 and never double-widens
+        ("\u2764\u200d\u2640\u200d\U0001f525", [(0, 5, 2)], 2),
+        ("\u2764\u200d\u2640\u200d\U0001f525\ufe0f", [(0, 6, 2)], 2),
+        # Double ZWJ splits into base (1) + wide emoji (2) = 3
+        ("\u2764\u200d\u200d\U0001f525", [(0, 3, 1), (3, 4, 2)], 3),
+    ],
+)
+def test_narrow_base_wide_emoji_zwj_guards_and_no_double_widening(
+    text: str,
+    expected_spans: list[tuple[int, int, int]],
+    expected_width: int,
+) -> None:
+    """Non-emoji ZWJ+wide-emoji guards stay narrow and valid sequences never double-widen to 3."""
+    assert cell_len(text) == expected_width
+    assert _cell_len(text, "17.0.0") == expected_width
+    assert split_graphemes(text) == (expected_spans, expected_width)
+
+    for cut in range(-1, expected_width + 2):
+        expected_pair = _expected_split_from_graphemes(text, cut)
+        assert split_text(text, cut) == expected_pair
+        assert _split_text(text, cut) == expected_pair
+        left, right = expected_pair
+        assert cell_len(left) == min(max(0, cut), expected_width)
+        assert cell_len(left) + cell_len(right) == expected_width
+
+
+def test_unqualified_narrow_base_wide_emoji_zwj_table_and_panel_alignment() -> None:
+    """Table and Panel.fit containing ❤‍🔥, ❤‍🩹, 🏳‍🌈, ⛓‍💥, 🏳‍⚧️, 👁‍🗨️ render exact rectangular borders."""
+
+    def _render(renderable: Table | Panel, width: int = 40) -> list[str]:
+        con = Console(
+            file=io.StringIO(),
+            width=width,
+            height=30,
+            record=True,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            _environ={},
+        )
+        con.print(renderable)
+        return con.export_text(styles=False).splitlines()
+
+    pairs: tuple[tuple[str, str], ...] = (
+        ("\u2764\u200d\U0001f525", "\u2764\ufe0f\u200d\U0001f525"),  # ❤‍🔥 vs ❤️‍🔥
+        ("\u2764\u200d\U0001fa79", "\u2764\ufe0f\u200d\U0001fa79"),  # ❤‍🩹 vs ❤️‍🩹
+        (
+            "\U0001f3f3\u200d\U0001f308",
+            "\U0001f3f3\ufe0f\u200d\U0001f308",
+        ),  # 🏳‍🌈 vs 🏳️‍🌈
+        ("\u26d3\u200d\U0001f4a5", "\u26d3\ufe0f\u200d\U0001f4a5"),  # ⛓‍💥 vs ⛓️‍💥
+        (
+            "\U0001f3f3\u200d\u26a7\ufe0f",
+            "\U0001f3f3\ufe0f\u200d\u26a7\ufe0f",
+        ),  # 🏳‍⚧️ vs 🏳️‍⚧️
+        (
+            "\U0001f441\u200d\U0001f5e8\ufe0f",
+            "\U0001f441\ufe0f\u200d\U0001f5e8\ufe0f",
+        ),  # 👁‍🗨️ vs 👁️‍🗨️
+    )
+
+    line_text = " ".join(unq for unq, _ in pairs)
+    assert cell_len(line_text) == 17  # 6 * 2 + 5 spaces
+    panel_lines = _render(Panel.fit(line_text), width=40)
+    assert len(panel_lines) == 3
+    assert [cell_len(line) for line in panel_lines] == [21, 21, 21]
+    assert line_text in panel_lines[1]
+
+    table = Table(box=box.SQUARE, show_header=True)
+    table.add_column("Unqualified")
+    table.add_column("Qualified")
+    for unq, qual in pairs:
+        assert cell_len(unq) == cell_len(qual) == 2
+        table.add_row(f"{unq} OK", f"{qual} OK")
+
+    table_lines = _render(table, width=40)
+    assert len(table_lines) == 10  # top + header + sep + 6 rows + bottom
+    assert len({cell_len(line) for line in table_lines}) == 1
+    expected_width = cell_len(table_lines[0])
+    for row in table_lines[3:-1]:
+        assert row.startswith("│") and row.endswith("│")
+        assert cell_len(row) == expected_width

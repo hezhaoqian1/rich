@@ -233,21 +233,28 @@ def _can_zwj_join(next_character: str, pair_regional_indicators: bool) -> bool:
     return True
 
 
-def _zwj_vs16_character(
+def _zwj_widen_and_vs16_character(
     last_measured_character: str | None,
     joined_character: str,
     narrow_to_wide: frozenset[str],
-) -> str | None:
-    """Return ``joined_character`` if a narrow emoji ZWJ sequence may still widen on a following VS16."""
+    widen_emoji: bool,
+    unicode_version: str,
+) -> tuple[int, str | None]:
+    """Return ``(width_delta, next_vs16_character)`` for a ZWJ-joined character."""
     if (
         last_measured_character is not None
         and not last_measured_character.isascii()
         and last_measured_character in narrow_to_wide
         and not joined_character.isascii()
-        and joined_character in narrow_to_wide
     ):
-        return joined_character
-    return None
+        if (
+            widen_emoji
+            and _get_character_cell_size(joined_character, unicode_version) == 2
+        ):
+            return 1, None
+        if joined_character in narrow_to_wide:
+            return 0, joined_character
+    return 0, None
 
 
 def _cell_len(text: str, unicode_version: str) -> int:
@@ -285,7 +292,7 @@ def _cell_len(text: str, unicode_version: str) -> int:
     resolved_version = _resolve_unicode_version(unicode_version)
     cell_table = _load_cell_table(resolved_version)
     narrow_to_wide = cell_table.narrow_to_wide
-    widen_skin_tone = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
+    widen_emoji = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
     pair_regional_indicators = resolved_version not in _PRE_RI_VERSIONS
     total_width = 0
     last_measured_character: str | None = None
@@ -301,9 +308,14 @@ def _cell_len(text: str, unicode_version: str) -> int:
                 joined_character = text[index + 1]
                 if _can_zwj_join(joined_character, pair_regional_indicators):
                     index += 1
-                    last_measured_character = _zwj_vs16_character(
-                        last_measured_character, joined_character, narrow_to_wide
+                    zwj_widen, last_measured_character = _zwj_widen_and_vs16_character(
+                        last_measured_character,
+                        joined_character,
+                        narrow_to_wide,
+                        widen_emoji,
+                        resolved_version,
                     )
+                    total_width += zwj_widen
                     last_character_width = 0
                 else:
                     last_measured_character = None
@@ -320,7 +332,7 @@ def _cell_len(text: str, unicode_version: str) -> int:
                 total_width += character_width
             else:
                 if (
-                    widen_skin_tone
+                    widen_emoji
                     and character in _SKIN_TONE_MODIFIERS
                     and last_character_width == 1
                     and last_measured_character in _NARROW_EMOJI_MODIFIER_BASES
@@ -353,7 +365,7 @@ def split_graphemes(
     resolved_version = _resolve_unicode_version(unicode_version)
     cell_table = _load_cell_table(resolved_version)
     narrow_to_wide = cell_table.narrow_to_wide
-    widen_skin_tone = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
+    widen_emoji = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
     pair_regional_indicators = resolved_version not in _PRE_RI_VERSIONS
     codepoint_count = len(text)
     index = 0
@@ -374,12 +386,19 @@ def split_graphemes(
                 # zero width joiner
                 # Only join with the following character if preceded by a visible character.
                 # Also handles the case where a ZWJ is at the end of the string, and has nothing to join.
+                zwj_widen = 0
                 if total_width and index < (codepoint_count - 1):
                     joined_character = text[index + 1]
                     if _can_zwj_join(joined_character, pair_regional_indicators):
                         index += 2
-                        last_measured_character = _zwj_vs16_character(
-                            last_measured_character, joined_character, narrow_to_wide
+                        zwj_widen, last_measured_character = (
+                            _zwj_widen_and_vs16_character(
+                                last_measured_character,
+                                joined_character,
+                                narrow_to_wide,
+                                widen_emoji,
+                                resolved_version,
+                            )
                         )
                         last_character_width = 0
                     else:
@@ -389,6 +408,9 @@ def split_graphemes(
                     index += 1
                     last_measured_character = None
                 start, _end, cell_length = spans[-1]
+                if zwj_widen:
+                    cell_length += zwj_widen
+                    total_width += zwj_widen
                 spans[-1] = (start, index, cell_length)
             else:
                 # variation selector 16
@@ -431,7 +453,7 @@ def split_graphemes(
                 # zero width characters are associated with the previous character
                 start, _end, cell_length = spans[-1]
                 if (
-                    widen_skin_tone
+                    widen_emoji
                     and character in _SKIN_TONE_MODIFIERS
                     and last_character_width == 1
                     and last_measured_character in _NARROW_EMOJI_MODIFIER_BASES
@@ -468,7 +490,7 @@ def _split_text(
     resolved_version = _resolve_unicode_version(unicode_version)
     cell_table = _load_cell_table(resolved_version)
     narrow_to_wide = cell_table.narrow_to_wide
-    widen_skin_tone = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
+    widen_emoji = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
     pair_regional_indicators = resolved_version not in _PRE_RI_VERSIONS
     get_char_size = _get_character_cell_size
 
@@ -495,9 +517,16 @@ def _split_text(
                     joined_character = text[index + 1]
                     if _can_zwj_join(joined_character, pair_regional_indicators):
                         index += 2
-                        last_measured_character = _zwj_vs16_character(
-                            last_measured_character, joined_character, narrow_to_wide
+                        zwj_widen, last_measured_character = (
+                            _zwj_widen_and_vs16_character(
+                                last_measured_character,
+                                joined_character,
+                                narrow_to_wide,
+                                widen_emoji,
+                                resolved_version,
+                            )
                         )
+                        total_width += zwj_widen
                         last_character_width = 0
                     else:
                         index += 1
@@ -550,7 +579,7 @@ def _split_text(
         else:
             if has_span:
                 if (
-                    widen_skin_tone
+                    widen_emoji
                     and character in _SKIN_TONE_MODIFIERS
                     and last_character_width == 1
                     and last_measured_character in _NARROW_EMOJI_MODIFIER_BASES
