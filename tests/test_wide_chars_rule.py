@@ -7,10 +7,13 @@ import io
 
 import pytest
 
+from rich._unicode_data._versions import VERSIONS
 from rich.align import AlignMethod
 from rich.cells import cell_len
 from rich.console import Console
+from rich.panel import Panel
 from rich.rule import Rule
+from rich.table import Table
 from rich.text import Span, Text
 
 
@@ -183,3 +186,133 @@ def test_rule_line_backward_compatible_two_arg_call() -> None:
     rule_line = Rule(characters="=")._rule_line(1, 5)
     assert rule_line.plain == "====="
     assert cell_len(rule_line.plain) == 5
+
+
+def _render_rule_plain(rule: Rule, width: int) -> str:
+    console = _make_console(width=width)
+    options = dataclasses.replace(console.options, max_width=width)
+    return "".join(seg.text for seg in console.render(rule, options))
+
+
+def test_rule_zwj_title_wide_chars_preserves_trailing_fill_space() -> None:
+    """Multi-codepoint titles with trailing fill space are not shrunk by Text.rstrip_end."""
+    # Exact Spot-Check Defect 6 reproducer: len('👨‍👩‍👧‍👦 中 ') == 10 > width == 6 == cell_len
+    rendered_left = _render_rule_plain(
+        Rule("👨‍👩‍👧‍👦", characters="中文", align="left"), width=6
+    )
+    assert rendered_left == "👨‍👩‍👧‍👦 中 \n"
+    assert cell_len(rendered_left.rstrip("\n")) == 6
+
+    rendered_center = _render_rule_plain(
+        Rule("👨‍👩‍👧‍👦", characters="中文", align="center"), width=6
+    )
+    assert rendered_center == "  👨‍👩‍👧‍👦  \n"
+    assert cell_len(rendered_center.rstrip("\n")) == 6
+
+    rendered_right = _render_rule_plain(
+        Rule("👨‍👩‍👧‍👦 ", characters="─", align="right"), width=8
+    )
+    assert rendered_right == "──── 👨‍👩‍👧‍👦 \n"
+    assert cell_len(rendered_right.rstrip("\n")) == 8
+
+    # end="" also preserves exact 6 cells without trailing newline
+    rendered_no_end = _render_rule_plain(
+        Rule("👨‍👩‍👧‍👦", characters="中文", align="left", end=""), width=6
+    )
+    assert rendered_no_end == "👨‍👩‍👧‍👦 中 "
+    assert cell_len(rendered_no_end) == 6
+
+    # Untitled _rule_line path with multi-codepoint wide characters at odd widths
+    rendered_untitled = _render_rule_plain(Rule("", characters="👨‍👩‍👧‍👦"), width=3)
+    assert rendered_untitled == "👨‍👩‍👧‍👦 \n"
+    assert cell_len(rendered_untitled.rstrip("\n")) == 3
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize(
+    "title",
+    [
+        "",
+        "👨‍👩‍👧‍👦",
+        "1️⃣",
+        "☀️",
+        "☝🏽",
+        "🇨🇳",
+        "e\u0301",
+        "\u200d🔥",
+        "👨‍👩‍👧‍👦\n换行",
+    ],
+)
+@pytest.mark.parametrize("characters", ["中文", "🚀", "—", "─", " ", "👨‍👩‍👧‍👦"])
+def test_rule_multi_codepoint_graphemes_exact_width_1_to_12(
+    align: AlignMethod, title: str, characters: str
+) -> None:
+    """Rule keeps exact single-line cell width 1..12 across multi-codepoint graphemes and wide fills."""
+    console = _make_console(width=12)
+    rule = Rule(title, characters=characters, align=align)
+    for width in range(1, 13):
+        options = dataclasses.replace(console.options, max_width=width)
+        rendered = "".join(seg.text for seg in console.render(rule, options))
+        lines = rendered.splitlines()
+        assert len(lines) == 1
+        assert cell_len(lines[0]) == width
+
+
+def test_rule_in_panel_and_table_preserves_styled_trailing_fill() -> None:
+    """Rule inside Panel, Panel.fit, and Table preserves full width and styled trailing fill cells."""
+    rule = Rule("👨‍👩‍👧‍👦", characters="中文", align="left", style="red on blue")
+
+    panel_console = _make_console(width=20)
+    panel_console.print(Panel(rule, width=10))
+    panel_plain_lines = panel_console.export_text(
+        clear=False, styles=False
+    ).splitlines()
+    panel_styled = panel_console.export_text(styles=True)
+    assert len(panel_plain_lines) == 3
+    assert all(cell_len(line) == 10 for line in panel_plain_lines)
+    assert "👨‍👩‍👧‍👦 中 " in panel_plain_lines[1]
+    assert "\x1b[31;44m中 \x1b[0m" in panel_styled
+
+    fit_console = _make_console(width=20)
+    fit_console.print(Panel.fit(rule))
+    fit_lines = fit_console.export_text(styles=False).splitlines()
+    assert len(fit_lines) == 3
+    assert len({cell_len(line) for line in fit_lines}) == 1
+
+    table = Table(width=10)
+    table.add_column("A", width=6)
+    table.add_row(rule)
+    table_console = _make_console(width=20)
+    table_console.print(table)
+    table_plain_lines = table_console.export_text(
+        clear=False, styles=False
+    ).splitlines()
+    table_styled = table_console.export_text(styles=True)
+    assert all(cell_len(line) == 10 for line in table_plain_lines)
+    assert any("👨‍👩‍👧‍👦 中 " in line for line in table_plain_lines)
+    assert "\x1b[31;44m中 \x1b[0m" in table_styled
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_rule_exact_width_across_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Rule renders exact cell width across widths 1..12 for all 21 supported Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    console = _make_console(width=12)
+    titles = ("", "👨‍👩‍👧‍👦", "1️⃣", "☀️", "☝🏽", "🇨🇳", "e\u0301")
+    char_sets = (" ", "─", "中文", "🚀", "—", "👨‍👩‍👧‍👦")
+    alignments: tuple[AlignMethod, ...] = ("left", "center", "right")
+
+    for title in titles:
+        for characters in char_sets:
+            for align in alignments:
+                rule = Rule(title, characters=characters, align=align)
+                for width in range(1, 13):
+                    options = dataclasses.replace(console.options, max_width=width)
+                    rendered = "".join(
+                        seg.text for seg in console.render(rule, options)
+                    )
+                    lines = rendered.splitlines()
+                    assert len(lines) == 1
+                    assert cell_len(lines[0], unicode_version=unicode_version) == width

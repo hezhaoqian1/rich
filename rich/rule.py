@@ -74,7 +74,7 @@ class Rule(JupyterMixin):
             yield self._rule_line(chars_len, width, characters)
             return
 
-        rule_text = Text(end=self.end)
+        rule_text = Text(end=self.end, no_wrap=True)
         if self.align == "center":
             title_text.truncate(truncate_width, overflow="ellipsis")
             side_width = (width - cell_len(title_text.plain)) // 2
@@ -110,7 +110,7 @@ class Rule(JupyterMixin):
         self, chars_len: int, width: int, characters: str | None = None
     ) -> Text:
         chars = self.characters if characters is None else characters
-        rule_text = Text(chars * ((width // chars_len) + 1), self.style)
+        rule_text = Text(chars * ((width // chars_len) + 1), self.style, no_wrap=True)
         rule_text.truncate(width)
         rule_text.plain = set_cell_size(rule_text.plain, width)
         return rule_text
