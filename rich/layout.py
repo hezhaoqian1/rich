@@ -173,7 +173,7 @@ class Layout:
     @property
     def renderable(self) -> RenderableType:
         """Layout renderable."""
-        return self if self._children else self._renderable
+        return self if self.children else self._renderable
 
     @property
     def children(self) -> list["Layout"]:
@@ -391,15 +391,30 @@ class Layout:
             render_map = self.render(console, options.update_dimensions(width, height))
             self._render_map = render_map
             layout_lines: list[list[Segment]] = [[] for _ in range(height)]
+            row_widths = [0] * height
             _islice = islice
-            for region, lines in render_map.values():
-                _x, y, _layout_width, layout_height = region
-                for row, line in zip(
-                    _islice(layout_lines, y, y + layout_height), lines
-                ):
+            _Segment = Segment
+            for region, lines in sorted(render_map.values(), key=itemgetter(0)):
+                x, y, layout_width, layout_height = region
+                start_y = max(0, y)
+                end_y = min(height, y + layout_height)
+                if start_y >= end_y:
+                    continue
+                line_iter: Iterable[list[Segment]] = (
+                    _islice(lines, start_y - y, None) if y < 0 else lines
+                )
+                effective_width = max(0, layout_width)
+                for row_index, line in zip(range(start_y, end_y), line_iter):
+                    row = layout_lines[row_index]
+                    row_width = row_widths[row_index]
+                    gap = x - row_width
+                    if gap > 0 and effective_width > 0:
+                        row.append(_Segment(" " * gap))
+                        row_width = x
                     row.extend(line)
+                    row_widths[row_index] = row_width + effective_width
 
-            new_line = Segment.line()
+            new_line = _Segment.line()
             for layout_row in layout_lines:
                 yield from layout_row
                 yield new_line

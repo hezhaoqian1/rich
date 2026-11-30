@@ -19,10 +19,12 @@ from rich.console import (
     OverflowMethod,
     RenderableType,
 )
+from rich.layout import Layout, LayoutRender, RenderMap
 from rich.measure import Measurement
 from rich.padding import Padding, PaddingDimensions
 from rich.panel import Panel
 from rich.pretty import Pretty
+from rich.region import Region
 from rich.rule import Rule
 from rich.segment import Segment
 from rich.style import Style
@@ -900,3 +902,315 @@ def test_padding_vertical_height_underflow_and_negative_vertical_pad() -> None:
         text_lines = ["".join(seg.text for seg in line) for line in seg_lines]
         assert text_lines == ["中文测试  ", "          ", "          "]
         assert [cell_len(line) for line in text_lines] == [10, 10, 10]
+
+
+def test_layout_horizontal_gap_when_left_column_shorter_than_right_pane() -> None:
+    """Hiding a flexible left child keeps the adjacent right pane aligned at region.x without shearing."""
+    console = _make_console(60)
+    layout = Layout()
+    layout.split_row(
+        Layout(name="sidebar", size=20),
+        Layout(Panel("主监控面板 🚀", title="仪表盘"), name="main"),
+    )
+    layout["sidebar"].split_column(
+        Layout(Panel("状态 ✅"), name="status", size=4),
+        Layout(Panel("日志"), name="logs"),
+    )
+    layout["logs"].visible = False
+
+    seg_lines = list(
+        Segment.split_lines(
+            console.render(layout, console.options.update_dimensions(60, 10))
+        )
+    )
+    text_lines = ["".join(seg.text for seg in line) for line in seg_lines]
+
+    assert len(text_lines) == 10
+    assert [cell_len(line) for line in text_lines] == [60] * 10
+    _assert_no_dangling_marks(text_lines)
+
+    # Rows 0..3 have the 20-cell status panel on the left; rows 4..9 must have 20 leading spaces
+    assert text_lines[0].startswith("╭")
+    assert text_lines[3].startswith("╰")
+    for row_idx in range(4, 10):
+        assert text_lines[row_idx].startswith(" " * 20)
+        right_slice = text_lines[row_idx][20:]
+        assert cell_len(right_slice) == 40
+        expected_left_edge = "╰" if row_idx == 9 else "│"
+        expected_right_edge = "╯" if row_idx == 9 else "│"
+        assert right_slice.startswith(expected_left_edge)
+        assert right_slice.endswith(expected_right_edge)
+
+    assert "主监控面板 🚀" in text_lines[1]
+    assert "状态 ✅" in text_lines[1]
+
+    # Multi-column staircase: col1 height=3 (x=0..15), col2 height=6 (x=15..30), col3 height=10 (x=30..60)
+    stair = Layout()
+    stair.split_row(
+        Layout(name="col1", size=15),
+        Layout(name="col2", size=15),
+        Layout(Panel("右列监控 🚀"), name="col3"),
+    )
+    stair["col1"].split_column(
+        Layout(Panel("左"), name="c1_top", size=3),
+        Layout(name="c1_rest", visible=False),
+    )
+    stair["col2"].split_column(
+        Layout(Panel("中"), name="c2_top", size=6),
+        Layout(name="c2_rest", visible=False),
+    )
+    stair_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(stair, console.options.update_dimensions(60, 10))
+        )
+    ]
+    assert len(stair_lines) == 10
+    assert [cell_len(line) for line in stair_lines] == [60] * 10
+    for row_idx in range(3, 6):
+        assert stair_lines[row_idx].startswith(" " * 15)
+        assert stair_lines[row_idx][15] in ("│", "╰")
+    for row_idx in range(6, 10):
+        assert stair_lines[row_idx].startswith(" " * 30)
+        assert stair_lines[row_idx][30] in ("│", "╰")
+
+
+def test_layout_nested_split_row_fixed_left_pane_and_edge_regions() -> None:
+    """Nested fixed-width split_row gaps, out-of-order render_map, and y<0 regions align cleanly."""
+    console = _make_console(60)
+
+    # 1. Nested split_row where left_group (size=20) only has a visible child of size=12
+    layout = Layout()
+    layout.split_row(
+        Layout(name="left_group", size=20),
+        Layout(Panel("主监控面板 🚀"), name="right"),
+    )
+    layout["left_group"].split_row(
+        Layout(Panel("导航"), name="nav", size=12),
+        Layout(Panel("详情"), name="detail"),
+    )
+    layout["detail"].visible = False
+
+    text_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(layout, console.options.update_dimensions(60, 6))
+        )
+    ]
+    assert len(text_lines) == 6
+    assert [cell_len(line) for line in text_lines] == [60] * 6
+    for row_idx, line in enumerate(text_lines):
+        # First 12 cells are nav panel, next 8 cells are spaces, remaining 40 cells are right panel
+        prefix_cells = 0
+        split_at_12 = 0
+        for idx, ch in enumerate(line):
+            prefix_cells += cell_len(ch)
+            if prefix_cells == 12:
+                split_at_12 = idx + 1
+                break
+        assert line[split_at_12 : split_at_12 + 8] == " " * 8
+        right_part = line[split_at_12 + 8 :]
+        assert cell_len(right_part) == 40
+        expected_left = "╭" if row_idx == 0 else ("╰" if row_idx == 5 else "│")
+        expected_right = "╮" if row_idx == 0 else ("╯" if row_idx == 5 else "│")
+        assert right_part.startswith(expected_left)
+        assert right_part.endswith(expected_right)
+
+    # 2. Out-of-order RenderMap (right pane emitted before left pane) still renders left-to-right
+    class _OutOfOrderLayout(Layout):
+        def render(self, console: Console, options: ConsoleOptions) -> RenderMap:
+            left_leaf = Layout(name="left_leaf")
+            right_leaf = Layout(name="right_leaf")
+            left_lines = [[Segment("L" * 10)] for _ in range(2)]
+            right_lines = [[Segment("R" * 10)] for _ in range(4)]
+            return {
+                right_leaf: LayoutRender(Region(20, 0, 10, 4), right_lines),
+                left_leaf: LayoutRender(Region(0, 0, 10, 2), left_lines),
+            }
+
+    out_of_order_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(
+                _OutOfOrderLayout(), console.options.update_dimensions(30, 4)
+            )
+        )
+    ]
+    assert out_of_order_lines == [
+        "L" * 10 + " " * 10 + "R" * 10,
+        "L" * 10 + " " * 10 + "R" * 10,
+        " " * 20 + "R" * 10,
+        " " * 20 + "R" * 10,
+    ]
+
+    # 3. Regions with y < 0 (partially clipped at top), y >= height (offscreen), or width == 0
+    class _ClippedRegionLayout(Layout):
+        def render(self, console: Console, options: ConsoleOptions) -> RenderMap:
+            top_clipped = Layout(name="top_clipped")
+            bottom_offscreen = Layout(name="bottom_offscreen")
+            zero_width = Layout(name="zero_width")
+            return {
+                top_clipped: LayoutRender(
+                    Region(4, -1, 6, 3),
+                    [[Segment("AAAAAA")], [Segment("BBBBBB")], [Segment("CCCCCC")]],
+                ),
+                bottom_offscreen: LayoutRender(
+                    Region(0, 10, 6, 2),
+                    [[Segment("ZZZZZZ")], [Segment("ZZZZZZ")]],
+                ),
+                zero_width: LayoutRender(
+                    Region(10, 2, 0, 2),
+                    [[Segment("")], [Segment("")]],
+                ),
+            }
+
+    clipped_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(
+                _ClippedRegionLayout(), console.options.update_dimensions(20, 4)
+            )
+        )
+    ]
+    assert clipped_lines == ["    BBBBBB", "    CCCCCC", "", ""]
+
+
+def test_layout_all_children_hidden_renders_fallback_without_recursion() -> None:
+    """Hiding all children of a split Layout renders its fallback renderable without RecursionError."""
+    console = _make_console(60)
+
+    # 1. Root split Layout with explicit Chinese fallback Panel
+    fallback_panel = Panel("全部隐藏占位 🚀")
+    root = Layout(fallback_panel, name="root")
+    root.split_column(Layout(Panel("甲"), name="a"), Layout(Panel("乙"), name="b"))
+    root["a"].visible = False
+    root["b"].visible = False
+
+    assert root.children == []
+    root_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(root, console.options.update_dimensions(40, 5))
+        )
+    ]
+    hidden_renderable: RenderableType = root.renderable
+    assert hidden_renderable is fallback_panel
+    assert len(root_lines) == 5
+    assert [cell_len(line) for line in root_lines] == [40] * 5
+    assert "全部隐藏占位 🚀" in "\n".join(root_lines)
+
+    # Re-enabling a child restores split rendering
+    root["a"].visible = True
+    restored_renderable: RenderableType = root.renderable
+    assert restored_renderable is root
+    restored_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(root, console.options.update_dimensions(40, 5))
+        )
+    ]
+    assert "甲" in "\n".join(restored_lines)
+    assert "全部隐藏占位 🚀" not in "\n".join(restored_lines)
+
+    # 2. Root split Layout with default _Placeholder renderable
+    placeholder_root = Layout(name="root")
+    placeholder_root.split_row(Layout(name="left"), Layout(name="right"))
+    placeholder_root["left"].visible = False
+    placeholder_root["right"].visible = False
+
+    placeholder_renderable: RenderableType = placeholder_root.renderable
+    assert placeholder_renderable is placeholder_root._renderable
+    placeholder_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(placeholder_root, console.options.update_dimensions(40, 6))
+        )
+    ]
+    assert len(placeholder_lines) == 6
+    assert [cell_len(line) for line in placeholder_lines] == [40] * 6
+    assert "'root' (40 x 6)" in placeholder_lines[0]
+
+    # 3. Nested split pane with all children hidden beside a visible sibling pane
+    dashboard = Layout(name="dashboard")
+    dashboard.split_row(
+        Layout(Panel("侧边栏空 📋"), name="sidebar", size=20),
+        Layout(Panel("主监控面板 🚀"), name="main"),
+    )
+    dashboard["sidebar"].split_column(
+        Layout(Panel("状态"), name="status"),
+        Layout(Panel("日志"), name="logs"),
+    )
+    dashboard["status"].visible = False
+    dashboard["logs"].visible = False
+
+    dash_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(dashboard, console.options.update_dimensions(60, 6))
+        )
+    ]
+    assert len(dash_lines) == 6
+    assert [cell_len(line) for line in dash_lines] == [60] * 6
+    assert "侧边栏空 📋" in dash_lines[1]
+    assert "主监控面板 🚀" in dash_lines[1]
+
+
+def test_layout_gap_free_tiling_zero_extra_space_segments() -> None:
+    """Normal gap-free layouts emit exact upstream segments with zero extra padding segments."""
+    console = _make_console(60)
+    layout = Layout(name="root")
+    layout.split_column(
+        Layout(Panel("顶部标题 🚀"), name="header", size=3),
+        Layout(name="body"),
+        Layout(Panel("底部状态 ✅"), name="footer", size=3),
+    )
+    layout["body"].split_row(
+        Layout(Panel("左侧栏"), name="left", size=20),
+        Layout(Panel("主内容区"), name="right"),
+    )
+
+    options = console.options.update_dimensions(60, 10)
+    raw_outputs = list(layout.__rich_console__(console, options))
+    emitted_segments = [item for item in raw_outputs if isinstance(item, Segment)]
+    assert len(emitted_segments) == len(raw_outputs)
+    emitted_rows = list(Segment.split_lines(emitted_segments))
+
+    # Build expected rows by directly concatenating render_map lines (upstream gap-free semantics)
+    expected_rows: list[list[Segment]] = [[] for _ in range(10)]
+    for region, lines in layout.map.values():
+        _x, y, _w, h = region
+        for row_idx, line in zip(range(y, y + h), lines):
+            expected_rows[row_idx].extend(line)
+
+    assert emitted_rows == expected_rows
+    assert [sum(seg.cell_length for seg in row) for row in emitted_rows] == [60] * 10
+
+    # Also verify exact text parity with upstream test_render layout on all platforms
+    plain_console = Console(
+        file=io.StringIO(),
+        width=60,
+        height=10,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    upstream_layout = Layout(name="root")
+    upstream_layout.split_column(Layout(name="top"), Layout(name="bottom"))
+    upstream_layout["top"].update(Panel("foo"))
+    upstream_layout["bottom"].split_row(Layout(name="left"), Layout(name="right"))
+    upstream_layout["left"].update("foobar")
+    with plain_console.capture() as capture:
+        plain_console.print(upstream_layout, height=10)
+    expected = (
+        "╭──────────────────────────────────────────────────────────╮\n"
+        "│ foo                                                      │\n"
+        "│                                                          │\n"
+        "│                                                          │\n"
+        "╰──────────────────────────────────────────────────────────╯\n"
+        "foobar                        ╭───── 'right' (30 x 5) ─────╮\n"
+        "                              │                            │\n"
+        "                              │    Layout(name='right')    │\n"
+        "                              │                            │\n"
+        "                              ╰────────────────────────────╯\n"
+    )
+    assert capture.get() == expected
