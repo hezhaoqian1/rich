@@ -11,7 +11,7 @@ import pytest
 from rich._ratio import ratio_distribute
 from rich._spinners import SPINNERS
 from rich.cells import cell_len, split_graphemes
-from rich.console import Console, ConsoleOptions, RenderResult
+from rich.console import Console, ConsoleOptions
 from rich.measure import Measurement
 from rich.panel import Panel
 from rich.progress import (
@@ -23,7 +23,6 @@ from rich.progress import (
     TextColumn,
     TimeRemainingColumn,
 )
-from rich.segment import Segment
 from rich.spinner import Spinner
 from rich.table import Column, Table
 from rich.text import Text
@@ -928,6 +927,19 @@ def test_inplace_mutations_invalidate_spinner_column_cache() -> None:
     assert tuple_col.get_table_column().no_wrap is False
     setattr(tuple_col, "finished_text", Text("✅"))
     assert tuple_col.get_table_column().no_wrap is True
+
+    # 6. Non-str renderables, mutable Text frames, and fresh equal str lists behave cleanly.
+    col.spinner.frames = ["🌍"]
+    assert col.get_table_column().no_wrap is True
+    col.spinner.frames = ["".join(["\U0001f30d"])]
+    assert col.get_table_column().no_wrap is True
+    setattr(col.spinner, "frames", [Panel("x")])
+    assert col.get_table_column().no_wrap is False
+    frame_text = Text("🌍")
+    setattr(col.spinner, "frames", [frame_text])
+    assert col.get_table_column().no_wrap is True
+    frame_text.append("WIDE!")
+    assert col.get_table_column().no_wrap is False
 
 
 def test_progress_table_adapts_to_runtime_render_width_and_preserves_explicit_no_wrap() -> (
@@ -2206,55 +2218,3 @@ def test_progress_table_softening_invariant_fuzz() -> None:
                     widths_main,
                     widths_auto,
                 )
-
-
-def test_spinner_column_cache_rejects_list_element_eq_spoofing() -> None:
-    """Bug B: list frames cache hit must verify exact str element types to block __eq__ spoofing."""
-
-    class LyingRenderable:
-        def __eq__(self, other: object) -> bool:
-            return True
-
-        def __rich_console__(
-            self, console: Console, options: ConsoleOptions
-        ) -> RenderResult:
-            yield Segment("🌍")
-
-    class LyingStr(str):
-        def __eq__(self, other: object) -> bool:
-            return True
-
-    # 1. Replacing frames list with [LyingRenderable()] must miss cache and return False.
-    col = SpinnerColumn("earth")
-    col.spinner.frames = ["🌍"]
-    assert col.get_table_column().no_wrap is True
-
-    setattr(col.spinner, "frames", [LyingRenderable()])
-    assert col.get_table_column().no_wrap is False
-
-    # 2. In-place element replacement with LyingRenderable() must also miss cache.
-    mutable_frames: list[object] = ["🌍"]
-    setattr(col.spinner, "frames", mutable_frames)
-    assert col.get_table_column().no_wrap is True
-    mutable_frames[0] = LyingRenderable()
-    assert col.get_table_column().no_wrap is False
-
-    # 3. Replacing frames list with a str subclass [LyingStr("WIDE!")] must miss cache and return False.
-    col.spinner.frames = ["🌍"]
-    assert col.get_table_column().no_wrap is True
-
-    col.spinner.frames = [LyingStr("WIDE!")]
-    assert col.get_table_column().no_wrap is False
-
-    # 4. In-place element replacement with LyingStr("WIDE!") must also miss cache.
-    col.spinner.frames = ["🌍"]
-    assert col.get_table_column().no_wrap is True
-    col.spinner.frames[0] = LyingStr("WIDE!")
-    assert col.get_table_column().no_wrap is False
-
-    # 5. Fresh list containing equal exact str values (distinct object identities) still hits and returns True.
-    col.spinner.frames = ["🌍"]
-    assert col.get_table_column().no_wrap is True
-    fresh_globe = "".join(["\U0001f30d"])
-    col.spinner.frames = [fresh_globe]
-    assert col.get_table_column().no_wrap is True

@@ -10,7 +10,7 @@ from datetime import timedelta
 from io import RawIOBase, UnsupportedOperation
 from math import ceil
 from mmap import mmap
-from operator import is_, length_hint
+from operator import length_hint
 from os import PathLike, stat
 from threading import Event, RLock, Thread
 from types import TracebackType
@@ -570,15 +570,14 @@ class RenderableColumn(ProgressColumn):
 
 _COMPACT_SPINNER_MAX_WIDTH = 4
 _SpinnerFramesCacheKey = str | list[str] | tuple[str, ...]
+_SpinnerTextCacheKey = tuple[str, int | None]
 _SpinnerCompactCache = tuple[
-    str,
-    _SpinnerFramesCacheKey,
-    str | None,
-    bool,
-    int | None,
-    str,
-    bool,
-    int | None,
+    tuple[
+        str,
+        _SpinnerTextCacheKey | None,
+        _SpinnerTextCacheKey,
+        _SpinnerFramesCacheKey,
+    ],
     bool,
 ]
 
@@ -697,11 +696,7 @@ def _compute_compact_wide(
                 has_wide = True
         return has_wide
 
-    if (
-        isinstance(frames, str)
-        and type(frames) is str
-        and _is_single_cell_widths(frames)
-    ):
+    if isinstance(frames, str) and _is_single_cell_widths(frames):
         if text_plain is not None:
             assembled_measured = _measure_plain_width_and_wide(
                 f"x {text_plain}", 8, unicode_version
@@ -965,132 +960,45 @@ class SpinnerColumn(ProgressColumn):
     def _should_use_compact_no_wrap(self) -> bool:
         """Return cached decision on whether default Column should use no_wrap=True."""
         finished_text: RenderableType = self.finished_text
-        spinner = self.spinner
-        spinner_text = spinner.text
-        frames: Sequence[RenderableType] = spinner.frames
+        finished_key = _extract_plain_and_tab_size(finished_text)
+        if finished_key is None:
+            return False
+
+        spinner_text = self.spinner.text
+        text_key: _SpinnerTextCacheKey | None = None
+        if spinner_text:
+            text_key = _extract_plain_and_tab_size(spinner_text)
+            if text_key is None:
+                return False
+
+        frames: Sequence[RenderableType] = self.spinner.frames
         unicode_version = _resolve_unicode_version("auto")
 
         cached = self._compact_wide_cache
-        if cached is not None and cached[0] == unicode_version:
-            if (
-                cached[6]
-                and type(finished_text) is Text
-                and finished_text.plain == cached[5]
-                and (
-                    finished_text.tab_size is cached[7]
-                    or (
-                        type(finished_text.tab_size) is int
-                        and finished_text.tab_size == cached[7]
-                    )
-                )
-            ) or (
-                not cached[6]
-                and type(finished_text) is str
-                and finished_text == cached[5]
-            ):
-                cached_text_plain = cached[2]
-                if (cached_text_plain is None and not spinner_text) or (
-                    cached_text_plain is not None
-                    and (
-                        (
-                            cached[3]
-                            and type(spinner_text) is Text
-                            and spinner_text.plain == cached_text_plain
-                            and (
-                                spinner_text.tab_size is cached[4]
-                                or (
-                                    type(spinner_text.tab_size) is int
-                                    and spinner_text.tab_size == cached[4]
-                                )
-                            )
-                        )
-                        or (
-                            not cached[3]
-                            and type(spinner_text) is str
-                            and spinner_text == cached_text_plain
-                        )
-                    )
-                ):
-                    cached_frames = cached[1]
-                    if (
-                        (type(frames) is str and frames is cached_frames)
-                        or (type(frames) is tuple and frames is cached_frames)
-                        or (
-                            type(frames) is list
-                            and type(cached_frames) is list
-                            and len(frames) == len(cached_frames)
-                            and (
-                                all(map(is_, frames, cached_frames))
-                                or (
-                                    all(type(frame) is str for frame in frames)
-                                    and frames == cached_frames
-                                )
-                            )
-                        )
-                    ):
-                        return cached[8]
-
-        finished_plain: str | None = None
-        finished_is_text = False
-        finished_tab_size: int | None = None
-        finished_cacheable = True
-        if type(finished_text) is Text:
-            finished_plain = finished_text.plain
-            finished_is_text = True
-            finished_tab_size = finished_text.tab_size
-            finished_cacheable = (
-                finished_tab_size is None or type(finished_tab_size) is int
-            )
-        elif type(finished_text) is str:
-            finished_plain = finished_text
-        elif not isinstance(finished_text, (str, Text)):
-            return False
-
-        text_plain: str | None = None
-        text_is_text = False
-        text_tab_size: int | None = None
-        text_cacheable = True
-        if not spinner_text:
-            pass
-        elif type(spinner_text) is Text:
-            text_plain = spinner_text.plain
-            text_is_text = True
-            text_tab_size = spinner_text.tab_size
-            text_cacheable = text_tab_size is None or type(text_tab_size) is int
-        elif type(spinner_text) is str:
-            text_plain = spinner_text
-        elif isinstance(spinner_text, (str, Text)):
-            text_cacheable = False
-        else:
-            return False
+        if cached is not None:
+            cached_key, cached_result = cached
+            if cached_key == (unicode_version, text_key, finished_key, frames):
+                return cached_result
 
         result = _compute_compact_wide(
             frames, spinner_text, finished_text, unicode_version
         )
 
-        if finished_plain is not None and finished_cacheable and text_cacheable:
-            frames_snapshot: _SpinnerFramesCacheKey | None = None
-            if type(frames) is str:
-                frames_snapshot = frames
-            elif type(frames) is tuple and all(type(frame) is str for frame in frames):
-                frames_snapshot = frames
-            elif type(frames) is list and all(type(frame) is str for frame in frames):
-                frames_snapshot = frames.copy()
-            if frames_snapshot is not None:
-                self._compact_wide_cache = (
-                    unicode_version,
-                    frames_snapshot,
-                    text_plain,
-                    text_is_text,
-                    text_tab_size,
-                    finished_plain,
-                    finished_is_text,
-                    finished_tab_size,
-                    result,
+        frames_snapshot: _SpinnerFramesCacheKey | None = None
+        if isinstance(frames, str):
+            frames_snapshot = frames
+        elif isinstance(frames, (list, tuple)):
+            frame_strings = [frame for frame in frames if isinstance(frame, str)]
+            if len(frame_strings) == len(frames):
+                frames_snapshot = (
+                    tuple(frame_strings) if isinstance(frames, tuple) else frame_strings
                 )
-            else:
-                self._compact_wide_cache = None
 
+        self._compact_wide_cache = (
+            ((unicode_version, text_key, finished_key, frames_snapshot), result)
+            if frames_snapshot is not None
+            else None
+        )
         return result
 
     def get_table_column(self) -> Column:
