@@ -383,146 +383,61 @@ class Table(JupyterMixin):
                 and "_measure_column" not in self.__dict__
             )
 
-            if final_total_width < 1:
-                if default_measure_col:
-                    measurements = [Measurement(0, 0)] * len(columns)
-                else:
-                    zero_options = options.update_width(0)
-                    measurements = [
-                        _measure_column(console, zero_options, column)
-                        for column in columns
-                    ]
-            elif collapsed_widths is None or collapsed_ranges is None:
-                if final_total_width == available_width:
-                    measurements = initial_ranges
-                elif final_total_width > available_width or not default_measure_col:
-                    final_options = options.update_width(final_total_width)
-                    measurements = [
-                        _measure_column(console, final_options, column)
-                        for column in columns
-                    ]
-                else:
-                    from .console import Console
-
-                    default_fast_env = (
-                        type(self)._get_cells is Table._get_cells
-                        and "_get_cells" not in self.__dict__
-                        and min(self.padding) >= 0
-                        and type(console) is Console
-                        and "render_str" not in console.__dict__
-                    )
-                    final_options_lazy: "ConsoleOptions | None" = None
-                    measurements = []
-                    append_measurement = measurements.append
-                    for column, init_r in zip(columns, initial_ranges):
-                        if (
-                            init_r.maximum <= final_total_width
-                            and init_r.minimum <= final_total_width
-                            and (
-                                column.width is not None
-                                or (
-                                    default_fast_env
-                                    and type(column) is Column
-                                    and self._is_plain_text_column(column)
-                                )
-                            )
-                        ):
-                            append_measurement(init_r)
-                        else:
-                            if final_options_lazy is None:
-                                final_options_lazy = options.update_width(
-                                    final_total_width
-                                )
-                            append_measurement(
-                                _measure_column(console, final_options_lazy, column)
-                            )
+            if not default_measure_col:
+                final_options = options.update_width(final_total_width)
+                measurements = [
+                    _measure_column(console, final_options, column)
+                    for column in columns
+                ]
+            elif final_total_width < 1:
+                measurements = [Measurement(0, 0)] * len(columns)
+            elif final_total_width == available_width:
+                measurements = initial_ranges
+            elif final_total_width > available_width:
+                final_options = options.update_width(final_total_width)
+                measurements = [
+                    _measure_column(console, final_options, column)
+                    for column in columns
+                ]
             else:
-                upper_known = final_total_width <= available_width
-                final_options_lazy = None
+                from .console import Console
+
+                default_fast_env = (
+                    type(self)._get_cells is Table._get_cells
+                    and "_get_cells" not in self.__dict__
+                    and min(self.padding) >= 0
+                    and type(console) is Console
+                    and "render_str" not in console.__dict__
+                )
+                final_options_lazy: "ConsoleOptions | None" = None
                 measurements = []
                 append_measurement = measurements.append
-                for column, init_r, coll_w, coll_r in zip(
-                    columns, initial_ranges, collapsed_widths, collapsed_ranges
-                ):
-                    eff_w = max(0, coll_w)
-                    if eff_w == final_total_width:
-                        append_measurement(coll_r)
-                    elif eff_w > final_total_width:
-                        if final_total_width == available_width:
-                            append_measurement(init_r)
-                        else:
-                            if final_options_lazy is None:
-                                final_options_lazy = options.update_width(
-                                    final_total_width
-                                )
-                            append_measurement(
-                                _measure_column(console, final_options_lazy, column)
+                for index, (column, init_r) in enumerate(zip(columns, initial_ranges)):
+                    if (
+                        collapsed_widths is not None
+                        and collapsed_ranges is not None
+                        and max(0, collapsed_widths[index]) == final_total_width
+                    ):
+                        append_measurement(collapsed_ranges[index])
+                    elif column.width is not None or (
+                        default_fast_env
+                        and type(column) is Column
+                        and self._is_plain_text_column(column)
+                    ):
+                        append_measurement(
+                            init_r
+                            if (
+                                init_r.maximum <= final_total_width
+                                and init_r.minimum <= final_total_width
                             )
-                    elif eff_w == 0:
-                        if upper_known and init_r == coll_r:
-                            append_measurement(coll_r)
-                        elif final_total_width == available_width:
-                            append_measurement(init_r)
-                        else:
-                            if final_options_lazy is None:
-                                final_options_lazy = options.update_width(
-                                    final_total_width
-                                )
-                            append_measurement(
-                                _measure_column(console, final_options_lazy, column)
-                            )
+                            else init_r.with_maximum(final_total_width)
+                        )
                     else:
-                        min_hit = coll_r.minimum == eff_w and (
-                            not upper_known or coll_r.minimum < init_r.minimum
+                        if final_options_lazy is None:
+                            final_options_lazy = options.update_width(final_total_width)
+                        append_measurement(
+                            _measure_column(console, final_options_lazy, column)
                         )
-                        max_hit = coll_r.maximum == eff_w and (
-                            not upper_known or coll_r.maximum < init_r.maximum
-                        )
-                        if min_hit or max_hit:
-                            probe_w = eff_w + 1
-                            probe = (
-                                init_r
-                                if probe_w == available_width
-                                else _measure_column(
-                                    console, options.update_width(probe_w), column
-                                )
-                            )
-                            min_clamped = min_hit and probe.minimum > coll_r.minimum
-                            max_clamped = max_hit and probe.maximum > coll_r.maximum
-                            if min_clamped or max_clamped:
-                                if probe_w == final_total_width:
-                                    full_r = probe
-                                elif final_total_width == available_width:
-                                    full_r = init_r
-                                else:
-                                    if final_options_lazy is None:
-                                        final_options_lazy = options.update_width(
-                                            final_total_width
-                                        )
-                                    full_r = _measure_column(
-                                        console, final_options_lazy, column
-                                    )
-                                if min_clamped and max_clamped:
-                                    append_measurement(full_r)
-                                else:
-                                    append_measurement(
-                                        Measurement(
-                                            (
-                                                full_r.minimum
-                                                if min_clamped
-                                                else coll_r.minimum
-                                            ),
-                                            (
-                                                full_r.maximum
-                                                if max_clamped
-                                                else coll_r.maximum
-                                            ),
-                                        )
-                                    )
-                            else:
-                                append_measurement(coll_r)
-                        else:
-                            append_measurement(coll_r)
 
         minimum_width = (
             sum(measurement.minimum for measurement in measurements) + extra_width

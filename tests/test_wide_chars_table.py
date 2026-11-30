@@ -13,6 +13,7 @@ from rich import box
 from rich.align import Align, VerticalAlignMethod
 from rich.cells import cell_len, split_graphemes
 from rich.color import ColorSystem
+from rich.columns import Columns
 from rich.console import (
     Console,
     ConsoleOptions,
@@ -2137,8 +2138,8 @@ def test_table_measure_column_respects_column_max_width_fast_and_slow() -> None:
                 _assert_fast_matches_slow_measure_and_render(fast_e, slow_e, width)
 
 
-def test_table_rich_measure_uses_per_column_widths_no_phantom_bloat() -> None:
-    """Table.__rich_measure__ re-measures each column with its own calculated width, not sum(widths)."""
+def test_table_rich_measure_nested_pretty_matches_upstream_parity() -> None:
+    """Table.__rich_measure__ with nested Pretty matches upstream sum(widths) semantics and fast/slow parity."""
     data = {"键甲": "值甲", "键乙": "值乙"}  # single-line=32, wrapped=19
 
     def _build_inner(slow_mode: bool = False) -> Table:
@@ -2150,14 +2151,14 @@ def test_table_rich_measure_uses_per_column_widths_no_phantom_bloat() -> None:
         )  # col0=22, col1=21 (wrapped) or 34
         return inner
 
-    # 1. Panel.fit(2-col CJK + Pretty Table): w=54,56,58,60,62 stay snug at 50 (inner=46), w=63 fits 63 (inner=59)
+    # 1. Panel.fit(2-col CJK + Pretty Table) across w=50..63 matches upstream Table.__rich_measure__
     for console_w, expected_inner_w, expected_panel_w in (
         (50, 46, 50),
-        (54, 46, 50),
-        (56, 46, 50),
-        (58, 46, 50),
-        (60, 46, 50),
-        (62, 46, 50),
+        (54, 50, 54),
+        (56, 52, 56),
+        (58, 54, 58),
+        (60, 56, 60),
+        (62, 58, 62),
         (63, 59, 63),
     ):
         inner = _build_inner(False)
@@ -2179,15 +2180,12 @@ def test_table_rich_measure_uses_per_column_widths_no_phantom_bloat() -> None:
         panel_lines = panel_con.export_text(styles=False).splitlines()
         assert panel_lines
         assert all(cell_len(line) == expected_panel_w for line in panel_lines)
-        # Inner table top border spans exact expected_inner_w with zero phantom blank columns
-        inner_top = next(line for line in panel_lines[1:-1] if "┌" in line)
-        assert inner_top == f"│ ┌{'─' * 22}┬{'─' * (expected_inner_w - 25)}┐ │"
 
-    # 2. Nested 2-col CJK + Pretty Table inside outer Table: snug width and fast-vs-slow parity
+    # 2. Nested 2-col CJK + Pretty Table inside outer Table matches upstream parity and fast-vs-slow parity
     for outer_w, expected_outer_w in (
-        (58, 57),  # col0=6 ("华北"+2) + col1=(46+2=48) + 3 borders = 57
-        (64, 57),
-        (68, 57),
+        (58, 58),
+        (64, 64),
+        (68, 68),
         (72, 70),  # col0=6 + col1=(59+2=61) + 3 borders = 70
     ):
         outer_fast = Table(box=box.SQUARE)
@@ -2205,11 +2203,11 @@ def test_table_rich_measure_uses_per_column_widths_no_phantom_bloat() -> None:
         assert measured_o == Measurement(expected_outer_w, expected_outer_w)
         assert all(cell_len(line) == expected_outer_w for line in lines_o)
 
-    # 3. Table(min_width=...), Table(width=...), and Table(expand=True) contracts stay intact
+    # 3. Table(min_width=...), Table(width=...), and Table(expand=True) contracts match upstream parity
     for min_w, fixed_w, expand, width, expected_m, expected_render_w in (
-        (52, None, False, 58, Measurement(52, 52), 52),
-        (None, 52, False, 58, Measurement(46, 52), 52),
-        (None, None, True, 54, Measurement(46, 46), 54),
+        (52, None, False, 58, Measurement(58, 58), 52),
+        (None, 52, False, 58, Measurement(52, 52), 52),
+        (None, None, True, 54, Measurement(54, 54), 54),
     ):
         fast_opt = Table(box=box.SQUARE, min_width=min_w, width=fixed_w, expand=expand)
         slow_opt = _SlowPathTable(
@@ -2629,7 +2627,7 @@ def test_table_rich_measure_width_dependent_uncollapsed_zero_collapse_and_mixed_
     zc_m, _ = _assert_fast_matches_slow_measure_and_render(zc_fast, zc_slow, 22)
     assert zc_m == Measurement(9, 22)
 
-    # 4. Mixed Pretty + wrappable text in same collapsed column preserves monotonic minimum without bloat
+    # 4. Mixed Pretty + wrappable text in same collapsed column matches upstream Table.__rich_measure__
     data_cjk = {"键甲": "值甲", "键乙": "值乙"}
     mix_fast = Table(box=box.SQUARE)
     mix_slow = _SlowPathTable(box=box.SQUARE)
@@ -2639,11 +2637,11 @@ def test_table_rich_measure_width_dependent_uncollapsed_zero_collapse_and_mixed_
         tbl.add_row("北京生产集群主力节点", Pretty(data_cjk))
         tbl.add_row("短", "a b c d e f g h i j k l m n o")
     for width, expected_m in (
-        (50, Measurement(46, 50)),
-        (52, Measurement(46, 52)),
-        (54, Measurement(46, 54)),
-        (56, Measurement(46, 56)),
-        (58, Measurement(46, 56)),
+        (50, Measurement(50, 50)),
+        (52, Measurement(52, 52)),
+        (54, Measurement(54, 54)),
+        (56, Measurement(56, 56)),
+        (58, Measurement(58, 58)),
         (60, Measurement(59, 59)),
     ):
         got_m, _ = _assert_fast_matches_slow_measure_and_render(
@@ -3459,3 +3457,281 @@ def test_table_theme_none_falsy_non_null_styles_parity(
                 and seg.style._link_id == none_style._link_id
             ]
             assert pad_segs, (case_name, table_style, padding)
+
+
+def _upstream_table_measure(
+    table: Table, console: Console, options: ConsoleOptions
+) -> Measurement:
+    """Reference implementation of upstream Table.__rich_measure__."""
+    if not table.columns:
+        return Measurement(0, 0)
+    max_width = options.max_width
+    if table.width is not None:
+        max_width = table.width
+    if max_width < 0:
+        return Measurement(0, 0)
+
+    extra_width = table._extra_width
+    max_width_sum = sum(
+        table._calculate_column_widths(
+            console, options.update_width(max_width - extra_width)
+        )
+    )
+    measurements = [
+        table._measure_column(console, options.update_width(max_width_sum), column)
+        for column in table.columns
+    ]
+    minimum_width = (
+        sum(measurement.minimum for measurement in measurements) + extra_width
+    )
+    maximum_width = (
+        sum(measurement.maximum for measurement in measurements) + extra_width
+        if table.width is None
+        else table.width
+    )
+    measurement = Measurement(minimum_width, maximum_width)
+    return measurement.clamp(table.min_width)
+
+
+def test_table_rich_measure_collapsed_nested_columns_expand_true() -> None:
+    """Collapsed Table(expand=True) with nested CJK Columns matches upstream width and Panel.fit size."""
+    for table_box in (box.HEAVY_HEAD, box.SQUARE):
+        table = Table("模块", "标签", expand=True, box=table_box)
+        table.add_row("一二三四五", Columns(["中文一", "中文二", "中文三", "中文四"]))
+        slow = _SlowPathTable("模块", "标签", expand=True, box=table_box)
+        slow.add_row("一二三四五", Columns(["中文一", "中文二", "中文三", "中文四"]))
+
+        con38 = _make_console(38)
+        opts34 = con38.options.update_width(34)
+        expected_raw = _upstream_table_measure(table, con38, opts34)
+        assert expected_raw == Measurement(44, 44)
+        assert table.__rich_measure__(con38, opts34) == expected_raw
+        assert slow.__rich_measure__(con38, opts34) == expected_raw
+        assert Measurement.get(con38, opts34, table) == Measurement(34, 34)
+        assert Measurement.get(con38, opts34, slow) == Measurement(34, 34)
+
+        panel = Panel.fit(table, box=box.SQUARE)
+        assert Measurement.get(con38, con38.options, panel) == Measurement(38, 38)
+        con38.print(panel)
+        panel_lines = con38.export_text(styles=False).splitlines()
+        assert panel_lines
+        assert all(cell_len(line) == 38 for line in panel_lines)
+
+    # Full width sweep 10..60 matches upstream and fast/slow parity
+    for width in range(10, 61):
+        fast_w = Table("模块", "标签", expand=True, box=box.SQUARE)
+        fast_w.add_row("一二三四五", Columns(["中文一", "中文二", "中文三", "中文四"]))
+        slow_w = _SlowPathTable("模块", "标签", expand=True, box=box.SQUARE)
+        slow_w.add_row("一二三四五", Columns(["中文一", "中文二", "中文三", "中文四"]))
+        con = _make_console(width)
+        assert fast_w.__rich_measure__(con, con.options) == _upstream_table_measure(
+            fast_w, con, con.options
+        )
+        assert slow_w.__rich_measure__(con, con.options) == _upstream_table_measure(
+            slow_w, con, con.options
+        )
+
+
+def test_table_rich_measure_collapsed_nested_columns_expand_false() -> None:
+    """Collapsed Table(expand=False) with nested CJK Columns re-measures at final_total_width like upstream."""
+    table = Table("模块", "标签", expand=False, box=box.SQUARE)
+    table.add_row("一二三四五", Columns(["中文一", "中文二", "中文三", "中文四"]))
+    slow = _SlowPathTable("模块", "标签", expand=False, box=box.SQUARE)
+    slow.add_row("一二三四五", Columns(["中文一", "中文二", "中文三", "中文四"]))
+
+    # At max_width=34 (available_width=31), eff_w=19 (2 cols=15) < final_total_width=27 (3 cols=22)
+    con38 = _make_console(38)
+    opts34 = con38.options.update_width(34)
+    expected_raw = _upstream_table_measure(table, con38, opts34)
+    assert expected_raw == Measurement(37, 37)
+    assert table.__rich_measure__(con38, opts34) == expected_raw
+    assert slow.__rich_measure__(con38, opts34) == expected_raw
+    assert Measurement.get(con38, opts34, table) == Measurement(34, 34)
+    assert Measurement.get(con38, opts34, slow) == Measurement(34, 34)
+
+    for width in range(10, 61):
+        con = _make_console(width)
+        expected = _upstream_table_measure(table, con, con.options)
+        assert table.__rich_measure__(con, con.options) == expected
+        assert slow.__rich_measure__(con, con.options) == expected
+        assert Measurement.get(con, con.options, table) == Measurement.get(
+            con, con.options, slow
+        )
+
+
+def test_table_rich_measure_collapsed_step_function_and_nested_renderables_upstream_parity() -> (
+    None
+):
+    """Step-function renderables, nested Table/Panel/Columns, and column constraints match upstream across widths 10..60."""
+
+    class _StepRenderable:
+        """Renderable whose measured width jumps in discrete steps without hitting eff_w."""
+
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            width = self.__rich_measure__(console, options).maximum
+            yield Segment("中" * (width // 2) + ("a" if width % 2 else ""))
+
+        def __rich_measure__(
+            self, console: Console, options: ConsoleOptions
+        ) -> Measurement:
+            avail = options.max_width
+            if avail < 12:
+                return Measurement(6, 6)
+            if avail < 20:
+                return Measurement(11, 11)
+            if avail < 28:
+                return Measurement(19, 19)
+            return Measurement(27, 27)
+
+    def _make_nested_table() -> Table:
+        inner = Table(box=box.SQUARE)
+        inner.add_column("键")
+        inner.add_column("值")
+        inner.add_row("项一", Columns(["甲一", "乙二", "丙三"]))
+        return inner
+
+    def _make_nested_panel() -> Panel:
+        return Panel.fit(
+            Columns(["中文一", "中文二", "中文三", "中文四"]), box=box.SQUARE
+        )
+
+    cell_factories: tuple[Callable[[], RenderableType], ...] = (
+        _StepRenderable,
+        _make_nested_table,
+        _make_nested_panel,
+        lambda: Columns(["中文一", "中文二", "中文三", "中文四"]),
+    )
+
+    for factory in cell_factories:
+        for expand in (False, True):
+            fast = Table(box=box.SQUARE, expand=expand)
+            slow = _SlowPathTable(box=box.SQUARE, expand=expand)
+            for tbl in (fast, slow):
+                tbl.add_column("模块")
+                tbl.add_column("内容")
+                tbl.add_row("一二三四五", factory())
+            for width in range(10, 61):
+                con = _make_console(width)
+                expected = _upstream_table_measure(fast, con, con.options)
+                assert fast.__rich_measure__(con, con.options) == expected
+                assert slow.__rich_measure__(con, con.options) == expected
+
+    # Column constraints (fixed width, min_width, max_width, ratio, empty col, negative padding)
+    constraint_cases: tuple[
+        tuple[bool, int | None, int | None, PaddingDimensions], ...
+    ] = (
+        (False, None, None, (0, 1)),
+        (True, None, None, (0, 1)),
+        (False, 28, None, (0, 1)),
+        (False, None, 26, (0, 1)),
+        (True, None, 26, (0, 0)),
+        (False, None, None, (0, -2)),
+    )
+    for expand, table_w, table_min_w, pad in constraint_cases:
+        tbl_c = Table(
+            box=box.SQUARE,
+            expand=expand,
+            width=table_w,
+            min_width=table_min_w,
+            padding=pad,
+        )
+        tbl_c.add_column("定宽", width=8, ratio=1)
+        tbl_c.add_column("限制", min_width=4, max_width=24, ratio=2)
+        tbl_c.add_column("步骤")
+        tbl_c.add_row("一二三", "中文 测试 文本", _StepRenderable())
+        for width in (0, 1, 5, 12, 20, 28, 34, 42, 55):
+            con = _make_console(width)
+            assert tbl_c.__rich_measure__(con, con.options) == _upstream_table_measure(
+                tbl_c, con, con.options
+            )
+
+    # Empty columns (show_header=False, show_footer=False, 0 rows) match upstream across widths
+    for expand in (False, True):
+        for col_min_w, col_max_w in ((None, None), (6, None), (None, 8), (10, 6)):
+            empty_tbl = Table(
+                box=box.SQUARE,
+                expand=expand,
+                show_header=False,
+                show_footer=False,
+            )
+            empty_tbl.add_column(min_width=col_min_w, max_width=col_max_w)
+            empty_tbl.add_column(width=4)
+            for width in (1, 4, 8, 12, 24):
+                con = _make_console(width)
+                assert empty_tbl.__rich_measure__(
+                    con, con.options
+                ) == _upstream_table_measure(empty_tbl, con, con.options)
+
+
+def test_table_rich_measure_plain_text_and_fixed_width_avoids_redundant_remeasure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plain-text CJK/ASCII and fixed-width columns avoid redundant re-measurement after width calculation."""
+    orig_get = Measurement.get
+    orig_update_width = ConsoleOptions.update_width
+    get_calls = 0
+    update_calls = 0
+
+    def _counted_get(
+        console: Console, options: ConsoleOptions, renderable: RenderableType
+    ) -> Measurement:
+        nonlocal get_calls
+        get_calls += 1
+        return orig_get(console, options, renderable)
+
+    def _counted_update_width(self: ConsoleOptions, width: int) -> ConsoleOptions:
+        nonlocal update_calls
+        update_calls += 1
+        return orig_update_width(self, width)
+
+    monkeypatch.setattr(Measurement, "get", staticmethod(_counted_get))
+    monkeypatch.setattr(ConsoleOptions, "update_width", _counted_update_width)
+
+    def _measure_and_count(
+        table: Table, width: int
+    ) -> tuple[Measurement, int, int, int, int]:
+        nonlocal get_calls, update_calls
+        con = _make_console(width)
+        avail_opts = orig_update_width(con.options, width - table._extra_width)
+
+        get_calls = 0
+        update_calls = 0
+        table._calculate_column_widths(con, avail_opts)
+        calc_get, calc_upd = get_calls, update_calls
+
+        get_calls = 0
+        update_calls = 0
+        measured = table.__rich_measure__(con, con.options)
+        meas_get, meas_upd = get_calls, update_calls
+        return measured, calc_get, meas_get, calc_upd, meas_upd
+
+    # 1. Plain CJK + ASCII tables: uncollapsed (w=60), collapsed expand=False (w=24), collapsed expand=True (w=24)
+    for expand, width in ((False, 60), (False, 24), (True, 24)):
+        plain_tbl = Table(box=box.SQUARE, expand=expand)
+        plain_tbl.add_column("模块名称")
+        plain_tbl.add_column("说明详情")
+        plain_tbl.add_column("编号", width=6)
+        plain_tbl.add_row("北京生产集群", "中文 英文 mixed status ok 🚀", "001")
+        plain_tbl.add_row(Text("上海节点"), Text("hello world wide chars"), Text("002"))
+
+        measured, calc_get, meas_get, calc_upd, meas_upd = _measure_and_count(
+            plain_tbl, width
+        )
+        con = _make_console(width)
+        assert measured == _upstream_table_measure(plain_tbl, con, con.options)
+        assert meas_get == calc_get
+        assert meas_upd == calc_upd + 1
+
+    # 2. Collapsed expand=True with nested Columns restores available_width -> reuses initial_ranges (0 extra calls)
+    exp_cols = Table("模块", "标签", expand=True, box=box.SQUARE)
+    exp_cols.add_row("一二三四五", Columns(["中文一", "中文二", "中文三", "中文四"]))
+    measured_ec, calc_get_ec, meas_get_ec, calc_upd_ec, meas_upd_ec = (
+        _measure_and_count(exp_cols, 34)
+    )
+    con34 = _make_console(34)
+    assert measured_ec == _upstream_table_measure(exp_cols, con34, con34.options)
+    assert measured_ec == Measurement(44, 44)
+    assert meas_get_ec == calc_get_ec
+    assert meas_upd_ec == calc_upd_ec + 1
