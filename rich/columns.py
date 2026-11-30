@@ -1,4 +1,3 @@
-from collections import defaultdict
 from itertools import chain
 from operator import itemgetter
 from typing import Iterable
@@ -59,21 +58,26 @@ class Columns(JupyterMixin):
         """
         self.renderables.append(renderable)
 
-    def __rich_console__(
+    def _build_table(
         self, console: Console, options: ConsoleOptions
-    ) -> RenderResult:
+    ) -> tuple[Table, int, int] | None:
         render_str = console.render_str
-        renderables = [
+        renderables: list[RenderableType] = [
             render_str(renderable) if isinstance(renderable, str) else renderable
             for renderable in self.renderables
         ]
         if not renderables:
-            return
+            return None
         _top, right, _bottom, left = Padding.unpack(self.padding)
-        width_padding = max(left, right)
+        pad_right = max(0, right)
+        pad_left = max(0, left)
+        first_pad = pad_right
+        mid_pad = max(pad_left, pad_right)
+        last_pad = max(0, pad_left - pad_right)
         max_width = options.max_width
-        widths: dict[int, int] = defaultdict(int)
-        column_count = len(renderables)
+        item_count = len(renderables)
+        column_count = item_count
+        right_to_left = self.right_to_left
 
         get_measurement = Measurement.get
         renderable_widths = [
@@ -81,12 +85,37 @@ class Columns(JupyterMixin):
             for renderable in renderables
         ]
         if self.equal:
-            renderable_widths = [max(renderable_widths)] * len(renderable_widths)
+            renderable_widths = [max(renderable_widths)] * item_count
+
+        def uniform_total_width(num_cols: int, col_width: int) -> int:
+            if num_cols <= 1:
+                return max(1, col_width)
+            return (
+                max(1, col_width + first_pad)
+                + max(1, col_width + last_pad)
+                + (num_cols - 2) * max(1, col_width + mid_pad)
+            )
+
+        def max_uniform_columns(col_width: int) -> int:
+            if max_width <= 0:
+                return 1
+            first_w = max(1, col_width + first_pad)
+            last_w = max(1, col_width + last_pad)
+            if max_width < first_w + last_w:
+                return 1
+            mid_w = max(1, col_width + mid_pad)
+            return 2 + (max_width - first_w - last_w) // mid_w
+
+        def column_pads(num_cols: int) -> list[int]:
+            if num_cols <= 1:
+                return [0]
+            if right_to_left:
+                return [last_pad] + [mid_pad] * (num_cols - 2) + [first_pad]
+            return [first_pad] + [mid_pad] * (num_cols - 2) + [last_pad]
 
         def iter_renderables(
             column_count: int,
         ) -> Iterable[tuple[int, RenderableType | None]]:
-            item_count = len(renderables)
             if self.column_first:
                 width_renderables = list(zip(renderable_widths, renderables))
 
@@ -120,29 +149,66 @@ class Columns(JupyterMixin):
         table.expand = self.expand
         table.title = self.title
 
+        floor_total = 0
+        zero_cols = 0
         if self.width is not None:
-            column_count = max(1, max_width // max(1, self.width + width_padding))
+            col_width = max(0, self.width)
+            column_count = min(item_count, max_uniform_columns(col_width))
             for _ in range(column_count):
-                table.add_column(width=self.width)
+                table.add_column(width=col_width)
+            floor_total = uniform_total_width(column_count, col_width)
+            if col_width == 0:
+                zero_cols = sum(1 for pad in column_pads(column_count) if pad == 0)
+        elif self.equal:
+            equal_width = renderable_widths[0]
+            column_count = min(item_count, max_uniform_columns(equal_width))
+            floor_total = uniform_total_width(column_count, equal_width)
+            if equal_width == 0:
+                zero_cols = sum(1 for pad in column_pads(column_count) if pad == 0)
         else:
-            while column_count > 1:
-                widths.clear()
-                column_no = 0
-                for renderable_width, _ in iter_renderables(column_count):
-                    widths[column_no] = max(widths[column_no], renderable_width)
-                    total_width = sum(widths.values()) + width_padding * (
-                        len(widths) - 1
-                    )
-                    if total_width > max_width:
-                        column_count = max(1, len(widths) - 1)
-                        break
-                    else:
+            if max_width <= 0:
+                column_count = 1
+            else:
+                column_count = min(item_count, max_uniform_columns(0))
+                if not self.column_first and column_count > 1:
+                    row0_sum = 0
+                    for idx in range(column_count):
+                        row0_sum += renderable_widths[idx]
+                        if max(idx + 1, row0_sum + mid_pad * idx) > max_width:
+                            column_count = max(1, idx)
+                            break
+                while column_count > 1:
+                    col_pads = column_pads(column_count)
+                    col_widths = [0] * column_count
+                    total_width = sum(max(1, pad) for pad in col_pads)
+                    column_no = 0
+                    for renderable_width, _ in iter_renderables(column_count):
+                        prev_w = col_widths[column_no]
+                        if renderable_width > prev_w:
+                            pad = col_pads[column_no]
+                            total_width += max(1, renderable_width + pad) - max(
+                                1, prev_w + pad
+                            )
+                            col_widths[column_no] = renderable_width
+                            if total_width > max_width:
+                                column_count -= 1
+                                break
                         column_no = (column_no + 1) % column_count
-                else:
-                    break
+                    else:
+                        floor_total = total_width
+                        zero_cols = sum(
+                            1
+                            for width_val, pad in zip(col_widths, col_pads)
+                            if width_val + pad == 0
+                        )
+                        break
+            if column_count == 1:
+                max_item_width = max(renderable_widths)
+                floor_total = max(1, max_item_width)
+                zero_cols = 1 if max_item_width == 0 else 0
 
         get_renderable = itemgetter(1)
-        _renderables = [
+        _renderables: list[RenderableType | None] = [
             get_renderable(_renderable)
             for _renderable in iter_renderables(column_count)
         ]
@@ -163,14 +229,38 @@ class Columns(JupyterMixin):
                 for renderable in _renderables
             ]
 
-        right_to_left = self.right_to_left
         add_row = table.add_row
         for start in range(0, len(_renderables), column_count):
             row = _renderables[start : start + column_count]
             if right_to_left:
                 row = row[::-1]
             add_row(*row)
-        yield table
+        return table, floor_total, zero_cols
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        built = self._build_table(console, options)
+        if built is not None:
+            table, _, _ = built
+            yield table
+
+    def __rich_measure__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Measurement:
+        if not self.renderables or options.max_width <= 0:
+            return Measurement(0, 0)
+        built = self._build_table(console, options)
+        if built is None:
+            return Measurement(0, 0)
+        table, floor_total, zero_cols = built
+        measurement = Measurement.get(console, options, table)
+        maximum = min(
+            options.max_width,
+            max(measurement.maximum + zero_cols, floor_total),
+        )
+        minimum = min(maximum, measurement.minimum + zero_cols)
+        return Measurement(minimum, maximum)
 
 
 if __name__ == "__main__":  # pragma: no cover
