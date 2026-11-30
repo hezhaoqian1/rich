@@ -813,3 +813,256 @@ def test_syntax_code_width_panel_fit_no_unstyled_gap(
         seg.style is not None and seg.style.bgcolor == expected_bg
         for seg in body_segments
     )
+
+
+NARROW_CODE_WIDTH_CJK = 'msg = "这是一个用于测试窄容器自动换行和完整中文代码片段。"'
+NARROW_CODE_WIDTH_EMOJI_ZWJ = (
+    'note = "工程师👩\u200d🔧状态：正常（北京，东京）；部署完成🚀！"'
+)
+
+
+def _extract_non_box_unicode(text: str) -> str:
+    """Extract all non-ASCII characters (CJK, fullwidth punctuation, emoji, ZWJ) excluding box borders."""
+    return "".join(
+        ch for ch in text if ord(ch) > 0x7F and not (0x2500 <= ord(ch) <= 0x257F)
+    )
+
+
+@pytest.mark.parametrize("width", [44, 45])
+@pytest.mark.parametrize("line_numbers", [True, False])
+@pytest.mark.parametrize("padding", [1, 0])
+@pytest.mark.parametrize(
+    "code",
+    [NARROW_CODE_WIDTH_CJK, NARROW_CODE_WIDTH_EMOJI_ZWJ],
+    ids=["cjk_fullwidth", "emoji_zwj_fullwidth"],
+)
+def test_syntax_code_width_panel_fit_narrow_container_wraps_without_loss(
+    width: int,
+    line_numbers: bool,
+    padding: int,
+    code: str,
+) -> None:
+    """Syntax(code_width=60, word_wrap=True) inside narrower Panel.fit clamps code_width and preserves all characters."""
+    console = _make_console(width=width)
+    syntax = Syntax(
+        code,
+        "python",
+        code_width=60,
+        word_wrap=True,
+        line_numbers=line_numbers,
+        padding=padding,
+    )
+    console.print(Panel.fit(syntax))
+    lines = console.export_text(styles=False).splitlines()
+
+    assert lines[0].startswith("╭") and lines[0].endswith("╮")
+    assert lines[-1].startswith("╰") and lines[-1].endswith("╯")
+    assert all(cell_len(line) == width for line in lines)
+
+    body_lines = lines[1:-1]
+    assert all(line.startswith("│") and line.endswith("│") for line in body_lines)
+
+    code_rows = body_lines[1:-1] if padding else body_lines
+    assert len(code_rows) >= 2
+
+    gutter_width = 4 if line_numbers else 0
+    side_trim = 2 + padding  # panel border (1) + panel padding (1) + syntax padding
+    reconstructed_parts: list[str] = []
+    for row_index, row in enumerate(code_rows):
+        inner = row[side_trim:-side_trim]
+        if line_numbers:
+            prefix = inner[:gutter_width]
+            assert prefix == ("  1 " if row_index == 0 else "    ")
+            reconstructed_parts.append(inner[gutter_width:].rstrip(" "))
+        else:
+            reconstructed_parts.append(inner.rstrip(" "))
+
+    reconstructed = "".join(reconstructed_parts)
+    assert "…" not in reconstructed
+    assert reconstructed == code
+    assert _extract_non_box_unicode(reconstructed) == _extract_non_box_unicode(code)
+
+
+@pytest.mark.parametrize("width", [44, 45])
+@pytest.mark.parametrize("line_numbers", [True, False])
+@pytest.mark.parametrize("padding", [0, 1])
+@pytest.mark.parametrize(
+    "code",
+    [NARROW_CODE_WIDTH_CJK, NARROW_CODE_WIDTH_EMOJI_ZWJ],
+    ids=["cjk_fullwidth", "emoji_zwj_fullwidth"],
+)
+def test_syntax_code_width_table_cell_narrow_container_wraps_without_loss(
+    width: int,
+    line_numbers: bool,
+    padding: int,
+    code: str,
+) -> None:
+    """Syntax(code_width=60, word_wrap=True) inside narrow Table cell wraps cleanly with zero lost characters."""
+    console = _make_console(width=width)
+    table = Table(box=box.SQUARE)
+    table.add_column("ID", width=2)
+    table.add_column("Code")
+    table.add_row(
+        "01",
+        Syntax(
+            code,
+            "python",
+            code_width=60,
+            word_wrap=True,
+            line_numbers=line_numbers,
+            padding=padding,
+        ),
+    )
+
+    console.print(table)
+    lines = console.export_text(styles=False).splitlines()
+
+    table_width = cell_len(lines[0])
+    assert table_width <= width
+    assert all(cell_len(line) == table_width for line in lines)
+
+    body_lines = lines[3:-1]
+    assert len(body_lines) >= 2
+    body_text = "\n".join(body_lines)
+    assert "…" not in body_text
+    assert _extract_non_box_unicode(body_text) == _extract_non_box_unicode(code)
+    # Extract the Code column text and ensure closing quote & full code text survived
+    code_col_parts: list[str] = []
+    gutter_width = 4 if line_numbers else 0
+    rows_to_check = body_lines[1:-1] if padding else body_lines
+    for row_index, row in enumerate(rows_to_check):
+        # Format: "│ 01 │ <code_cell> │"
+        code_cell = row.split("│")[2]
+        inner = code_cell[1 + padding : -(1 + padding)]
+        if line_numbers:
+            assert inner[:gutter_width] == ("  1 " if row_index == 0 else "    ")
+            code_col_parts.append(inner[gutter_width:].rstrip(" "))
+        else:
+            code_col_parts.append(inner.rstrip(" "))
+    assert "".join(code_col_parts) == code
+
+
+def test_syntax_code_width_preserves_no_wrap_and_wider_container() -> None:
+    """Explicit options.no_wrap/soft_wrap preserves code_width without clamping; wider containers keep exact code_width."""
+    # 1. soft_wrap=True in narrow console keeps code_width=60 (1 line of 64 cells, not wrapped at 30)
+    soft_console = _make_console(width=30)
+    syn_numbered = Syntax(
+        NARROW_CODE_WIDTH_CJK,
+        "python",
+        code_width=60,
+        word_wrap=True,
+        line_numbers=True,
+    )
+    soft_console.print(syn_numbered, soft_wrap=True)
+    soft_lines = soft_console.export_text(styles=False).splitlines()
+    assert len(soft_lines) == 1
+    assert cell_len(soft_lines[0]) == 64
+    assert NARROW_CODE_WIDTH_CJK in soft_lines[0]
+
+    # 2. Direct render with options.no_wrap=True preserves code_width=60
+    nowrap_console = _make_console(width=30)
+    nowrap_segments = list(
+        nowrap_console.render(
+            syn_numbered,
+            nowrap_console.options.update(no_wrap=True),
+        )
+    )
+    nowrap_lines = "".join(seg.text for seg in nowrap_segments).splitlines()
+    assert len(nowrap_lines) == 1
+    assert cell_len(nowrap_lines[0]) == 64
+    assert NARROW_CODE_WIDTH_CJK in nowrap_lines[0]
+
+    # 3. word_wrap=False with options.no_wrap=True also keeps code_width=60
+    syn_plain = Syntax(
+        NARROW_CODE_WIDTH_CJK,
+        "python",
+        code_width=60,
+        word_wrap=False,
+        line_numbers=False,
+    )
+    plain_soft_console = _make_console(width=30)
+    plain_soft_console.print(syn_plain, soft_wrap=True)
+    plain_soft_lines = plain_soft_console.export_text(styles=False).splitlines()
+    assert len(plain_soft_lines) == 1
+    assert cell_len(plain_soft_lines[0]) == 60
+    assert NARROW_CODE_WIDTH_CJK in plain_soft_lines[0]
+
+    # 4. Wider container where code_width <= available_code_width wraps at code_width, not container width
+    wide_console = _make_console(width=80)
+    syn_wide = Syntax(
+        NARROW_CODE_WIDTH_CJK,
+        "python",
+        code_width=30,
+        word_wrap=True,
+        line_numbers=True,
+        padding=0,
+    )
+    wide_console.print(Panel.fit(syn_wide, padding=0))
+    wide_lines = wide_console.export_text(styles=False).splitlines()
+    # 30 (code_width) + 4 (line numbers + separator) + 2 (panel borders) = 36
+    assert all(cell_len(line) == 36 for line in wide_lines)
+    assert len(wide_lines) >= 4
+    wide_body = "".join(line[1:-1][4:].rstrip(" ") for line in wide_lines[1:-1])
+    assert wide_body == NARROW_CODE_WIDTH_CJK
+
+
+@pytest.mark.parametrize("width", [44, 45])
+@pytest.mark.parametrize("line_numbers", [True, False])
+@pytest.mark.parametrize("padding", [0, 1])
+def test_syntax_code_width_narrow_word_wrap_false_matches_available_width(
+    width: int,
+    line_numbers: bool,
+    padding: int,
+) -> None:
+    """Syntax(code_width=60, word_wrap=False) in narrow containers crops identically to code_width=None."""
+    # Direct console.render emits lines capped at available_code_width (not 60)
+    direct_console = _make_console(width=30)
+    syn_fixed = Syntax(
+        NARROW_CODE_WIDTH_CJK,
+        "python",
+        code_width=60,
+        word_wrap=False,
+        line_numbers=line_numbers,
+        padding=padding,
+    )
+    syn_auto = Syntax(
+        NARROW_CODE_WIDTH_CJK,
+        "python",
+        code_width=None,
+        word_wrap=False,
+        line_numbers=line_numbers,
+        padding=padding,
+    )
+    fixed_rendered = "".join(seg.text for seg in direct_console.render(syn_fixed))
+    auto_rendered = "".join(seg.text for seg in direct_console.render(syn_auto))
+    assert fixed_rendered == auto_rendered
+    assert all(cell_len(line) == 30 for line in fixed_rendered.splitlines())
+
+    # Inside Panel.fit at narrow widths, output matches code_width=None with exact borders
+    panel_fixed_console = _make_console(width=width)
+    panel_fixed_console.print(Panel.fit(syn_fixed))
+    panel_auto_console = _make_console(width=width)
+    panel_auto_console.print(Panel.fit(syn_auto))
+    fixed_panel_lines = panel_fixed_console.export_text(styles=False).splitlines()
+    auto_panel_lines = panel_auto_console.export_text(styles=False).splitlines()
+    assert fixed_panel_lines == auto_panel_lines
+    assert all(cell_len(line) == width for line in fixed_panel_lines)
+
+
+@pytest.mark.parametrize("word_wrap", [False, True])
+def test_syntax_code_width_extremely_narrow_clamps_to_zero_without_error(
+    word_wrap: bool,
+) -> None:
+    """When container width is smaller than gutter + padding, code_width clamps safely to 0."""
+    console = _make_console(width=4)
+    syntax = Syntax(
+        NARROW_CODE_WIDTH_CJK,
+        "python",
+        code_width=60,
+        word_wrap=word_wrap,
+        line_numbers=True,
+        padding=1,
+    )
+    console.print(syntax)
+    lines = console.export_text(styles=False).splitlines()
+    assert all(cell_len(line) <= 4 for line in lines)

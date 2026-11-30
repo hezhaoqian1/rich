@@ -657,16 +657,17 @@ class Syntax(JupyterMixin):
         transparent_background = self._get_base_style().transparent_background
         _pad_top, pad_right, _pad_bottom, pad_left = self.padding
         horizontal_padding = pad_left + pad_right
-        code_width = (
-            (
-                (options.max_width - self._numbers_column_width - 1)
-                if self.line_numbers
-                else options.max_width
-            )
-            - horizontal_padding
-            if self.code_width is None
-            else self.code_width
-        )
+        available_code_width = (
+            (options.max_width - self._numbers_column_width - 1)
+            if self.line_numbers
+            else options.max_width
+        ) - horizontal_padding
+        if self.code_width is None:
+            code_width = available_code_width
+        elif options.no_wrap:
+            code_width = self.code_width
+        else:
+            code_width = min(self.code_width, available_code_width)
         code_width = max(0, code_width)
 
         ends_on_nl, processed_code = self._process_code(self.code)
