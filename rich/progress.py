@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import io
 import typing
 import warnings
@@ -22,6 +23,7 @@ from typing import (
     ContextManager,
     Generic,
     Iterable,
+    Iterator,
     Literal,
     NamedTuple,
     NewType,
@@ -50,6 +52,7 @@ from .control import strip_control_codes
 from .highlighter import Highlighter
 from .jupyter import JupyterMixin
 from .live import Live
+from .measure import Measurement
 from .progress_bar import ProgressBar
 from .spinner import Spinner
 from .style import StyleType
@@ -736,12 +739,13 @@ class _ProgressTable(Table):
     """Tasks table that softens auto-protected SpinnerColumn no_wrap when fixed columns overflow."""
 
     _soft_no_wrap_columns: tuple[int, ...] = ()
+    _precomputed_widths: list[int] | None = None
 
     def _make_softened_table(self, active_soft: frozenset[int]) -> Table:
         """Return a shallow Table copy with active soft-protected columns set to no_wrap=False."""
-        softened = object.__new__(Table)
-        softened.__dict__.update(self.__dict__)
-        softened.__dict__.pop("_soft_no_wrap_columns", None)
+        softened = copy.copy(self)
+        softened._soft_no_wrap_columns = ()
+        softened._precomputed_widths = None
         softened.columns = [
             replace(column, no_wrap=False) if index in active_soft else column
             for index, column in enumerate(self.columns)
@@ -753,6 +757,7 @@ class _ProgressTable(Table):
         console: Console,
         options: ConsoleOptions,
         widths: list[int],
+        initial_ranges: Sequence[Measurement],
     ) -> Table | None:
         """Return a softened Table if fixed columns overflow options.max_width, else None."""
         soft_columns = self._soft_no_wrap_columns
@@ -779,41 +784,15 @@ class _ProgressTable(Table):
         ):
             return None
 
-        default_get_cells = type(self)._get_cells is Table._get_cells
-
-        # When every fixed column holds width-independent str/Text cells and has positive
-        # final width, last-resort ratio_reduce cannot leave sum(widths) < options.max_width.
-        if (
-            sum(widths) < options.max_width
-            and not self.show_header
-            and not self.show_footer
-            and default_get_cells
-            and type(console).render_str is Console.render_str
-            and all(
-                type(column) is Column
-                and widths[index] > 0
-                and not (self.expand and (column.ratio or 0) > 0)
-                and all(
-                    type(cell) is str or type(cell) is Text for cell in column._cells
-                )
-                for index, column in enumerate(columns)
-                if column.width is not None or column.no_wrap
-            )
-        ):
-            return None
-
         def _should_probe(column: Column) -> bool:
-            if column.width is not None:
-                return True
-            if default_get_cells and type(column) is Column:
-                return bool(column._cells) or self.show_header or self.show_footer
             return (
-                next(iter(self._get_cells(console, column._index, column)), None)
-                is not None
+                column.width is not None
+                or bool(column._cells)
+                or self.show_header
+                or self.show_footer
             )
 
-        non_wrap_width = 0
-        probe_options: ConsoleOptions | None = None
+        flex_widths_iter: Iterator[int] | None = None
         flexible_columns = (
             [(col.ratio or 0) > 0 for col in columns] if self.expand else []
         )
@@ -821,16 +800,11 @@ class _ProgressTable(Table):
             # Mirror Table._calculate_column_widths pre-collapse distribution:
             # ratio_distribute can clamp flexible columns up to flex_minimum so
             # sum(pre_widths) > options.max_width even when sum(flex_minimum) fits.
-            non_flex_max: dict[int, int] = {}
-            fixed_width_sum = 0
-            for index, (column, is_flexible) in enumerate(
-                zip(columns, flexible_columns)
-            ):
-                if not is_flexible:
-                    col_max = self._measure_column(console, options, column).maximum
-                    non_flex_max[index] = col_max
-                    fixed_width_sum += col_max
-
+            fixed_width_sum = sum(
+                initial_range.maximum
+                for initial_range, is_flexible in zip(initial_ranges, flexible_columns)
+                if not is_flexible
+            )
             ratios = [
                 col.ratio or 0
                 for col, is_flexible in zip(columns, flexible_columns)
@@ -841,46 +815,31 @@ class _ProgressTable(Table):
                 for column, is_flexible in zip(columns, flexible_columns)
                 if is_flexible
             ]
-            flexible_width = options.max_width - fixed_width_sum
-            flex_widths = ratio_distribute(flexible_width, ratios, flex_minimum)
-            iter_flex_widths = iter(flex_widths)
-            for index, (column, is_flexible) in enumerate(
-                zip(columns, flexible_columns)
-            ):
-                if is_flexible:
-                    col_width = next(iter_flex_widths)
-                    if column.width is not None or column.no_wrap:
-                        non_wrap_width += col_width
-                elif column.width is not None or column.no_wrap:
-                    col_max = non_flex_max[index]
-                    # Probe with max_width + 1 when clamped at options.max_width so a
-                    # sole fixed column overflow is detected; skip empty columns.
-                    if (
-                        non_wrap_width <= options.max_width
-                        and col_max == options.max_width
-                        and _should_probe(column)
-                    ):
-                        if probe_options is None:
-                            probe_options = options.update_width(options.max_width + 1)
-                        col_max = self._measure_column(
-                            console, probe_options, column
-                        ).maximum
-                    non_wrap_width += col_max or 1
-        else:
-            for column in columns:
+            flex_widths_iter = iter(
+                ratio_distribute(
+                    options.max_width - fixed_width_sum, ratios, flex_minimum
+                )
+            )
+
+        non_wrap_width = 0
+        for index, (column, initial_range) in enumerate(zip(columns, initial_ranges)):
+            if flex_widths_iter is not None and flexible_columns[index]:
+                col_width = next(flex_widths_iter)
                 if column.width is not None or column.no_wrap:
-                    # Probe with max_width + 1 so a sole fixed column is not clamped to
-                    # options.max_width; skip probing empty columns (which return max_width).
-                    if _should_probe(column):
-                        if probe_options is None:
-                            probe_options = options.update_width(options.max_width + 1)
-                        measure_options = probe_options
-                    else:
-                        measure_options = options
-                    non_wrap_width += (
-                        self._measure_column(console, measure_options, column).maximum
-                        or 1
-                    )
+                    non_wrap_width += col_width
+            elif column.width is not None or column.no_wrap:
+                col_max = initial_range.maximum
+                # Probe with max_width + 1 when clamped at options.max_width so a
+                # sole fixed column overflow is detected; skip empty columns.
+                if (
+                    non_wrap_width + col_max <= options.max_width
+                    and col_max == options.max_width
+                    and _should_probe(column)
+                ):
+                    col_max = self._measure_column(
+                        console, options.update_width(options.max_width + 1), column
+                    ).maximum
+                non_wrap_width += col_max or 1
 
         if non_wrap_width <= options.max_width:
             return None
@@ -890,8 +849,16 @@ class _ProgressTable(Table):
     def _calculate_column_widths(
         self, console: Console, options: ConsoleOptions
     ) -> list[int]:
-        widths = super()._calculate_column_widths(console, options)
-        softened = self._resolve_softened_table(console, options, widths)
+        if self._precomputed_widths is not None:
+            return self._precomputed_widths
+        if not self._soft_no_wrap_columns:
+            return super()._calculate_column_widths(console, options)
+        widths, initial_ranges, _, _ = super()._calculate_column_widths_info(
+            console, options
+        )
+        softened = self._resolve_softened_table(
+            console, options, widths, initial_ranges
+        )
         if softened is not None:
             return softened._calculate_column_widths(console, options)
         return widths
@@ -904,24 +871,21 @@ class _ProgressTable(Table):
             return
 
         max_width = options.max_width if self.width is None else self.width
-        extra_width = self._extra_width
-        calc_options = options.update_width(max_width - extra_width)
-        widths = super()._calculate_column_widths(console, calc_options)
-        softened = self._resolve_softened_table(console, calc_options, widths)
+        calc_options = options.update_width(max_width - self._extra_width)
+        widths, initial_ranges, _, _ = super()._calculate_column_widths_info(
+            console, calc_options
+        )
+        softened = self._resolve_softened_table(
+            console, calc_options, widths, initial_ranges
+        )
         if softened is not None:
             yield from softened.__rich_console__(console, options)
             return
 
-        if self.title or self.caption:
-            plain = self._make_softened_table(frozenset())
-            yield from plain.__rich_console__(console, options)
-            return
-
-        table_width = sum(widths) + extra_width
-        render_options = options.update(
-            width=table_width, highlight=self.highlight, height=None
-        )
-        yield from self._render(console, render_options, widths)
+        rendered = copy.copy(self)
+        rendered._soft_no_wrap_columns = ()
+        rendered._precomputed_widths = widths
+        yield from rendered.__rich_console__(console, options)
 
 
 class SpinnerColumn(ProgressColumn):
