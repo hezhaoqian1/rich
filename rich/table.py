@@ -398,7 +398,6 @@ class Table(JupyterMixin):
 
                 default_fast_env = (
                     type(self)._get_cells is Table._get_cells
-                    and min(self.padding) >= 0
                     and type(console) is Console
                 )
                 final_options_lazy: "ConsoleOptions | None" = None
@@ -859,13 +858,7 @@ class Table(JupyterMixin):
             None if column.max_width is None else column.max_width + padding_width
         )
         effective_max = max_width if clamp_max is None else min(max_width, clamp_max)
-        padding = self.padding
-        if (
-            padding_width < 0
-            or min(padding) < 0
-            or type(self)._get_cells is not Table._get_cells
-            or type(column) is not Column
-        ):
+        if type(self)._get_cells is not Table._get_cells or type(column) is not Column:
             measure_options = (
                 options
                 if effective_max == max_width
@@ -887,7 +880,7 @@ class Table(JupyterMixin):
             measurement = measurement.clamp(clamp_min, clamp_max)
             return measurement.with_maximum(max_width)
 
-        any_padding = any(padding)
+        any_padding = any(self.padding)
         raw_effective_max = effective_max - padding_width
         padding_overflows = any_padding and raw_effective_max < 1
 
@@ -1134,19 +1127,10 @@ class Table(JupyterMixin):
 
         is_exact_console = type(console) is Console
         use_direct_render = (
-            is_exact_console
-            and type(self)._get_cells is Table._get_cells
-            and pad_top_base >= 0
-            and pad_right_base >= 0
-            and pad_bottom_base >= 0
-            and pad_left_base >= 0
+            is_exact_console and type(self)._get_cells is Table._get_cells
         )
 
         null_style = Style.null()
-        if use_direct_render and any_padding:
-            none_style = table_style if self.style == "none" else get_style("none")
-            if none_style is not null_style:
-                use_direct_render = False
         col_cells_lists: list[list["RenderableType"]] = []
         row_cells: list[tuple[_Cell, ...]] = []
         if use_direct_render:
@@ -1154,16 +1138,11 @@ class Table(JupyterMixin):
                 column._cells if type(column) is Column else list(column.cells)
                 for column in columns
             ]
-            if num_columns:
-                num_data_rows = min(len(cells_list) for cells_list in col_cells_lists)
-                if any(
-                    len(cells_list) != num_data_rows for cells_list in col_cells_lists
-                ):
-                    use_direct_render = False
-            else:
-                num_data_rows = 0
-
-        if use_direct_render:
+            num_data_rows = (
+                min(len(cells_list) for cells_list in col_cells_lists)
+                if num_columns
+                else 0
+            )
             total_rows = (
                 num_data_rows + int(show_header) + int(show_footer)
                 if num_columns
