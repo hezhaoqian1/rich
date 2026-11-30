@@ -15,6 +15,7 @@ from ._stack import Stack
 from .console import Console, ConsoleOptions, JustifyMethod, RenderResult
 from .containers import Renderables
 from .jupyter import JupyterMixin
+from .measure import Measurement, measure_renderables
 from .rule import Rule
 from .segment import Segment
 from .style import Style, StyleStack
@@ -87,6 +88,38 @@ class UnknownElement(MarkdownElement):
 
     """
 
+    def __rich_measure__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Measurement:
+        return Measurement(0, 0)
+
+
+def _measure_indented_elements(
+    console: Console,
+    options: ConsoleOptions,
+    renderables: Renderables,
+    indent: int,
+) -> Measurement:
+    """Measure nested markdown elements rendered with a fixed horizontal indent."""
+    elements = [
+        element
+        for element in renderables.__iter__()
+        if not isinstance(element, UnknownElement)
+    ]
+    if not elements:
+        return Measurement(0, 0)
+    max_width = max(0, options.max_width)
+    if max_width <= indent:
+        return Measurement(max_width, max_width)
+    measurement = measure_renderables(
+        console, options.update_width(max_width - indent), elements
+    )
+    if measurement.maximum == 0:
+        return Measurement(0, 0)
+    return Measurement(
+        measurement.minimum + indent, measurement.maximum + indent
+    ).with_maximum(max_width)
+
 
 class TextElement(MarkdownElement):
     """Base class for elements that render text."""
@@ -102,6 +135,11 @@ class TextElement(MarkdownElement):
 
     def on_leave(self, context: MarkdownContext) -> None:
         context.leave_style()
+
+    def __rich_measure__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Measurement:
+        return Measurement.get(console, options, self.text)
 
 
 class Paragraph(TextElement):
@@ -179,14 +217,21 @@ class CodeBlock(TextElement):
         self.lexer_name = lexer_name
         self.theme = theme
 
+    def _build_syntax(self) -> Syntax:
+        code = str(self.text).rstrip()
+        return Syntax(
+            code, self.lexer_name, theme=self.theme, word_wrap=True, padding=1
+        )
+
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
-        code = str(self.text).rstrip()
-        syntax = Syntax(
-            code, self.lexer_name, theme=self.theme, word_wrap=True, padding=1
-        )
-        yield syntax
+        yield self._build_syntax()
+
+    def __rich_measure__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Measurement:
+        return Measurement.get(console, options, self._build_syntax())
 
 
 class BlockQuote(TextElement):
@@ -214,6 +259,11 @@ class BlockQuote(TextElement):
             yield from line
             yield new_line
 
+    def __rich_measure__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Measurement:
+        return _measure_indented_elements(console, options, self.elements, 4)
+
 
 class HorizontalRule(MarkdownElement):
     """A horizontal rule to divide sections."""
@@ -226,6 +276,11 @@ class HorizontalRule(MarkdownElement):
         style = console.get_style("markdown.hr", default="none")
         yield Rule(style=style, characters="-")
         yield Text()
+
+    def __rich_measure__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Measurement:
+        return Measurement(1, 1)
 
 
 class TableElement(MarkdownElement):
@@ -244,9 +299,7 @@ class TableElement(MarkdownElement):
             raise RuntimeError("Couldn't process markdown table.")
         return False
 
-    def __rich_console__(
-        self, console: Console, options: ConsoleOptions
-    ) -> RenderResult:
+    def _build_table(self) -> Table:
         table = Table(
             box=box.SIMPLE,
             pad_edge=False,
@@ -259,14 +312,24 @@ class TableElement(MarkdownElement):
             for column in self.header.row.cells:
                 heading = column.content.copy()
                 heading.stylize("markdown.table.header")
-                table.add_column(heading)
+                table.add_column(heading, overflow="fold")
 
         if self.body is not None:
             for row in self.body.rows:
                 row_content = [element.content for element in row.cells]
                 table.add_row(*row_content)
 
-        yield table
+        return table
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        yield self._build_table()
+
+    def __rich_measure__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Measurement:
+        return Measurement.get(console, options, self._build_table())
 
 
 class TableHeaderElement(MarkdownElement):
@@ -368,6 +431,26 @@ class ListElement(MarkdownElement):
                     console, options, number + index, last_number
                 )
 
+    def __rich_measure__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Measurement:
+        if not self.items:
+            return Measurement(0, 0)
+        if self.list_type == "bullet_list_open":
+            prefix_width = 3
+        else:
+            number = 1 if self.list_start is None else self.list_start
+            last_number = number + len(self.items)
+            prefix_width = len(str(last_number)) + 2
+        measurements = [
+            item._measure_with_prefix(console, options, prefix_width)
+            for item in self.items
+        ]
+        return Measurement(
+            max(measurement.minimum for measurement in measurements),
+            max(measurement.maximum for measurement in measurements),
+        )
+
 
 class ListItem(TextElement):
     """An item in a list."""
@@ -380,6 +463,11 @@ class ListItem(TextElement):
     def on_child_close(self, context: MarkdownContext, child: MarkdownElement) -> bool:
         self.elements.append(child)
         return False
+
+    def _measure_with_prefix(
+        self, console: Console, options: ConsoleOptions, prefix_width: int
+    ) -> Measurement:
+        return _measure_indented_elements(console, options, self.elements, prefix_width)
 
     def render_bullet(self, console: Console, options: ConsoleOptions) -> RenderResult:
         render_options = options.update(width=options.max_width - 3)
@@ -451,15 +539,26 @@ class ImageItem(TextElement):
         self.text = Text(justify="left")
         super().on_enter(context)
 
+    def _build_text(self) -> Text:
+        link_style = Style(link=self.link or self.destination or None)
+        title = (
+            self.text.copy()
+            if self.text
+            else Text(self.destination.strip("/").rsplit("/", 1)[-1])
+        )
+        if self.hyperlinks:
+            title.stylize(link_style)
+        return Text.assemble("🌆 ", title, " ", end="")
+
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
-        link_style = Style(link=self.link or self.destination or None)
-        title = self.text or Text(self.destination.strip("/").rsplit("/", 1)[-1])
-        if self.hyperlinks:
-            title.stylize(link_style)
-        text = Text.assemble("🌆 ", title, " ", end="")
-        yield text
+        yield self._build_text()
+
+    def __rich_measure__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Measurement:
+        return Measurement.get(console, options, self._build_text())
 
 
 class MarkdownContext:
@@ -576,12 +675,11 @@ class Markdown(JupyterMixin):
             else:
                 yield token
 
-    def __rich_console__(
+    def _iter_elements(
         self, console: Console, options: ConsoleOptions
-    ) -> RenderResult:
-        """Render markdown to the console."""
+    ) -> Iterable[tuple[MarkdownElement, bool]]:
+        """Parse tokens into top-level elements paired with leading-newline flags."""
         style = console.get_style(self.style, default="none")
-        options = options.update(height=None)
         context = MarkdownContext(
             console,
             options,
@@ -592,7 +690,6 @@ class Markdown(JupyterMixin):
         tokens = self.parsed
         inline_style_tags = self.inlines
         new_line = False
-        _new_line_segment = Segment.line()
         kbd_depth = 0
 
         for token in self._flatten_tokens(tokens):
@@ -683,10 +780,7 @@ class Markdown(JupyterMixin):
                     )
 
                     if should_render:
-                        if new_line:
-                            yield _new_line_segment
-
-                        yield from console.render(element, context.options)
+                        yield element, new_line
                 elif self_closing:  # SELF-CLOSING tags (e.g. text, code, image)
                     context.stack.pop()
                     text = token.content
@@ -699,9 +793,7 @@ class Markdown(JupyterMixin):
                         and context.stack.top.on_child_close(context, element)
                     )
                     if should_render:
-                        if new_line and node_type != "inline":
-                            yield _new_line_segment
-                        yield from console.render(element, context.options)
+                        yield element, new_line and node_type != "inline"
 
                 if exiting:
                     while kbd_depth > 0:
@@ -711,6 +803,59 @@ class Markdown(JupyterMixin):
                 if exiting or self_closing:
                     element.on_leave(context)
                     new_line = element.new_line
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        """Render markdown to the console."""
+        render_options = options.update(height=None)
+        _new_line_segment = Segment.line()
+        for element, prepend_newline in self._iter_elements(console, render_options):
+            if prepend_newline:
+                yield _new_line_segment
+            yield from console.render(element, render_options)
+
+    def __rich_measure__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Measurement:
+        """Measure minimum and maximum cell widths required to render markdown."""
+        measure_options = options.update(height=None)
+        max_allowed = max(0, measure_options.max_width)
+        if max_allowed < 1:
+            return Measurement(0, 0)
+
+        min_width = 0
+        max_width = 0
+        inline_min = 0
+        inline_max = 0
+
+        for element, prepend_newline in self._iter_elements(console, measure_options):
+            if prepend_newline and (inline_min or inline_max):
+                min_width = max(min_width, inline_min)
+                max_width = max(max_width, inline_max)
+                inline_min = 0
+                inline_max = 0
+
+            measurement = Measurement.get(console, measure_options, element)
+            if isinstance(element, ImageItem):
+                inline_min = max(inline_min, measurement.minimum)
+                inline_max += measurement.maximum
+            elif isinstance(element, UnknownElement):
+                continue
+            elif inline_min or inline_max:
+                min_width = max(min_width, inline_min, measurement.minimum)
+                max_width = max(max_width, inline_max + measurement.maximum)
+                inline_min = 0
+                inline_max = 0
+            else:
+                min_width = max(min_width, measurement.minimum)
+                max_width = max(max_width, measurement.maximum)
+
+        if inline_min or inline_max:
+            min_width = max(min_width, inline_min)
+            max_width = max(max_width, inline_max)
+
+        return Measurement(min_width, max_width).normalize().with_maximum(max_allowed)
 
 
 if __name__ == "__main__":  # pragma: no cover

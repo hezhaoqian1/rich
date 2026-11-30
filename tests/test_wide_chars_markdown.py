@@ -1,4 +1,4 @@
-"""Regression tests for Markdown <kbd> tag stack balance and style isolation."""
+"""Regression tests for Markdown <kbd> style isolation, table wrapping, and measurement."""
 
 from __future__ import annotations
 
@@ -6,11 +6,15 @@ import io
 
 import pytest
 
+from rich.cells import cell_len
 from rich.color import Color
-from rich.console import Console, ConsoleOptions
+from rich.console import Console, ConsoleOptions, RenderableType
 from rich.markdown import Markdown, MarkdownContext
+from rich.measure import Measurement
+from rich.panel import Panel
 from rich.segment import Segment
 from rich.style import Style
+from rich.table import Table
 from rich.theme import Theme
 
 
@@ -787,3 +791,219 @@ def test_markdown_context_style_stack_invariant(
     assert len(ctx.stack) == 0
     assert len(ctx.style_stack._stack) == 1
     assert ctx.style_stack.current == Style(color="green")
+
+
+def _render_plain(renderable: RenderableType, *, width: int = 80) -> str:
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        width=width,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    console.print(renderable)
+    return buffer.getvalue()
+
+
+def _measure_markdown(markdown: Markdown, *, width: int = 80) -> Measurement:
+    console = _make_console(width=width)
+    return Measurement.get(console, console.options, markdown)
+
+
+def test_markdown_table_wide_cjk_emoji_wraps_without_ellipsis() -> None:
+    """80-col Markdown table with CJK, emoji, punctuation, and long tokens wraps cleanly without truncation."""
+    markup = (
+        "| 编号 | 服务名称 | 状态 | 详细说明（含全角标点与组合表情） |\n"
+        "|---|---|---|---|\n"
+        "| 1️⃣ | 订单中心服务名称超长测试 | ❤‍🔥异常状态 | "
+        "用户下单后自动扣减库存，涉及👨‍👩‍👧‍👦家庭共享账户并发锁竞争，"
+        "详情见https://internal.example.com/alerts/order-center-2026！ |\n"
+        "| 2️⃣ | 支付网关 | ✅ 正常 | "
+        "`order_center_payment_gateway_idempotency_check_v2` 跨境结算回调均已完成幂等校验。 |\n"
+    )
+    rendered = _render_plain(Markdown(markup), width=80)
+    assert "…" not in rendered
+
+    # Every non-empty table line has exact rectangular width 80.
+    non_empty_lines = [line for line in rendered.splitlines() if line]
+    assert len(non_empty_lines) >= 8
+    widths = {cell_len(line) for line in non_empty_lines}
+    assert widths == {80}
+
+    # Reconstruct text without whitespace/newlines/rule characters and verify zero lost content.
+    compact = "".join(ch for ch in rendered if not ch.isspace() and ch != "─")
+    for token in (
+        "1️⃣",
+        "2️⃣",
+        "❤‍🔥异常状态",
+        "👨‍👩‍👧‍👦",
+        "订单中心服务名称超长测试",
+        "用户下单后自动扣减库存，涉及",
+        "家庭共享账户并发锁竞争，",
+        "https://internal.example.com/alerts/order-center-2026！",
+        "order_center_payment_gateway_idempotency_check_v2",
+        "跨境结算回调均已完成幂等校验。",
+        "详细说明（含全角标点与组合表情）",
+    ):
+        assert token in compact
+
+    # Narrower 50-col console must also wrap cleanly with zero ellipsis truncation.
+    narrow = _render_plain(Markdown(markup), width=50)
+    assert "…" not in narrow
+    narrow_lines = [line for line in narrow.splitlines() if line]
+    assert {cell_len(line) for line in narrow_lines} == {50}
+    narrow_compact = "".join(ch for ch in narrow if not ch.isspace() and ch != "─")
+    assert "order-center-2026！" in narrow_compact
+    assert "order_center_payment_gateway_idempotency_check_v2" in narrow_compact
+
+
+@pytest.mark.parametrize(
+    "markup,expected_measure,expected_substrings",
+    [
+        ("状态：**正常** ✅", Measurement(10, 13), ("状态：正常 ✅",)),
+        (
+            "# 🚀 发布说明\n\n- 订单中心：正常 ✅\n- 告警服务：❤‍🔥",
+            Measurement(17, 20),
+            ("🚀 发布说明", " • 订单中心：正常 ✅", " • 告警服务：❤‍🔥"),
+        ),
+        ("> 中文引用", Measurement(12, 12), ("▌ 中文引用",)),
+        ("> > 嵌套引用", Measurement(16, 16), ("▌ ▌ 嵌套引用",)),
+        ("```python\nx = '中文'\n```", Measurement(0, 12), ("x = '中文'",)),
+        (
+            "| 列1 | 列2 |\n|---|---|\n| 1️⃣ | 正常 |",
+            Measurement(11, 11),
+            ("列1", "列2", "1️⃣", "正常"),
+        ),
+        ("", Measurement(0, 0), ()),
+        (
+            "状态：正常\n\n---\n\nOK",
+            Measurement(10, 10),
+            ("状态：正常", "----------", "OK"),
+        ),
+        ("1. 第一项\n2. 第二项", Measurement(9, 9), (" 1 第一项", " 2 第二项")),
+        ("press ![icon](x.png) now", Measurement(5, 18), ("🌆 icon press  now",)),
+        ("hello\n\n<!-- comment -->", Measurement(5, 5), ("hello",)),
+    ],
+)
+def test_panel_fit_markdown_fits_tightly_without_80_col_bloat(
+    markup: str,
+    expected_measure: Measurement,
+    expected_substrings: tuple[str, ...],
+) -> None:
+    """Panel.fit(Markdown(...)) must size tightly to measured Markdown width with zero unexpected wrapping."""
+    markdown = Markdown(markup)
+    measurement = _measure_markdown(markdown, width=80)
+    assert measurement == expected_measure
+
+    rendered = _render_plain(Panel.fit(markdown), width=80)
+    lines = rendered.splitlines()
+    assert len(lines) >= 2
+    expected_outer_width = expected_measure.maximum + 4
+    assert expected_outer_width < 80
+    assert {cell_len(line) for line in lines} == {expected_outer_width}
+
+    for substring in expected_substrings:
+        assert any(
+            substring in line for line in lines
+        ), f"Expected {substring!r} intact on a single line, got:\n{rendered}"
+
+
+def test_panel_fit_markdown_ordered_list_two_digit_prefix_and_hyperlinks() -> None:
+    """Ordered lists with >=9 items and hyperlinks=False measure accurately without wrapping."""
+    items = "\n".join(f"{index}. 条目{index}" for index in range(1, 11))
+    ordered_md = Markdown(items)
+    # last_number = 1 + 10 = 11 -> prefix width = len("11") + 2 = 4; max item "条目10" = 6 cells.
+    ordered_measure = _measure_markdown(ordered_md, width=80)
+    assert ordered_measure == Measurement(10, 10)
+    ordered_rendered = _render_plain(Panel.fit(ordered_md), width=80)
+    ordered_lines = ordered_rendered.splitlines()
+    assert {cell_len(line) for line in ordered_lines} == {14}
+    assert any(" 10 条目10" in line for line in ordered_lines)
+
+    link_true = Markdown("点击 [文档](https://example.com)", hyperlinks=True)
+    link_false = Markdown("点击 [文档](https://example.com)", hyperlinks=False)
+    assert _measure_markdown(link_true, width=80) == Measurement(4, 9)
+    assert _measure_markdown(link_false, width=80) == Measurement(21, 31)
+    assert {
+        cell_len(line)
+        for line in _render_plain(Panel.fit(link_true), width=80).splitlines()
+    } == {13}
+    assert {
+        cell_len(line)
+        for line in _render_plain(Panel.fit(link_false), width=80).splitlines()
+    } == {35}
+
+
+def test_table_with_markdown_cell_does_not_crush_sibling_chinese_column() -> None:
+    """A compact Markdown cell inside a Table must not bloat and crush a sibling 50-cell CJK column."""
+    description = "用户下单后自动扣减库存并生成支付流水记录，状态正常"
+    assert cell_len(description) == 50
+
+    table = Table()
+    table.add_column("服务")
+    table.add_column("状态")
+    table.add_column("说明")
+    table.add_row("订单中心", Markdown("**正常** ✅"), description)
+
+    rendered = _render_plain(table, width=80)
+    lines = rendered.splitlines()
+    assert "…" not in rendered
+    # Widths: 4 borders + (8+2) + (7+2) + (50+2) = 75 <= 80.
+    assert {cell_len(line) for line in lines} == {75}
+    # The full 50-cell description stays intact on a single data row line.
+    assert any(
+        description in line and "订单中心" in line and "正常 ✅" in line
+        for line in lines
+    )
+
+
+@pytest.mark.parametrize("width", [1, 2, 4, 8, 12, 20, 80])
+@pytest.mark.parametrize(
+    "markup",
+    [
+        "状态：**正常** ✅",
+        "# 🚀 发布说明\n\n- 订单中心：正常 ✅\n- 告警服务：❤‍🔥",
+        "> 中文引用",
+        "```python\nx = '中文'\n```",
+        "| 列1 | 列2 |\n|---|---|\n| 1️⃣ | 正常 |",
+        "1. 第一项\n2. 第二项",
+        "---",
+        "press ![icon](x.png) now",
+        "",
+    ],
+)
+def test_markdown_measure_narrow_widths_and_idempotency(
+    width: int, markup: str
+) -> None:
+    """Markdown.__rich_measure__ is bounded, idempotent, and matches Panel.fit outer width."""
+    markdown = Markdown(markup)
+    console = _make_console(width=width)
+
+    first = Measurement.get(console, console.options, markdown)
+    second = Measurement.get(console, console.options, markdown)
+    assert first == second
+    assert 0 <= first.minimum <= first.maximum <= width
+
+    # Direct rendering and Panel.fit rendering must succeed without crashing at any width.
+    direct_first = _render_plain(markdown, width=width)
+    direct_second = _render_plain(markdown, width=width)
+    assert direct_first == direct_second
+
+    panel_rendered = _render_plain(Panel.fit(markdown), width=width)
+    panel_lines = panel_rendered.splitlines()
+    assert len(panel_lines) >= 2
+
+    if width >= 4 and first.maximum + 4 <= width:
+        expected_outer = first.maximum + 4
+        assert {cell_len(line) for line in panel_lines} == {expected_outer}
+
+
+def test_markdown_direct_print_and_default_panel_expand_unchanged() -> None:
+    """Default Panel(Markdown(...)) (expand=True) and direct console.print still span full width."""
+    markdown = Markdown("状态：**正常** ✅")
+    expanded_panel = _render_plain(Panel(markdown), width=80).splitlines()
+    assert {cell_len(line) for line in expanded_panel} == {80}
+
+    direct = _render_plain(markdown, width=80).splitlines()
+    assert {cell_len(line) for line in direct} == {80}
