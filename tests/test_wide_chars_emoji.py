@@ -6,6 +6,8 @@ import io
 
 import pytest
 
+from rich._emoji_codes import EMOJI
+from rich._emoji_replace import _apply_emoji_variant
 from rich._unicode_data._versions import VERSIONS
 from rich.align import Align
 from rich.cells import cell_len
@@ -212,3 +214,161 @@ def test_emoji_measure_reflects_unicode_version_changes_without_stale_cache(
 
     monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
     assert Measurement.get(console, console.options, rocket) == Measurement(2, 2)
+
+
+def _make_variant_console(emoji_variant: EmojiVariant) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=80,
+        height=25,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system=None,
+        emoji_variant=emoji_variant,
+        _environ={},
+    )
+
+
+def test_emoji_variant_keycap_inserts_vs_before_combining_keycap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Variant selectors on keycaps are placed before U+20E3, never after it."""
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    console = _make_console(width=80)
+
+    digit_one_emoji = Emoji("keycap_digit_one", variant="emoji")
+    assert str(digit_one_emoji) == "1\ufe0f\u20e3"
+    assert cell_len(str(digit_one_emoji)) == 2
+    assert Measurement.get(console, console.options, digit_one_emoji) == Measurement(
+        2, 2
+    )
+    assert Emoji.replace(":keycap_digit_one-emoji:") == "1\ufe0f\u20e3"
+    assert (
+        _make_variant_console("emoji").render_str(":keycap_digit_one:").plain
+        == "1\ufe0f\u20e3"
+    )
+
+    keycap_1_emoji = Emoji("keycap_1", variant="emoji")
+    assert str(keycap_1_emoji) == "1\ufe0f\u20e3"
+    assert Emoji.replace(":keycap_1-emoji:") == "1\ufe0f\u20e3"
+    assert cell_len(str(keycap_1_emoji)) == 2
+    assert Measurement.get(console, console.options, keycap_1_emoji) == Measurement(
+        2, 2
+    )
+
+    keycap_1_text = Emoji("keycap_1", variant="text")
+    assert str(keycap_1_text) == "1\ufe0e\u20e3"
+    assert cell_len(str(keycap_1_text)) == 1
+    assert Measurement.get(console, console.options, keycap_1_text) == Measurement(1, 1)
+    assert Emoji.replace(":one-text:") == "1\ufe0e\u20e3"
+    assert (
+        _make_variant_console("text").render_str(":keycap_1:").plain == "1\ufe0e\u20e3"
+    )
+
+    digit_one_text = Emoji("keycap_digit_one", variant="text")
+    assert str(digit_one_text) == "1\ufe0e\u20e3"
+    assert cell_len(str(digit_one_text)) == 1
+    assert Measurement.get(console, console.options, digit_one_text) == Measurement(
+        1, 1
+    )
+
+    assert str(Emoji("keycap_number_sign", variant="emoji")) == "#\ufe0f\u20e3"
+    assert str(Emoji("keycap_asterisk", variant="emoji")) == "*\ufe0f\u20e3"
+
+
+def test_emoji_variant_replaces_trailing_vs_without_stacking() -> None:
+    """Non-ZWJ trailing variation selectors are replaced instead of stacked."""
+    assert _apply_emoji_variant("\u26a0\ufe0f", "\ufe0f") == "\u26a0\ufe0f"
+    assert _apply_emoji_variant("\u26a0\ufe0f", "\ufe0e") == "\u26a0\ufe0e"
+    assert _apply_emoji_variant("\u26a0\ufe0e", "\ufe0f") == "\u26a0\ufe0f"
+
+    warning_text = Emoji("warning", variant="text")
+    assert str(warning_text) == "\u26a0\ufe0e"
+    assert Emoji.replace(":warning-text:") == "\u26a0\ufe0e"
+    assert _make_variant_console("text").render_str(":warning:").plain == "\u26a0\ufe0e"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("rainbow_flag", "🏳\ufe0f\u200d🌈"),
+        ("woman_technologist", "👩\u200d💻"),
+        ("family_man_woman_girl_boy", "👨\u200d👩\u200d👧\u200d👦"),
+        ("woman_biking", "🚴\u200d♀\ufe0f"),
+        ("pirate_flag", "🏴\u200d☠\ufe0f"),
+        ("man_detective", "🕵\ufe0f\u200d♂\ufe0f"),
+        ("eye_in_speech_bubble", "👁\ufe0f\u200d🗨\ufe0f"),
+        ("flag_for_china", "🇨🇳"),
+        ("england", "🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"),
+        ("scotland", "🏴\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f"),
+        ("wales", "🏴\U000e0067\U000e0062\U000e0077\U000e006c\U000e0073\U000e007f"),
+        ("thumbs_up_dark_skin_tone", "👍🏿"),
+        ("victory_hand_dark_skin_tone", "✌🏿"),
+    ],
+)
+@pytest.mark.parametrize("variant", ["emoji", "text"])
+def test_emoji_variant_preserves_emoji_only_multi_codepoint_sequences(
+    name: str,
+    expected: str,
+    variant: EmojiVariant,
+) -> None:
+    """ZWJ, tag-flag, RI-flag, and skin-tone sequences stay unchanged under variants."""
+    assert str(Emoji(name, variant=variant)) == expected
+    assert Emoji.replace(f":{name}-{variant}:") == expected
+    assert _make_variant_console(variant).render_str(f":{name}:").plain == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "variant", "expected"),
+    [
+        ("vampire", "text", "🧛\ufe0e"),
+        ("vampire", "emoji", "🧛\ufe0f"),
+        ("information", "emoji", "\u2139\ufe0f"),
+        ("information", "text", "\u2139\ufe0e"),
+        ("rocket", "text", "🚀\ufe0e"),
+        ("rocket", "emoji", "🚀\ufe0f"),
+    ],
+)
+def test_emoji_variant_preserves_single_codepoint_behavior(
+    name: str,
+    variant: EmojiVariant,
+    expected: str,
+) -> None:
+    """Single-codepoint emojis preserve exact upstream VS15/VS16 appending behavior."""
+    assert str(Emoji(name, variant=variant)) == expected
+    assert Emoji.replace(f":{name}-{variant}:") == expected
+    assert _make_variant_console(variant).render_str(f":{name}:").plain == expected
+
+
+@pytest.mark.parametrize("variant", ["emoji", "text"])
+def test_all_emoji_entries_variants_never_produce_invalid_sequences(
+    variant: EmojiVariant,
+) -> None:
+    """Every EMOJI entry with emoji/text variant avoids invalid UTS #51 sequences."""
+    forbidden = (
+        "\ufe0f\ufe0f",
+        "\ufe0f\ufe0e",
+        "\ufe0e\ufe0f",
+        "\ufe0e\ufe0e",
+        "\u20e3\ufe0f",
+        "\u20e3\ufe0e",
+        "\U000e007f\ufe0f",
+        "\U000e007f\ufe0e",
+    )
+    for name, raw in EMOJI.items():
+        from_init = str(Emoji(name, variant=variant))
+        from_replace = Emoji.replace(f":{name}-{variant}:")
+        assert from_init == from_replace, f"Mismatch for {name!r} ({variant})"
+        for bad in forbidden:
+            assert (
+                bad not in from_init
+            ), f"Invalid sequence {bad!r} in {name!r} ({variant}): {from_init!r}"
+        if "\u200d" in raw:
+            assert (
+                from_init == raw
+            ), f"ZWJ altered for {name!r} ({variant}): {from_init!r}"
+            assert "\ufe0e" not in from_init, f"VS15 in ZWJ {name!r}: {from_init!r}"
+        if len(raw) > 1 and "\U0001f3fb" <= raw[-1] <= "\U0001f3ff":
+            assert (
+                from_init == raw
+            ), f"Skin-tone modifier altered for {name!r} ({variant}): {from_init!r}"

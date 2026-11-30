@@ -1,7 +1,7 @@
 import sys
 from typing import TYPE_CHECKING, Literal
 
-from ._emoji_replace import _emoji_replace
+from ._emoji_replace import _apply_emoji_variant, _emoji_replace
 from .cells import cell_len
 from .jupyter import JupyterMixin
 from .measure import Measurement
@@ -49,7 +49,9 @@ class Emoji(JupyterMixin):
         except KeyError:
             raise NoEmoji(f"No emoji called {name!r}")
         if variant is not None:
-            self._char += self.VARIANTS.get(variant, "")
+            self._char = _apply_emoji_variant(
+                self._char, self.VARIANTS.get(variant, "")
+            )
 
     @classmethod
     def replace(cls, text: str) -> str:
