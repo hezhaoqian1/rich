@@ -1,6 +1,7 @@
 from typing import Iterator
 
 from ._loop import loop_first, loop_last
+from .cells import cell_len
 from .console import Console, ConsoleOptions, RenderableType, RenderResult
 from .jupyter import JupyterMixin
 from .measure import Measurement
@@ -83,6 +84,13 @@ class Tree(JupyterMixin):
         self.children.append(node)
         return node
 
+    def _get_guide(self, index: int, style: Style, options: "ConsoleOptions") -> str:
+        """Get a guide string for a level of the tree."""
+        if options.ascii_only:
+            return self.ASCII_GUIDES[index]
+        guide = 1 if style.bold else (2 if style.underline2 else 0)
+        return self.TREE_GUIDES[0 if options.legacy_windows else guide][index]
+
     def __rich_console__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> "RenderResult":
@@ -97,15 +105,11 @@ class Tree(JupyterMixin):
         SPACE, CONTINUE, FORK, END = range(4)
 
         _Segment = Segment
+        get_guide = self._get_guide
 
         def make_guide(index: int, style: Style) -> Segment:
             """Make a Segment for a level of the guide lines."""
-            if options.ascii_only:
-                line = self.ASCII_GUIDES[index]
-            else:
-                guide = 1 if style.bold else (2 if style.underline2 else 0)
-                line = self.TREE_GUIDES[0 if options.legacy_windows else guide][index]
-            return _Segment(line, style)
+            return _Segment(get_guide(index, style, options), style)
 
         levels: list[Segment] = [make_guide(CONTINUE, guide_style)]
         push(iter(loop_last([self])))
@@ -176,29 +180,50 @@ class Tree(JupyterMixin):
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> "Measurement":
-        stack: list[Iterator[Tree]] = [iter([self])]
+        SPACE, CONTINUE, FORK, END = range(4)
+        get_style = console.get_style
+        get_guide = self._get_guide
+        measure = Measurement.get
+        prefix_start = 2 if self.hide_root else 1
+        stack: list[tuple[Iterator[tuple[bool, Tree]], int, Style, int]] = [
+            (iter(loop_last([self])), 0, get_style(self.guide_style, default=""), 0)
+        ]
         pop = stack.pop
         push = stack.append
         minimum = 0
         maximum = 0
-        measure = Measurement.get
-        level = -1 if self.hide_root else 0
         while stack:
-            iter_tree = pop()
+            iter_tree, ancestor_indent, level_guide_style, depth = stack[-1]
             try:
-                tree = next(iter_tree)
+                last, tree = next(iter_tree)
             except StopIteration:
-                level -= 1
+                pop()
                 continue
-            push(iter_tree)
-            if level >= 0:
+            if depth >= prefix_start - 1:
+                indent = ancestor_indent
+                if depth >= prefix_start:
+                    indent += cell_len(
+                        get_guide(END if last else FORK, level_guide_style, options)
+                    )
                 min_measure, max_measure = measure(console, options, tree.label)
-                indent = level * 4
                 minimum = max(min_measure + indent, minimum)
                 maximum = max(max_measure + indent, maximum)
             if tree.expanded and tree.children:
-                push(iter(tree.children))
-                level += 1
+                child_ancestor_indent = ancestor_indent
+                if depth >= prefix_start:
+                    child_ancestor_indent += cell_len(
+                        get_guide(
+                            SPACE if last else CONTINUE, level_guide_style, options
+                        )
+                    )
+                push(
+                    (
+                        iter(loop_last(tree.children)),
+                        child_ancestor_indent,
+                        level_guide_style + get_style(tree.guide_style, default=""),
+                        depth + 1,
+                    )
+                )
         return Measurement(minimum, maximum)
 
 
