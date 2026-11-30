@@ -10,6 +10,7 @@ import types
 import pytest
 
 from rich import box
+from rich._unicode_data._versions import VERSIONS
 from rich.align import AlignMethod
 from rich.cells import cell_len
 from rich.console import (
@@ -2001,3 +2002,313 @@ def test_panel_direct_render_fast_path_skips_text_wrap_when_unmodified(
     assert lines[0] == "┌─中─┐"
     assert lines[2] == "└─副─┘"
     assert wrap_calls == []
+
+
+@pytest.mark.parametrize(
+    "align,expected_top,expected_bottom",
+    [
+        ("left", "╭─ 已切换至…──╮", "╰─ 已切换至…──╯"),
+        ("center", "╭─ 已切换至…──╮", "╰─ 已切换至…──╯"),
+        ("right", "╭── 已切换至…─╮", "╰── 已切换至…─╯"),
+    ],
+)
+def test_panel_cjk_ellipsis_no_synthetic_ghost_space_across_aligns(
+    align: AlignMethod, expected_top: str, expected_bottom: str
+) -> None:
+    """Truncating CJK title/subtitle with overflow='ellipsis' never leaves a synthetic space before '…'."""
+    title = Text("已切换至备节点", overflow="ellipsis")
+    subtitle = Text("已切换至备节点", overflow="ellipsis")
+    console = _make_console(width=40)
+    console.print(
+        Panel(
+            "x",
+            title=title,
+            title_align=align,
+            subtitle=subtitle,
+            subtitle_align=align,
+            width=15,
+        )
+    )
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 3
+    assert [cell_len(line) for line in lines] == [15, 15, 15]
+    assert lines[0] == expected_top
+    assert lines[2] == expected_bottom
+    assert " …" not in lines[0]
+    assert " …" not in lines[2]
+    assert title.overflow == "ellipsis"
+    assert subtitle.overflow == "ellipsis"
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+def test_panel_narrow_and_unpadded_cjk_emoji_ellipsis_no_ghost_space(
+    align: AlignMethod,
+) -> None:
+    """Narrow standard and unpadded CJK/emoji ellipsis titles omit synthetic spaces while preserving width."""
+    # Standard Panel("中文测试", width=7/8/9): w=7 unpads to "中…", w=8 keeps " 中…", w=9 strips synthetic space
+    for width, expected_left, expected_right in (
+        (7, "╭─中…─╮", "╭─中…─╮"),
+        (8, "╭─ 中…─╮", "╭─ 中…─╮"),
+        (9, "╭─ 中…──╮", "╭── 中…─╮"),
+    ):
+        con = _make_console(width=40)
+        con.print(
+            Panel(
+                "x",
+                title=Text("中文测试", overflow="ellipsis"),
+                title_align=align,
+                subtitle=Text("中文测试", overflow="ellipsis"),
+                subtitle_align=align,
+                width=width,
+            )
+        )
+        lines = con.export_text(styles=False).splitlines()
+        expected = expected_right if align == "right" else expected_left
+        assert [cell_len(line) for line in lines] == [width, width, width]
+        assert lines[0] == expected
+        assert lines[2] == expected.replace("╭", "╰").replace("╮", "╯")
+        assert " …" not in lines[0]
+        assert " …" not in lines[2]
+
+    # Unpadded Panel subclass at width=8 (inner=4, target_width=3) splits 2-cell second glyph
+    class _UnpaddedEllipsisPanel(Panel):
+        @property
+        def _title(self) -> Text | None:
+            if self.title is None:
+                return None
+            text = (
+                Text.from_markup(self.title)
+                if isinstance(self.title, str)
+                else self.title.copy()
+            )
+            text.end = ""
+            text.no_wrap = True
+            return text
+
+        @property
+        def _subtitle(self) -> Text | None:
+            if self.subtitle is None:
+                return None
+            text = (
+                Text.from_markup(self.subtitle)
+                if isinstance(self.subtitle, str)
+                else self.subtitle.copy()
+            )
+            text.end = ""
+            text.no_wrap = True
+            return text
+
+    for sample, first_glyph in (
+        ("中文测试", "中"),
+        ("🚀🔥✨", "🚀"),
+        ("👍🏽👍🏽👍🏽", "👍🏽"),
+    ):
+        con_unpadded = _make_console(width=40)
+        con_unpadded.print(
+            _UnpaddedEllipsisPanel(
+                "x",
+                title=Text(sample, overflow="ellipsis"),
+                title_align=align,
+                subtitle=Text(sample, overflow="ellipsis"),
+                subtitle_align=align,
+                width=8,
+            )
+        )
+        unpadded_lines = con_unpadded.export_text(styles=False).splitlines()
+        expected_top = (
+            f"╭──{first_glyph}…─╮" if align == "right" else f"╭─{first_glyph}…──╮"
+        )
+        expected_bottom = (
+            f"╰──{first_glyph}…─╯" if align == "right" else f"╰─{first_glyph}…──╯"
+        )
+        assert [cell_len(line) for line in unpadded_lines] == [8, 8, 8]
+        assert unpadded_lines[0] == expected_top
+        assert unpadded_lines[2] == expected_bottom
+        assert " …" not in unpadded_lines[0]
+        assert " …" not in unpadded_lines[2]
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+def test_panel_ellipsis_preserves_genuine_source_spaces(align: AlignMethod) -> None:
+    """Genuine spaces in the source title/subtitle before truncation are preserved."""
+    # Exact-fit genuine space: " a b c d " cut at target_width=5 -> " a b …"
+    con_ascii = _make_console(width=40)
+    con_ascii.print(
+        Panel(
+            "x",
+            title=Text("a b c d", overflow="ellipsis"),
+            title_align=align,
+            subtitle=Text("a b c d", overflow="ellipsis"),
+            subtitle_align=align,
+            width=10,
+        )
+    )
+    ascii_lines = con_ascii.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in ascii_lines] == [10, 10, 10]
+    assert ascii_lines[0] == "╭─ a b …─╮"
+    assert ascii_lines[2] == "╰─ a b …─╯"
+
+    # Exact-fit genuine space after CJK: " 中文 测 " cut at target_width=6 -> " 中文 …"
+    con_cjk_exact = _make_console(width=40)
+    con_cjk_exact.print(
+        Panel(
+            "x",
+            title=Text("中文 测", overflow="ellipsis"),
+            title_align=align,
+            subtitle=Text("中文 测", overflow="ellipsis"),
+            subtitle_align=align,
+            width=11,
+        )
+    )
+    cjk_exact_lines = con_cjk_exact.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in cjk_exact_lines] == [11, 11, 11]
+    assert cjk_exact_lines[0] == "╭─ 中文 …─╮"
+    assert cjk_exact_lines[2] == "╰─ 中文 …─╯"
+
+    # Genuine space followed by split 2-cell char: strips ONLY the synthetic space, keeps genuine space
+    con_cjk_split = _make_console(width=40)
+    con_cjk_split.print(
+        Panel(
+            "x",
+            title=Text("中文 测", overflow="ellipsis"),
+            title_align=align,
+            subtitle=Text("中文 测", overflow="ellipsis"),
+            subtitle_align=align,
+            width=12,
+        )
+    )
+    cjk_split_lines = con_cjk_split.export_text(styles=False).splitlines()
+    expected_top = "╭── 中文 …─╮" if align == "right" else "╭─ 中文 …──╮"
+    expected_bottom = "╰── 中文 …─╯" if align == "right" else "╰─ 中文 …──╯"
+    assert [cell_len(line) for line in cjk_split_lines] == [12, 12, 12]
+    assert cjk_split_lines[0] == expected_top
+    assert cjk_split_lines[2] == expected_bottom
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize("split_glyph", ["备", "👍🏽"])
+def test_panel_ellipsis_synthetic_space_strip_preserves_span_and_border_styles(
+    align: AlignMethod, split_glyph: str
+) -> None:
+    """Stripping a synthetic space aligns '…' onto the split glyph's span style and styles extra border with border_style."""
+    title = Text.assemble(
+        ("已切换至", "green"),
+        (split_glyph, "red"),
+        ("节点", "blue"),
+        overflow="ellipsis",
+    )
+    subtitle = Text.assemble(
+        ("已切换至", "green"),
+        (split_glyph, "red"),
+        ("节点", "blue"),
+        overflow="ellipsis",
+    )
+    console = _make_console(width=40)
+    panel = Panel(
+        "x",
+        title=title,
+        title_align=align,
+        subtitle=subtitle,
+        subtitle_align=align,
+        border_style="yellow",
+        style="on black",
+        width=15,
+    )
+    rendered_lines = console.render_lines(panel, console.options, pad=False)
+    border_style = Style.parse("yellow on black")
+    green_style = Style.parse("green on black")
+    red_style = Style.parse("red on black")
+
+    for line_idx, left_corner, right_corner in ((0, "╭", "╮"), (2, "╰", "╯")):
+        segs = rendered_lines[line_idx]
+        rendered_plain = "".join(seg.text for seg in segs)
+        assert cell_len(rendered_plain) == 15
+        if align == "right":
+            assert rendered_plain == f"{left_corner}── 已切换至…─{right_corner}"
+            assert segs == [
+                Segment(f"{left_corner}─", border_style),
+                Segment("─", border_style),
+                Segment(" ", border_style),
+                Segment("已切换至", green_style),
+                Segment("…", red_style),
+                Segment(f"─{right_corner}", border_style),
+            ]
+        else:
+            assert rendered_plain == f"{left_corner}─ 已切换至…──{right_corner}"
+            assert segs == [
+                Segment(f"{left_corner}─", border_style),
+                Segment(" ", border_style),
+                Segment("已切换至", green_style),
+                Segment("…", red_style),
+                Segment("─", border_style),
+                Segment(f"─{right_corner}", border_style),
+            ]
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_panel_ellipsis_no_ghost_space_all_unicode_versions_and_direct_render_parity(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Across all 21 Unicode versions and emoji/wide classes, ellipsis never emits ghost spaces and matches slow render."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+
+    class _SlowConsole(Console):
+        def render(
+            self,
+            renderable: RenderableType,
+            options: ConsoleOptions | None = None,
+        ) -> Iterable[Segment]:
+            return super().render(renderable, options)
+
+    samples = (
+        "已切换至备节点",
+        "ＡＢＣＤＥＦ",
+        "🚀🔥🎉✨",
+        "❤\u200d🔥❤\u200d🔥❤\u200d🔥",
+        "👨\u200d👩\u200d👧\u200d👦👨\u200d👩\u200d👧\u200d👦👨\u200d👩\u200d👧\u200d👦",
+        "1\ufe0f\u20e32\ufe0f\u20e33\ufe0f\u20e34\ufe0f\u20e3",
+        "🇨🇳🇺🇸🇯🇵🇬🇧",
+        "👍🏽👍🏽👍🏽",
+        "☝🏽☝🏽☝🏽",
+    )
+    aligns: tuple[AlignMethod, ...] = ("left", "center", "right")
+    fast_console = _make_console(width=40)
+    slow_console = _SlowConsole(
+        file=io.StringIO(),
+        width=40,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+
+    for sample in samples:
+        for align in aligns:
+            for width in range(5, 16):
+                panel = Panel(
+                    "x",
+                    title=Text(sample, overflow="ellipsis"),
+                    title_align=align,
+                    subtitle=Text(sample, overflow="ellipsis"),
+                    subtitle_align=align,
+                    border_style="cyan",
+                    width=width,
+                )
+                fast_segs = list(fast_console.render(panel, fast_console.options))
+                slow_segs = list(slow_console.render(panel, slow_console.options))
+                assert fast_segs == slow_segs
+
+                lines = "".join(seg.text for seg in fast_segs).splitlines()
+                assert len(lines) == 3
+                assert [cell_len(line) for line in lines] == [width, width, width]
+                assert " …" not in lines[0], (
+                    f"Ghost space in title for version={unicode_version}, "
+                    f"sample={sample!r}, align={align}, width={width}: {lines[0]!r}"
+                )
+                assert " …" not in lines[2], (
+                    f"Ghost space in subtitle for version={unicode_version}, "
+                    f"sample={sample!r}, align={align}, width={width}: {lines[2]!r}"
+                )

@@ -307,6 +307,15 @@ class Panel(JupyterMixin):
                         )
 
                     if padded_survives:
+                        if (
+                            is_ellipsis
+                            and padded_prefix.endswith(" ")
+                            and not padded_plain.startswith(padded_prefix)
+                        ):
+                            padded_prefix = padded_prefix[:-1]
+                            excess_space = 1
+                        else:
+                            excess_space = 0
                         final_plain = (
                             f"{padded_prefix}…" if is_ellipsis else padded_prefix
                         )
@@ -314,7 +323,6 @@ class Panel(JupyterMixin):
                         if text.overflow == "ignore":
                             text.overflow = "crop"
                         text.justify = None
-                        excess_space = 0
                     elif can_unpad:
                         if raw_length <= width:
                             text = _unpad_text(text, raw_plain)
@@ -341,11 +349,19 @@ class Panel(JupyterMixin):
                                 )
                                 if not ignore_ellipsis:
                                     return None
+                            if (
+                                is_ellipsis
+                                and raw_prefix.endswith(" ")
+                                and not raw_plain.startswith(raw_prefix)
+                            ):
+                                raw_prefix = raw_prefix[:-1]
+                                excess_space = 1
+                            else:
+                                excess_space = 0
                             final_plain = (
                                 f"{raw_prefix}…" if is_ellipsis else raw_prefix
                             )
                             text = _unpad_text(text, final_plain)
-                            excess_space = 0
                     else:
                         ignore_ellipsis = (
                             is_ellipsis
