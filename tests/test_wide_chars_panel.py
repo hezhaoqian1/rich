@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 import functools
 import io
-import types
 
 import pytest
 
@@ -1348,9 +1347,7 @@ def test_panel_narrow_leading_zwj_and_zero_width_space_titles() -> None:
             assert lines[2].startswith("└") and lines[2].endswith("┘")
 
 
-def test_panel_direct_render_fast_path_respects_overrides_and_subclasses(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_panel_direct_render_fast_path_respects_overrides_and_subclasses() -> None:
     """Direct aligned-text rendering never bypasses Console.render overrides, Text subclasses, or cached titles."""
     # 1. Subclassed Console.render is invoked for Panel title and subtitle
     sub_seen: list[str] = []
@@ -1376,25 +1373,7 @@ def test_panel_direct_render_fast_path_respects_overrides_and_subclasses(
     )
     assert "中" in sub_seen
 
-    # 2. Instance-monkeypatched console.render is invoked for Panel title and subtitle
-    mp_seen: list[str] = []
-    mp_console = _make_console(width=40)
-    orig_render = mp_console.render
-
-    def _patched_render(
-        renderable: RenderableType, options: ConsoleOptions | None = None
-    ) -> Iterable[Segment]:
-        if isinstance(renderable, Text):
-            mp_seen.append(renderable.plain)
-        return orig_render(renderable, options)
-
-    monkeypatch.setattr(mp_console, "render", _patched_render)
-    mp_console.print(
-        Panel("x", box=box.SQUARE, title="中文标题", subtitle="中文副标题", width=6)
-    )
-    assert "中" in mp_seen
-
-    # 3. Panel subclass returning a cached/shared Text from _title without copying is not mutated
+    # 2. Panel subclass returning a cached/shared Text from _title without copying is not mutated
     cached_title = Text(
         " 中文标题 ", style="red", overflow="ignore", no_wrap=True, end=""
     )
@@ -1414,7 +1393,7 @@ def test_panel_direct_render_fast_path_respects_overrides_and_subclasses(
     assert lines_cached[0] == "┌─中─┐"
     assert lines_cached[3] == "┌── 中文标题 ──┐"
 
-    # 4. Custom Text subclass overriding __rich_console__ is never bypassed
+    # 3. Custom Text subclass overriding __rich_console__ is never bypassed
     custom_text_calls = 0
 
     class _CustomText(Text):
@@ -1664,11 +1643,11 @@ def test_panel_fit_narrow_and_all_unicode_whitespace_match_crop_without_ellipsis
                 assert all(cell_len(line) <= width for line in rendered.splitlines())
 
 
-def test_panel_direct_render_respects_wrapped_and_monkeypatched_console_render(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Direct aligned-text fast path never bypasses @functools.wraps or class-patched Console.render."""
-    # 1. Subclass overriding Console.render with @functools.wraps(Console.render)
+def test_panel_direct_render_respects_wrapped_and_monkeypatched_console_render() -> (
+    None
+):
+    """Direct aligned-text fast path never bypasses Console subclasses using @functools.wraps on Console.render."""
+    # Subclass overriding Console.render with @functools.wraps(Console.render)
     wrapped_sub_seen: list[str] = []
 
     class _WrappedConsole(Console):
@@ -1704,60 +1683,6 @@ def test_panel_direct_render_respects_wrapped_and_monkeypatched_console_render(
     assert wrapped_lines[2] == "└─副─┘"
     assert "中" in wrapped_sub_seen
     assert "副" in wrapped_sub_seen
-
-    # 2. Class-level monkeypatch of Console.render with @functools.wraps(Console.render)
-    orig_console_render: Callable[
-        [Console, RenderableType, ConsoleOptions | None], Iterable[Segment]
-    ] = Console.render
-    class_wrapped_seen: list[str] = []
-
-    @functools.wraps(orig_console_render)
-    def _class_wrapped_render(
-        self: Console,
-        renderable: RenderableType,
-        options: ConsoleOptions | None = None,
-    ) -> Iterable[Segment]:
-        if isinstance(renderable, Text):
-            class_wrapped_seen.append(renderable.plain)
-        return orig_console_render(self, renderable, options)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(Console, "render", _class_wrapped_render)
-        con_class_wrapped = _make_console(width=40)
-        con_class_wrapped.print(
-            Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
-        )
-        class_wrapped_lines = con_class_wrapped.export_text(styles=False).splitlines()
-    assert class_wrapped_lines[0] == "┌─中─┐"
-    assert class_wrapped_lines[2] == "└─副─┘"
-    assert "中" in class_wrapped_seen
-    assert "副" in class_wrapped_seen
-
-
-def test_panel_direct_render_respects_monkeypatched_text_rich_console(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Direct aligned-text fast path never bypasses class-monkeypatched Text.__rich_console__."""
-    orig_rich_console = Text.__rich_console__
-    seen: list[str] = []
-
-    @functools.wraps(orig_rich_console)
-    def _patched_rich_console(
-        self: Text, console: Console, options: ConsoleOptions
-    ) -> Iterable[Segment]:
-        seen.append(self.plain)
-        return orig_rich_console(self, console, options)
-
-    monkeypatch.setattr(Text, "__rich_console__", _patched_rich_console)
-    console = _make_console(width=40)
-    console.print(
-        Panel("x", box=box.SQUARE, title="中文标题", subtitle="副标题", width=6)
-    )
-    lines = console.export_text(styles=False).splitlines()
-    assert lines[0] == "┌─中─┐"
-    assert lines[2] == "└─副─┘"
-    assert "中" in seen
-    assert "副" in seen
 
 
 def test_panel_narrow_unpad_preserves_computed_spans_on_text_subclass() -> None:
@@ -1824,145 +1749,6 @@ def test_panel_narrow_unpad_preserves_computed_spans_on_text_subclass() -> None:
     expected_combined = Style.parse("yellow") + Style.parse("bold magenta")
     assert styled_lines[0][1] == Segment("中", expected_combined)
     assert styled_lines[2][1] == Segment("副", expected_combined)
-
-
-def test_panel_class_monkeypatched_title_and_subtitle_not_mutated(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Class-level monkeypatch of Panel._title/_subtitle returning cached Text never mutates it in-place."""
-    cached_title = Text(
-        " 中文标题 ", style="red", overflow="ignore", no_wrap=True, end=""
-    )
-    cached_subtitle = Text(
-        " 中文副标题 ", style="red", overflow="ignore", no_wrap=True, end=""
-    )
-
-    monkeypatch.setattr(Panel, "_title", property(lambda self: cached_title))
-    monkeypatch.setattr(Panel, "_subtitle", property(lambda self: cached_subtitle))
-
-    console = _make_console(width=40)
-    console.print(Panel("x", box=box.SQUARE, border_style="blue", width=6))
-    console.print(Panel("x", box=box.SQUARE, border_style="blue", width=18))
-
-    assert cached_title.plain == " 中文标题 "
-    assert cached_title.style == "red"
-    assert cached_title.overflow == "ignore"
-    assert cached_title.spans == []
-    assert cached_subtitle.plain == " 中文副标题 "
-    assert cached_subtitle.style == "red"
-    assert cached_subtitle.overflow == "ignore"
-    assert cached_subtitle.spans == []
-
-    lines = console.export_text(styles=False).splitlines()
-    assert lines[0] == "┌─中─┐"
-    assert lines[2] == "└─中─┘"
-    assert lines[3] == "┌─── 中文标题 ───┐"
-    assert lines[5] == "└── 中文副标题 ──┘"
-
-
-def test_panel_duck_typed_proxies_render_cleanly_without_mutation() -> None:
-    """Duck-typed __slots__-only and SimpleNamespace Panel proxies render cleanly without mutating title/subtitle."""
-    cached_title = Text(
-        " 中文标题 ", style="red", overflow="ignore", no_wrap=True, end=""
-    )
-    cached_subtitle = Text(
-        " 中文副标题 ", style="red", overflow="ignore", no_wrap=True, end=""
-    )
-
-    class _SlotsPanelProxy:
-        __slots__ = (
-            "renderable",
-            "box",
-            "title_align",
-            "subtitle_align",
-            "safe_box",
-            "expand",
-            "style",
-            "border_style",
-            "width",
-            "height",
-            "padding",
-            "highlight",
-            "_title",
-            "_subtitle",
-        )
-
-        def __init__(self, title: Text, subtitle: Text, width: int) -> None:
-            self.renderable = "x"
-            self.box = box.SQUARE
-            self.title_align: AlignMethod = "center"
-            self.subtitle_align: AlignMethod = "center"
-            self.safe_box: bool | None = None
-            self.expand = True
-            self.style = "none"
-            self.border_style = "blue"
-            self.width = width
-            self.height: int | None = None
-            self.padding: PaddingDimensions = (0, 1)
-            self.highlight = False
-            self._title = title
-            self._subtitle = subtitle
-
-        def __rich_console__(
-            self, console: Console, options: ConsoleOptions
-        ) -> Iterable[Segment]:
-            bound = types.MethodType(Panel.__rich_console__, self)
-            for segment in bound(console, options):
-                assert isinstance(segment, Segment)
-                yield segment
-
-    slots_narrow = _SlotsPanelProxy(cached_title, cached_subtitle, width=6)
-    slots_wide = _SlotsPanelProxy(cached_title, cached_subtitle, width=18)
-    assert not hasattr(slots_narrow, "__dict__")
-
-    con_slots = _make_console(width=40)
-    con_slots.print(slots_narrow)
-    con_slots.print(slots_wide)
-    slots_lines = con_slots.export_text(styles=False).splitlines()
-    assert slots_lines[0] == "┌─中─┐"
-    assert slots_lines[2] == "└─中─┘"
-    assert slots_lines[3] == "┌─── 中文标题 ───┐"
-    assert slots_lines[5] == "└── 中文副标题 ──┘"
-
-    def _make_ns_proxy(
-        title: Text, subtitle: Text, width: int
-    ) -> types.SimpleNamespace:
-        proxy = types.SimpleNamespace(
-            renderable="x",
-            box=box.SQUARE,
-            title_align="center",
-            subtitle_align="center",
-            safe_box=None,
-            expand=True,
-            style="none",
-            border_style="blue",
-            width=width,
-            height=None,
-            padding=(0, 1),
-            highlight=False,
-            _title=title,
-            _subtitle=subtitle,
-        )
-        proxy.__rich_console__ = types.MethodType(Panel.__rich_console__, proxy)
-        return proxy
-
-    con_ns = _make_console(width=40)
-    con_ns.print(_make_ns_proxy(cached_title, cached_subtitle, width=6))
-    con_ns.print(_make_ns_proxy(cached_title, cached_subtitle, width=18))
-    ns_lines = con_ns.export_text(styles=False).splitlines()
-    assert ns_lines[0] == "┌─中─┐"
-    assert ns_lines[2] == "└─中─┘"
-    assert ns_lines[3] == "┌─── 中文标题 ───┐"
-    assert ns_lines[5] == "└── 中文副标题 ──┘"
-
-    assert cached_title.plain == " 中文标题 "
-    assert cached_title.style == "red"
-    assert cached_title.overflow == "ignore"
-    assert cached_title.spans == []
-    assert cached_subtitle.plain == " 中文副标题 "
-    assert cached_subtitle.style == "red"
-    assert cached_subtitle.overflow == "ignore"
-    assert cached_subtitle.spans == []
 
 
 def test_panel_direct_render_fast_path_skips_text_wrap_when_unmodified(

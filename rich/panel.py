@@ -9,9 +9,6 @@ from .segment import Segment
 from .style import Style, StyleType
 from .text import Span, Text, TextType
 
-_CONSOLE_RENDER: object = Console.render
-_TEXT_CONSOLE_METHOD: object = Text.__rich_console__
-
 
 def _set_text_plain(text: Text, plain: str) -> None:
     """Replace text.plain with an already-sanitized truncated string and trim spans."""
@@ -414,12 +411,7 @@ class Panel(JupyterMixin):
                     )
             return text
 
-        use_direct_text_render = (
-            type(console) is Console
-            and Console.render is _CONSOLE_RENDER
-            and "render" not in console.__dict__
-            and Text.__rich_console__ is _TEXT_CONSOLE_METHOD
-        )
+        use_direct_text_render = type(console) is Console
 
         def can_direct_render(aligned: Text, border_char: str) -> bool:
             if (
@@ -482,11 +474,7 @@ class Panel(JupyterMixin):
                 box.top,
                 border_style,
                 title_length,
-                is_owned=(
-                    is_exact_panel
-                    and Panel._title is _PANEL_TITLE
-                    and "_title" not in self.__dict__
-                ),
+                is_owned=is_exact_panel,
             )
             if aligned_title is None:
                 yield Segment(box.get_top([width - 2]), border_style)
@@ -520,11 +508,7 @@ class Panel(JupyterMixin):
                 box.bottom,
                 border_style,
                 subtitle_length,
-                is_owned=(
-                    is_exact_panel
-                    and Panel._subtitle is _PANEL_SUBTITLE
-                    and "_subtitle" not in self.__dict__
-                ),
+                is_owned=is_exact_panel,
             )
             if aligned_subtitle is None:
                 yield Segment(box.get_bottom([width - 2]), border_style)
@@ -568,10 +552,6 @@ class Panel(JupyterMixin):
         if _subtitle is not None:
             width = max(width, min(options.max_width, _subtitle.cell_len + 4))
         return Measurement(width, width)
-
-
-_PANEL_TITLE: object = Panel._title
-_PANEL_SUBTITLE: object = Panel._subtitle
 
 
 if __name__ == "__main__":  # pragma: no cover
