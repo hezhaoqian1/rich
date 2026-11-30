@@ -13,7 +13,17 @@ from rich._wrap import divide_line
 from rich.cells import cell_len
 from rich.console import Console
 from rich.panel import Panel
-from rich.table import Table
+from rich.progress import (
+    BarColumn,
+    DownloadColumn,
+    Progress,
+    SpinnerColumn,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
+from rich.table import Column, Table
 from rich.text import Text
 
 _FORBIDDEN_LINE_START = frozenset("，。！？；：、）】》」』〕〗〉｝］")
@@ -661,3 +671,206 @@ def test_relaxed_cjk_pieces_and_narrow_closing_punct_consistency() -> None:
     ascii_breaks = divide_line(ascii_open_run, 14, fold=False)
     _assert_strictly_monotonic(ascii_breaks, len(ascii_open_run))
     assert ascii_breaks == [len("OrderService" + "(" * 500 + "abc")]
+
+
+@pytest.mark.parametrize(
+    ("overflow", "expected_cell"),
+    [
+        ("ellipsis", " … "),
+        ("crop", "   "),
+    ],
+)
+def test_table_60col_collapsed_width_1_cjk_column_stays_single_line(
+    overflow: Literal["ellipsis", "crop"],
+    expected_cell: str,
+) -> None:
+    """A 60-col Table column collapsing to inner_width==1 must not explode CJK into vertical lines."""
+    console = _make_console(width=60)
+    table = Table(box=box.SQUARE, expand=True)
+    table.add_column("服务名称", no_wrap=True)
+    table.add_column("实例节点", no_wrap=True)
+    table.add_column("当前状态", no_wrap=True)
+    table.add_column("备注说明", overflow=overflow)
+    table.add_row(
+        "order-gateway1",
+        "prod-cn-east-01.internal",
+        "READY",
+        "主节点承载全部实时交易流量",
+    )
+
+    console.print(table)
+    rendered_lines = console.export_text(styles=False).splitlines()
+
+    assert {cell_len(line) for line in rendered_lines} == {60}
+    # Top border + 1-line header + divider + 1-line body row + bottom border = 5 lines
+    # (NOT 4 header lines + 12 body lines).
+    assert len(rendered_lines) == 5
+    header_col4 = rendered_lines[1].split("│")[4]
+    body_col4 = rendered_lines[3].split("│")[4]
+    assert header_col4 == expected_cell
+    assert body_col4 == expected_cell
+
+    # Parity with ASCII and pure-emoji cells in the same width-1 collapsed column.
+    if overflow == "ellipsis":
+        for sample in ("HandlesAllRealtimeTraffic", "🚀🔥✨"):
+            parity_console = _make_console(width=60)
+            parity_table = Table(box=box.SQUARE, expand=True)
+            parity_table.add_column("服务名称", no_wrap=True)
+            parity_table.add_column("实例节点", no_wrap=True)
+            parity_table.add_column("当前状态", no_wrap=True)
+            parity_table.add_column("备注说明")
+            parity_table.add_row(
+                "order-gateway1",
+                "prod-cn-east-01.internal",
+                "READY",
+                sample,
+            )
+            parity_console.print(parity_table)
+            parity_lines = parity_console.export_text(styles=False).splitlines()
+            assert len(parity_lines) == 5
+            assert parity_lines[1].split("│")[4] == " … "
+            assert parity_lines[3].split("│")[4] == " … "
+
+
+def test_progress_80col_collapsed_width_1_cjk_description_stays_single_line() -> None:
+    """An 80-col Progress bar whose CJK TextColumn collapses to width 1 stays on 1 single line."""
+    console = _make_console(width=80)
+    progress = Progress(
+        SpinnerColumn("earth"),
+        TextColumn(
+            "[progress.description]{task.description}",
+            table_column=Column(ratio=1),
+        ),
+        BarColumn(),
+        TaskProgressColumn(),
+        DownloadColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        console=console,
+        expand=True,
+        get_time=lambda: 0.0,
+    )
+    progress.add_task(
+        "正在下载大模型权重文件",
+        total=100 * 1024 * 1024,
+        completed=50 * 1024 * 1024,
+    )
+
+    console.print(progress.get_renderable())
+    rendered_lines = console.export_text(styles=False).splitlines()
+
+    # Stays on 1 single line with a single ellipsis (NOT 11 vertical lines of "…").
+    assert len(rendered_lines) == 1
+    assert cell_len(rendered_lines[0]) == 80
+    assert rendered_lines[0].count("…") == 1
+
+
+def test_width_1_cjk_divide_line_and_wrap_parity_fold_vs_no_fold() -> None:
+    """At width=1, fold=False stays single-line like ASCII/emoji while fold=True folds cleanly."""
+    console = _make_console(width=20)
+    cjk = "主节点承载全部实时交易流量"
+    ascii_word = "HandlesAllRealtimeTraffic"
+    emoji_word = "🚀🔥✨"
+
+    # Pure CJK, ASCII, and pure emoji all stay on 1 line at width=1 with fold=False.
+    assert divide_line(cjk, 1, fold=False) == []
+    assert divide_line(ascii_word, 1, fold=False) == []
+    assert divide_line(emoji_word, 1, fold=False) == []
+
+    for sample in (cjk, ascii_word, emoji_word):
+        assert [
+            line.plain for line in Text(sample).wrap(console, 1, overflow="ellipsis")
+        ] == ["…"]
+    assert [line.plain for line in Text(cjk).wrap(console, 1, overflow="crop")] == [" "]
+    assert [
+        line.plain for line in Text(emoji_word).wrap(console, 1, overflow="crop")
+    ] == [" "]
+
+    # fold=True at width=1 still folds each grapheme cleanly.
+    assert divide_line(cjk, 1, fold=True) == list(range(1, len(cjk)))
+    assert [line.plain for line in Text(cjk).wrap(console, 1, overflow="fold")] == [
+        " "
+    ] * len(cjk)
+    assert [
+        line.plain for line in Text(emoji_word).wrap(console, 1, overflow="fold")
+    ] == [" "] * len(emoji_word)
+
+    # Single-word mixed CJK+ASCII stays single-line under fold=False, matching ASCII.
+    assert divide_line("服务abc123", 1, fold=False) == []
+    assert [
+        line.plain for line in Text("服务abc123").wrap(console, 1, overflow="ellipsis")
+    ] == ["…"]
+    assert [
+        line.plain for line in Text("服务abc123").wrap(console, 1, overflow="crop")
+    ] == [" "]
+
+    assert divide_line("a服务", 1, fold=False) == []
+    assert [
+        line.plain for line in Text("a服务").wrap(console, 1, overflow="ellipsis")
+    ] == ["…"]
+    assert [line.plain for line in Text("a服务").wrap(console, 1, overflow="crop")] == [
+        "a"
+    ]
+    assert [
+        line.plain for line in Text("abcdef").wrap(console, 1, overflow="ellipsis")
+    ] == ["…"]
+    assert [
+        line.plain for line in Text("abcdef").wrap(console, 1, overflow="crop")
+    ] == ["a"]
+    assert divide_line("a服务", 1, fold=True) == [1, 2]
+    assert [line.plain for line in Text("a服务").wrap(console, 1, overflow="fold")] == [
+        "a",
+        " ",
+        " ",
+    ]
+
+    # Multi-word CJK matches ASCII and emoji word-boundary behavior at width=1.
+    assert divide_line("a 中文", 1, fold=False) == [2]
+    assert divide_line("a abc", 1, fold=False) == [2]
+    assert divide_line("a 🚀🔥", 1, fold=False) == [2]
+    assert [
+        line.plain for line in Text("a 中文").wrap(console, 1, overflow="ellipsis")
+    ] == ["a", "…"]
+    assert [
+        line.plain for line in Text("a 中文").wrap(console, 1, overflow="crop")
+    ] == ["a", " "]
+    assert [
+        line.plain for line in Text("a abc").wrap(console, 1, overflow="ellipsis")
+    ] == ["a", "…"]
+    assert [
+        line.plain for line in Text("a 🚀🔥").wrap(console, 1, overflow="ellipsis")
+    ] == ["a", "…"]
+    assert divide_line("a 中文", 1, fold=True) == [2, 3]
+    assert [
+        line.plain for line in Text("a 中文").wrap(console, 1, overflow="fold")
+    ] == ["a", " ", " "]
+
+    assert divide_line("中文 a", 1, fold=False) == [3]
+    assert [
+        line.plain for line in Text("中文 a").wrap(console, 1, overflow="ellipsis")
+    ] == ["…", "a"]
+    assert [
+        line.plain for line in Text("abc a").wrap(console, 1, overflow="ellipsis")
+    ] == ["…", "a"]
+
+    assert divide_line("中文 测试", 1, fold=False) == [3]
+    assert [
+        line.plain for line in Text("中文 测试").wrap(console, 1, overflow="ellipsis")
+    ] == ["…", "…"]
+    assert [
+        line.plain for line in Text("abc def").wrap(console, 1, overflow="ellipsis")
+    ] == ["…", "…"]
+
+    # Leading spaces on oversized CJK word stay single-line under fold=False, matching ASCII.
+    assert divide_line("  中文", 1, fold=False) == []
+    assert [
+        line.plain for line in Text("  中文").wrap(console, 1, overflow="ellipsis")
+    ] == ["…"]
+    assert [
+        line.plain for line in Text("  abcdef").wrap(console, 1, overflow="ellipsis")
+    ] == ["…"]
+
+    # Contrast: at width=2, 2-cell CJK glyphs DO fit and still soft-wrap cleanly with fold=False.
+    assert [
+        line.plain for line in Text("主节点").wrap(console, 2, overflow="ellipsis")
+    ] == ["主", "节", "点"]

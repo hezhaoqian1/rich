@@ -266,7 +266,7 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
             if word_length > width:
                 # The word doesn't fit on any line, so we can't simply
                 # place it on the next line...
-                if not word.isascii():
+                if width >= 2 and not word.isascii():
                     core = stripped_word.lstrip()
                     if not core.isascii() and any(map(_is_cjk_char, core)):
                         cell_offset = _pack_cjk_word(
