@@ -65,9 +65,10 @@ def test_columns_column_first_with_width_exceeding_console() -> None:
 def test_columns_cjk_items_with_width_exceeding_console() -> None:
     """CJK items with explicit width > console width fit within console width cleanly."""
     lines = _render_lines(Columns(["中文标题", "日本語テスト"], width=20), width=10)
-    assert len(lines) == 2
+    assert len(lines) == 3
     assert all(cell_len(ln) <= 10 for ln in lines)
     assert "中文标题" in lines[0]
+    assert "".join(ln.strip() for ln in lines[1:]) == "日本語テスト"
 
 
 def test_columns_auto_column_narrow_wide_item_never_drops_column_count_to_zero() -> (

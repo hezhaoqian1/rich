@@ -4,9 +4,218 @@ import re
 from typing import Iterable
 
 from ._loop import loop_last
-from .cells import cell_len, chop_cells
+from .cells import CellSpan, cell_len, chop_cells, split_graphemes
 
 re_word = re.compile(r"\s*\S+\s*")
+
+_NO_BREAK_BEFORE = frozenset("，。、；：！？）】》」』〕〗〉｝］”’…—～·.,!?;:)]}")
+_NO_BREAK_AFTER = frozenset("（【《「『〔〖〈｛［“‘([{")
+
+
+def _is_cjk_char(character: str) -> bool:
+    """Return True if character is a CJK ideograph, kana, hangul, or fullwidth form."""
+    codepoint = ord(character)
+    return (
+        0x2E80 <= codepoint <= 0x9FFF
+        or 0xAC00 <= codepoint <= 0xD7AF
+        or 0xF900 <= codepoint <= 0xFAFF
+        or 0xFE10 <= codepoint <= 0xFE1F
+        or 0xFE30 <= codepoint <= 0xFE4F
+        or 0xFF01 <= codepoint <= 0xFF60
+        or 0xFFE0 <= codepoint <= 0xFFE6
+        or 0x20000 <= codepoint <= 0x3FFFF
+    )
+
+
+def _segment_cjk_units(
+    core: str, spans: list[CellSpan]
+) -> list[tuple[int, int, int, bool, int, int]]:
+    """Merge grapheme spans into atomic CJK/kinsoku wrap units.
+
+    Each unit is ``(start, end, cell_width, is_all_cjk, span_start, span_end)``.
+    """
+    units: list[tuple[int, int, int, bool, int, int]] = []
+    if not spans:
+        return units
+
+    is_cjk = _is_cjk_char
+    no_break_before = _NO_BREAK_BEFORE
+    no_break_after = _NO_BREAK_AFTER
+    span_count = len(spans)
+
+    u_start, u_end, u_width = spans[0]
+    prev_ch = core[u_start]
+    prev_w = u_width
+    prev_is_cjk = is_cjk(prev_ch)
+    u_all_cjk = prev_w == 0 or prev_is_cjk
+    span_start = 0
+
+    for idx in range(1, span_count):
+        g_start, g_end, g_width = spans[idx]
+        curr_ch = core[g_start]
+        curr_is_cjk = is_cjk(curr_ch)
+
+        should_break = False
+        if prev_w > 0 and prev_ch not in no_break_after:
+            if (prev_is_cjk or curr_is_cjk) and curr_ch not in no_break_before:
+                should_break = True
+            elif not prev_is_cjk and not curr_is_cjk and curr_ch in no_break_after:
+                look = idx + 1
+                while look < span_count:
+                    look_start, _look_end, look_w = spans[look]
+                    if look_w == 0:
+                        look += 1
+                        continue
+                    look_ch = core[look_start]
+                    if is_cjk(look_ch):
+                        should_break = True
+                        break
+                    if look_ch in no_break_after:
+                        look += 1
+                        continue
+                    break
+
+        if should_break:
+            units.append((u_start, u_end, u_width, u_all_cjk, span_start, idx))
+            u_start = g_start
+            u_end = g_end
+            u_width = g_width
+            u_all_cjk = g_width == 0 or curr_is_cjk
+            span_start = idx
+        else:
+            if prev_is_cjk and curr_ch in no_break_before:
+                curr_is_cjk = True
+            u_end = g_end
+            u_width += g_width
+            if g_width > 0 and not curr_is_cjk:
+                u_all_cjk = False
+
+        prev_ch = curr_ch
+        prev_w = g_width
+        prev_is_cjk = curr_is_cjk
+
+    units.append((u_start, u_end, u_width, u_all_cjk, span_start, span_count))
+    return units
+
+
+def _relaxed_cjk_pieces(
+    core: str,
+    spans: list[CellSpan],
+    span_start: int,
+    span_end: int,
+    width: int,
+) -> list[tuple[int, int]] | None:
+    """Split an oversized unit on CJK boundaries without kinsoku restrictions.
+
+    Returns ``(start_offset, cell_width)`` pieces if every piece fits within
+    ``width``, or ``None`` if any piece still exceeds ``width``.
+    """
+    is_cjk = _is_cjk_char
+    no_break_before = _NO_BREAK_BEFORE
+    pieces: list[tuple[int, int]] = []
+
+    p_start, _p_end, p_width = spans[span_start]
+    prev_w = p_width
+    prev_is_cjk = is_cjk(core[p_start])
+
+    for idx in range(span_start + 1, span_end):
+        g_start, _g_end, g_width = spans[idx]
+        curr_ch = core[g_start]
+        curr_is_cjk = is_cjk(curr_ch)
+        if prev_w > 0 and (prev_is_cjk or curr_is_cjk):
+            if p_width > width:
+                return None
+            pieces.append((p_start, p_width))
+            p_start = g_start
+            p_width = g_width
+            if prev_is_cjk and curr_ch in no_break_before:
+                curr_is_cjk = True
+        else:
+            p_width += g_width
+        prev_w = g_width
+        prev_is_cjk = curr_is_cjk
+
+    if p_width > width:
+        return None
+    pieces.append((p_start, p_width))
+    return pieces
+
+
+def _pack_cjk_word(
+    word: str,
+    stripped_word: str,
+    core: str,
+    word_length: int,
+    start: int,
+    width: int,
+    fold: bool,
+    cell_offset: int,
+    break_positions: list[int],
+) -> int:
+    """Pack an oversized CJK/mixed word into lines, returning updated cell_offset."""
+    _cell_len = cell_len
+    append = break_positions.append
+
+    def emit_break(offset: int) -> None:
+        if offset > 0 and (not break_positions or break_positions[-1] < offset):
+            append(offset)
+
+    leading_len = len(stripped_word) - len(core)
+    if leading_len:
+        leading_ws = stripped_word[:leading_len]
+        leading_ws_width = _cell_len(leading_ws)
+        if leading_ws_width <= width:
+            cell_offset += leading_ws_width
+        elif fold:
+            ws_offset = start
+            for last, chunk in loop_last(chop_cells(leading_ws, width=width)):
+                if last:
+                    cell_offset = _cell_len(chunk)
+                else:
+                    ws_offset += len(chunk)
+                    emit_break(ws_offset)
+        else:
+            cell_offset += leading_ws_width
+
+    base_offset = start + leading_len
+    spans, _ = split_graphemes(core)
+    units = _segment_cjk_units(core, spans)
+
+    for u_start, u_end, u_width, is_all_cjk, span_start, span_end in units:
+        abs_start = base_offset + u_start
+        if cell_offset + u_width <= width:
+            cell_offset += u_width
+        elif u_width <= width:
+            emit_break(abs_start)
+            cell_offset = u_width
+        else:
+            if cell_offset > 0:
+                emit_break(abs_start)
+                cell_offset = 0
+            if fold or is_all_cjk:
+                chunk_offset = abs_start
+                for last, chunk in loop_last(
+                    chop_cells(core[u_start:u_end], width=width)
+                ):
+                    if last:
+                        cell_offset = _cell_len(chunk)
+                    else:
+                        chunk_offset += len(chunk)
+                        emit_break(chunk_offset)
+            else:
+                relaxed = _relaxed_cjk_pieces(core, spans, span_start, span_end, width)
+                if relaxed is not None:
+                    for p_start, p_width in relaxed:
+                        if cell_offset + p_width <= width:
+                            cell_offset += p_width
+                        else:
+                            emit_break(base_offset + p_start)
+                            cell_offset = p_width
+                else:
+                    cell_offset = u_width
+
+    trailing_ws_width = _cell_len(word) - word_length
+    return cell_offset + trailing_ws_width
 
 
 def words(text: str) -> Iterable[tuple[int, int, str]]:
@@ -57,6 +266,21 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
             if word_length > width:
                 # The word doesn't fit on any line, so we can't simply
                 # place it on the next line...
+                if not word.isascii():
+                    core = stripped_word.lstrip()
+                    if not core.isascii() and any(map(_is_cjk_char, core)):
+                        cell_offset = _pack_cjk_word(
+                            word,
+                            stripped_word,
+                            core,
+                            word_length,
+                            start,
+                            width,
+                            fold,
+                            cell_offset,
+                            break_positions,
+                        )
+                        continue
                 if fold:
                     # Fold the word across multiple lines.
                     folded_word = chop_cells(stripped_word, width=width)
