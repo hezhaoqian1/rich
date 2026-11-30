@@ -1158,3 +1158,210 @@ def test_wide_emoji_complex_clusters_table_and_non_wide_unicode_preservation() -
         line.plain
         for line in Text("🚀🎉✅🔥💡🌟✨🎯").wrap(console, 1, overflow="ellipsis")
     ] == ["…"]
+
+
+def test_oversized_bracketed_word_no_orphan_opening_bracket_under_ellipsis() -> None:
+    """Oversized bracketed ASCII words avoid stranding orphan fullwidth opening brackets under fold=False."""
+    console = _make_console(width=40)
+
+    # Primary repro: flushing before '（' cannot keep '（' attached to 'PostgreSQL' at width=10,
+    # so '（' stays with '使用' instead of sitting alone on its own orphan line.
+    assert [
+        line.plain
+        for line in Text("使用（PostgreSQL）").wrap(console, 10, overflow="ellipsis")
+    ] == ["使用（", "PostgreSQL", "）"]
+    # Under fold=True, '（PostgreS' fits on the next line, so folding behavior stays unchanged.
+    assert [
+        line.plain
+        for line in Text("使用（PostgreSQL）").wrap(console, 10, overflow="fold")
+    ] == ["使用", "（PostgreS", "QL）"]
+
+    # Control cases: when flushing DOES keep the opening bracket(s) attached to the following
+    # word on the fresh line, kinsoku MUST still break before the opening bracket.
+    assert [
+        line.plain
+        for line in Text("使用（TypeScript）").wrap(console, 12, overflow="ellipsis")
+    ] == ["使用", "（TypeScript", "）"]
+    assert [
+        line.plain
+        for line in Text("中文（《ABC》）").wrap(console, 10, overflow="ellipsis")
+    ] == ["中文", "（《ABC》", "）"]
+    assert [
+        line.plain
+        for line in Text("中文（《ABC》）").wrap(console, 7, overflow="ellipsis")
+    ] == ["中文", "（《ABC", "》）"]
+
+    # Book-title brackets with trailing CJK text.
+    assert [
+        line.plain
+        for line in Text("中文《TypeScript》测试").wrap(
+            console, 10, overflow="ellipsis"
+        )
+    ] == ["中文《", "TypeScript", "》测试"]
+    assert [
+        line.plain
+        for line in Text("中文《TypeScript》测试").wrap(
+            console, 12, overflow="ellipsis"
+        )
+    ] == ["中文", "《TypeScript", "》测试"]
+
+    # Nested opening brackets across widths 10/11/12/14.
+    assert [
+        line.plain
+        for line in Text("使用（《PostgreSQL》）").wrap(
+            console, 10, overflow="ellipsis"
+        )
+    ] == ["使用（《", "PostgreSQL", "》）"]
+    assert [
+        line.plain
+        for line in Text("使用（《PostgreSQL》）").wrap(
+            console, 11, overflow="ellipsis"
+        )
+    ] == ["使用（《", "PostgreSQL", "》）"]
+    assert [
+        line.plain
+        for line in Text("使用（《PostgreSQL》）").wrap(
+            console, 12, overflow="ellipsis"
+        )
+    ] == ["使用（《", "PostgreSQL》", "）"]
+    assert [
+        line.plain
+        for line in Text("使用（《PostgreSQL》）").wrap(
+            console, 14, overflow="ellipsis"
+        )
+    ] == ["使用", "（《PostgreSQL", "》）"]
+
+    # When only part of a nested opening-bracket run fits on line 0, flush the full run together
+    # rather than tearing '（' away from '《' while still stranding '《'.
+    assert [
+        line.plain
+        for line in Text("使用测试（《PostgreSQL》）").wrap(
+            console, 10, overflow="ellipsis"
+        )
+    ] == ["使用测试", "（《", "PostgreSQL", "》）"]
+    assert [
+        line.plain
+        for line in Text("使用测试（《PostgreSQL》）").wrap(
+            console, 12, overflow="ellipsis"
+        )
+    ] == ["使用测试（《", "PostgreSQL》", "）"]
+    assert [
+        line.plain
+        for line in Text("使用测试（PostgreSQL）").wrap(
+            console, 10, overflow="ellipsis"
+        )
+    ] == ["使用测试（", "PostgreSQL", "）"]
+    assert [
+        line.plain
+        for line in Text("使用测试测（PostgreSQL）").wrap(
+            console, 10, overflow="ellipsis"
+        )
+    ] == ["使用测试测", "（", "PostgreSQL", "）"]
+
+    # Preceding space-delimited word and consecutive bracketed words.
+    assert [
+        line.plain
+        for line in Text("abc （PostgreSQL）").wrap(console, 10, overflow="ellipsis")
+    ] == ["abc （", "PostgreSQL", "）"]
+    assert [
+        line.plain
+        for line in Text("abc （TypeScript）").wrap(console, 12, overflow="ellipsis")
+    ] == ["abc ", "（TypeScript", "）"]
+    assert [
+        line.plain
+        for line in Text("使用（PostgreSQL）（TypeScript）").wrap(
+            console, 10, overflow="ellipsis"
+        )
+    ] == ["使用（", "PostgreSQL", "）（", "TypeScript", "）"]
+
+    # Non-opening-only piece starting with narrow '(' and oversized unrelaxable inner words
+    # preserve existing flush/ellipsis behavior; all-opening mixed pieces avoid stranding '（'.
+    assert [
+        line.plain for line in Text("使(abc））").wrap(console, 7, overflow="ellipsis")
+    ] == ["使", "(abc）", "）"]
+    assert [
+        line.plain
+        for line in Text("中OrderService，").wrap(console, 12, overflow="ellipsis")
+    ] == ["中", "OrderService", "，"]
+    assert [
+        line.plain
+        for line in Text("使用（VeryLongEnglishIdentifier）").wrap(
+            console, 10, overflow="ellipsis"
+        )
+    ] == ["使用", "（VeryLon…"]
+    assert [
+        line.plain for line in Text("使用（(((((").wrap(console, 6, overflow="ellipsis")
+    ] == ["使用（", "((((("]
+    assert [
+        line.plain
+        for line in Text("使用((（PostgreSQL）").wrap(console, 10, overflow="ellipsis")
+    ] == ["使用((（", "PostgreSQL", "）"]
+    assert [
+        line.plain
+        for line in Text("使用（PostgreSQL").wrap(console, 10, overflow="ellipsis")
+    ] == ["使用（", "PostgreSQL"]
+    assert [
+        line.plain for line in Text("a（ab）").wrap(console, 3, overflow="ellipsis")
+    ] == ["a（", "ab", "）"]
+    assert [
+        line.plain for line in Text("a（b）").wrap(console, 3, overflow="ellipsis")
+    ] == ["a", "（b", "）"]
+
+    # Strict monotonicity and exact round-trip across all samples and widths.
+    samples = (
+        "使用（PostgreSQL）",
+        "使用（TypeScript）",
+        "中文《TypeScript》测试",
+        "使用（《PostgreSQL》）",
+        "使用测试（《PostgreSQL》）",
+        "中文（《ABC》）",
+        "abc （PostgreSQL）",
+        "使用（PostgreSQL）（TypeScript）",
+        "使(abc））",
+        "使用（(((((",
+    )
+    for sample in samples:
+        for width in (6, 7, 10, 11, 12, 14):
+            for fold in (False, True):
+                breaks = divide_line(sample, width, fold=fold)
+                _assert_strictly_monotonic(breaks, len(sample))
+                slices = _slice_by_breaks(sample, breaks)
+                assert "".join(slices) == sample
+                assert all(len(part) > 0 for part in slices)
+
+
+def test_table_single_column_ellipsis_no_orphan_opening_bracket() -> None:
+    """1-column Table (default overflow='ellipsis') wraps bracketed ASCII cleanly with exact borders."""
+    # 1 (left border) + 1 (left pad) + 10 (inner content) + 1 (right pad) + 1 (right border) = 14.
+    console = _make_console(width=14)
+    table = Table(box=box.SQUARE, expand=True, show_lines=True)
+    table.add_column("内容")
+    expected_rows = [
+        ("使用（PostgreSQL）", ["使用（", "PostgreSQL", "）"]),
+        ("中文《TypeScript》测试", ["中文《", "TypeScript", "》测试"]),
+        ("使用（《PostgreSQL》）", ["使用（《", "PostgreSQL", "》）"]),
+    ]
+    for text, _expected_lines in expected_rows:
+        table.add_row(text)
+
+    console.print(table)
+    output = console.export_text(styles=False)
+    rendered_lines = output.splitlines()
+
+    assert {cell_len(line) for line in rendered_lines} == {14}
+    assert "…" not in output
+
+    # Extract each body row between horizontal dividers (skip top border, header, header divider, bottom border).
+    actual_rows: list[list[str]] = [[]]
+    for line in rendered_lines[3:-1]:
+        if line.startswith("├"):
+            actual_rows.append([])
+        else:
+            inner = line.split("│")[1].strip()
+            assert inner not in {"（", "《", "（《"}
+            actual_rows[-1].append(inner)
+
+    assert actual_rows == [expected_lines for _text, expected_lines in expected_rows]
+    assert ["".join(lines) for lines in actual_rows] == [
+        text for text, _expected_lines in expected_rows
+    ]

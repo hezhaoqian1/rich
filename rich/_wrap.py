@@ -147,6 +147,46 @@ def _relaxed_cjk_pieces(
     return pieces
 
 
+def _is_opening_piece(core: str, start: int, end: int) -> bool:
+    """Return True if a relaxed piece consists only of opening punctuation."""
+    no_break_after = _NO_BREAK_AFTER
+    if core[start] not in no_break_after:
+        return False
+    for idx in range(start + 1, end):
+        character = core[idx]
+        if character not in no_break_after and cell_len(character) > 0:
+            return False
+    return True
+
+
+def _should_flush_before_relaxed(
+    core: str,
+    u_end: int,
+    relaxed: list[tuple[int, int]],
+    cell_offset: int,
+    width: int,
+) -> bool:
+    """Return True if flushing before a relaxed unit is needed or keeps opening brackets attached."""
+    piece_count = len(relaxed)
+    open_count = 0
+    opening_width = 0
+    while open_count < piece_count:
+        p_start, p_width = relaxed[open_count]
+        p_end = relaxed[open_count + 1][0] if open_count + 1 < piece_count else u_end
+        if _is_opening_piece(core, p_start, p_end):
+            opening_width += p_width
+            open_count += 1
+        else:
+            break
+    if open_count == piece_count:
+        open_count -= 1
+        opening_width -= relaxed[open_count][1]
+    if open_count == 0:
+        return True
+    prefix_with_word_width = opening_width + relaxed[open_count][1]
+    return cell_offset + opening_width > width or prefix_with_word_width <= width
+
+
 def _pack_cjk_word(
     word: str,
     stripped_word: str,
@@ -221,10 +261,10 @@ def _pack_cjk_word(
             emit_break(abs_start)
             cell_offset = u_width
         else:
-            if cell_offset > 0:
-                emit_break(abs_start)
-                cell_offset = 0
             if fold or is_all_breakable:
+                if cell_offset > 0:
+                    emit_break(abs_start)
+                    cell_offset = 0
                 chunk_offset = abs_start
                 for last, chunk in loop_last(
                     chop_cells(core[u_start:u_end], width=width)
@@ -237,6 +277,11 @@ def _pack_cjk_word(
             else:
                 relaxed = _relaxed_cjk_pieces(core, spans, span_start, span_end, width)
                 if relaxed is not None:
+                    if cell_offset > 0 and _should_flush_before_relaxed(
+                        core, u_end, relaxed, cell_offset, width
+                    ):
+                        emit_break(abs_start)
+                        cell_offset = 0
                     for p_start, p_width in relaxed:
                         if cell_offset + p_width <= width:
                             cell_offset += p_width
@@ -244,6 +289,8 @@ def _pack_cjk_word(
                             emit_break(base_offset + p_start)
                             cell_offset = p_width
                 else:
+                    if cell_offset > 0:
+                        emit_break(abs_start)
                     cell_offset = u_width
         has_content = True
 
