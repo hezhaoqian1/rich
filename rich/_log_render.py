@@ -1,6 +1,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Callable, Iterable
 
+from .cells import cell_len
 from .text import Text, TextType
 
 if TYPE_CHECKING:
@@ -60,7 +61,7 @@ class LogRender:
             else:
                 log_time_display = Text(log_time.strftime(time_format))
             if log_time_display == self._last_time and self.omit_repeated_times:
-                row.append(Text(" " * len(log_time_display)))
+                row.append(Text(" " * cell_len(str(log_time_display))))
             else:
                 row.append(log_time_display)
                 self._last_time = log_time_display

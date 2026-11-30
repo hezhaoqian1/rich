@@ -17,6 +17,7 @@ from rich._null_file import NullFile
 
 from . import get_console
 from ._log_render import LogRender
+from .cells import cell_len
 from .highlighter import ReprHighlighter
 from .text import Text
 
@@ -130,8 +131,9 @@ class RichHandler(Handler):
             Text: A tuple of the style and level name.
         """
         level_name = record.levelname
+        padded_level_name = level_name + " " * max(0, 8 - cell_len(level_name))
         level_text = Text.styled(
-            level_name.ljust(8), f"logging.level.{level_name.lower()}"
+            padded_level_name, f"logging.level.{level_name.lower()}"
         )
         return level_text
 
