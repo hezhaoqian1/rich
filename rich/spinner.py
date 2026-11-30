@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING, cast
 
 from ._spinners import SPINNERS
+from .cells import _is_single_cell_widths, cell_len
 from .measure import Measurement
 from .table import Table
 from .text import Text
@@ -39,7 +40,7 @@ class Spinner:
             Text.from_markup(text) if isinstance(text, str) else text
         )
         self.name = name
-        self.frames = cast(list[str], spinner["frames"])[:]
+        self.frames = cast(list[str] | str, spinner["frames"])[:]
         self.interval = cast(float, spinner["interval"])
         self.start_time: float | None = None
         self.style = style
@@ -55,8 +56,25 @@ class Spinner:
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> Measurement:
-        text = self.render(0)
-        return Measurement.get(console, options, text)
+        if not self.frames:
+            frame_text = ""
+        elif isinstance(self.frames, str) and _is_single_cell_widths(self.frames):
+            frame_text = self.frames[0]
+        else:
+            frame_text = max(self.frames, key=cell_len)
+        return Measurement.get(console, options, self._compose_frame(frame_text))
+
+    def _compose_frame(self, frame_text: str) -> "RenderableType":
+        """Compose a spinner frame with any configured text."""
+        frame = Text(frame_text, style=self.style or "")
+        if not self.text:
+            return frame
+        elif isinstance(self.text, (str, Text)):
+            return Text.assemble(frame, " ", self.text)
+        else:
+            table = Table.grid(padding=1)
+            table.add_row(frame, self.text)
+            return table
 
     def render(self, time: float) -> "RenderableType":
         """Render the spinner for a given time.
@@ -73,9 +91,7 @@ class Spinner:
         frame_no = ((time - self.start_time) * self.speed) / (
             self.interval / 1000.0
         ) + self.frame_no_offset
-        frame = Text(
-            self.frames[int(frame_no) % len(self.frames)], style=self.style or ""
-        )
+        frame_text = self.frames[int(frame_no) % len(self.frames)]
 
         if self._update_speed:
             self.frame_no_offset = frame_no
@@ -83,14 +99,7 @@ class Spinner:
             self.speed = self._update_speed
             self._update_speed = 0.0
 
-        if not self.text:
-            return frame
-        elif isinstance(self.text, (str, Text)):
-            return Text.assemble(frame, " ", self.text)
-        else:
-            table = Table.grid(padding=1)
-            table.add_row(frame, self.text)
-            return table
+        return self._compose_frame(frame_text)
 
     def update(
         self,

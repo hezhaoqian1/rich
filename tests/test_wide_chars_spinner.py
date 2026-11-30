@@ -1,0 +1,402 @@
+"""Regression tests for Spinner.__rich_measure__ state immutability and wide-frame measurement."""
+
+from __future__ import annotations
+
+import io
+from typing import Literal
+
+import pytest
+
+from rich._spinners import SPINNERS
+from rich._unicode_data._versions import VERSIONS
+from rich.align import Align
+from rich.cells import cell_len
+from rich.console import Console
+from rich.measure import Measurement
+from rich.padding import Padding
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.spinner import Spinner
+from rich.style import Style
+from rich.table import Table
+from rich.text import Text
+
+
+def _make_console(
+    *,
+    width: int = 40,
+    time_value: float = 0.0,
+    color_system: (
+        Literal["auto", "standard", "256", "truecolor", "windows"] | None
+    ) = None,
+) -> tuple[Console, io.StringIO]:
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        width=width,
+        color_system=color_system,
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+        get_time=lambda: time_value,
+    )
+    return console, buffer
+
+
+def test_repro_a_weather_spinner_panel_fit_and_table_no_wrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repro A: weather spinner after prior render stays single-line in Panel.fit, Table, Align, Padding."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    label = "正在同步主备节点"
+    expected_content = f"☀️  {label}"  # 3-cell frame + 1 space + 16-cell CJK = 20 cells
+
+    # 1. Panel.fit: prior render(1.0) sets start_time=1.0; render(0) used to pick 2-cell "⛈ ".
+    spinner = Spinner("weather", text=label)
+    spinner.render(1.0)
+    console, buf = _make_console(width=40, time_value=1.0)
+
+    measurement = Measurement.get(console, console.options, spinner)
+    assert measurement == Measurement(16, 20)
+    assert spinner.start_time == 1.0
+
+    console.print(Panel.fit(spinner))
+    panel_lines = buf.getvalue().splitlines()
+    assert len(panel_lines) == 3
+    assert expected_content in panel_lines[1]
+    assert all(cell_len(line) == 24 for line in panel_lines)
+
+    # 2. Table(no_wrap=True): must not truncate CJK label with "…".
+    spinner_table = Spinner("weather", text=label)
+    spinner_table.render(1.0)
+    table = Table(box=None)
+    table.add_column("status", no_wrap=True)
+    table.add_row(spinner_table)
+    console_t, buf_t = _make_console(width=40, time_value=1.0)
+    console_t.print(table)
+    table_output = buf_t.getvalue()
+    assert expected_content in table_output
+    assert "…" not in table_output
+
+    # 3. Align.center: stays single-line.
+    spinner_align = Spinner("weather", text=label)
+    spinner_align.render(1.0)
+    console_a, buf_a = _make_console(width=40, time_value=1.0)
+    console_a.print(Align.center(spinner_align))
+    align_lines = buf_a.getvalue().splitlines()
+    assert len(align_lines) == 1
+    assert expected_content in align_lines[0]
+    assert cell_len(align_lines[0]) == 40
+
+    # 4. Padding(expand=False): stays single-line with exact width (20 + 2 = 22).
+    spinner_pad = Spinner("weather", text=label)
+    spinner_pad.render(1.0)
+    console_p, buf_p = _make_console(width=40, time_value=1.0)
+    console_p.print(Padding(spinner_pad, (0, 1), expand=False))
+    pad_lines = buf_p.getvalue().splitlines()
+    assert len(pad_lines) == 1
+    assert expected_content in pad_lines[0]
+    assert cell_len(pad_lines[0]) == 22
+
+
+def test_repro_b_hearts_spinner_unicode_8_widest_frame_and_no_state_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repro B: fresh hearts spinner under UNICODE_VERSION=8.0.0 measures 3-cell ❤️ and keeps start_time=None."""
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    label = "正在同步主备节点"
+
+    # Under 8.0.0, frame 0 "💛 " is 2 cells while frame 4 "❤️ " is 3 cells.
+    assert cell_len("💛 ") == 2
+    assert cell_len("❤️ ") == 3
+
+    spinner = Spinner("hearts", text=label)
+    current_time = 0.4
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=40,
+        color_system=None,
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+        get_time=lambda: current_time,
+    )
+
+    measurement = Measurement.get(console, console.options, spinner)
+    assert measurement == Measurement(16, 20)
+    assert spinner.start_time is None
+
+    # First render inside Panel.fit at t=0.4 must start at frame 0 ("💛 "), not jump to frame 4 ("❤️ ").
+    console.print(Panel.fit(spinner))
+    first_lines = buf.getvalue().splitlines()
+    assert spinner.start_time == 0.4
+    assert len(first_lines) == 3
+    assert f"💛  {label}" in first_lines[1]
+    assert all(cell_len(line) == 24 for line in first_lines)
+
+    # Advance 400ms (4 frames at 100ms interval) to reach widest frame 4 ("❤️ ").
+    buf.seek(0)
+    buf.truncate(0)
+    current_time = 0.8
+    console.print(Panel.fit(spinner))
+    later_lines = buf.getvalue().splitlines()
+    assert len(later_lines) == 3
+    assert f"❤️  {label}" in later_lines[1]
+    assert all(cell_len(line) == 24 for line in later_lines)
+
+
+def test_measure_does_not_mutate_spinner_state_or_consume_pending_speed() -> None:
+    """Measurement.get must never mutate start_time, speed, frame_no_offset, or pending _update_speed."""
+    # 1. Fresh spinner: first render after Panel.fit starts at frame 0 even when get_time() > 0.
+    fresh = Spinner("dots", text="loading")
+    console, buf = _make_console(width=40, time_value=5.24)
+    assert Measurement.get(console, console.options, fresh) == Measurement(7, 9)
+    assert fresh.start_time is None
+    assert fresh.speed == 1.0
+    assert fresh.frame_no_offset == 0.0
+    assert fresh._update_speed == 0.0
+
+    console.print(Panel.fit(fresh))
+    lines = buf.getvalue().splitlines()
+    assert len(lines) == 3
+    assert "⠋ loading" in lines[1]
+    assert fresh.start_time == 5.24
+
+    # 2. Running spinner with pending update(speed=2.0): measurement must not consume _update_speed.
+    running = Spinner("dots", text="sync")
+    running.render(1.0)
+    running.update(speed=2.0)
+    assert running.start_time == 1.0
+    assert running.speed == 1.0
+    assert running.frame_no_offset == 0.0
+    assert running._update_speed == 2.0
+
+    m = Measurement.get(console, console.options, running)
+    assert m == Measurement(4, 6)
+    assert running.start_time == 1.0
+    assert running.speed == 1.0
+    assert running.frame_no_offset == 0.0
+    assert running._update_speed == 2.0
+
+    # Subsequent render applies the pending speed change cleanly without glitching.
+    rendered = running.render(
+        1.2
+    )  # +200ms at speed=1.0 -> frame_no=2.5 -> frame 2 ("⠹")
+    assert isinstance(rendered, Text)
+    assert rendered.plain == "⠹ sync"
+    assert running.start_time == 1.2
+    assert running.speed == 2.0
+    assert running.frame_no_offset == pytest.approx(2.5)
+    assert running._update_speed == 0.0
+
+    # Next render advances at speed=2.0 (+40ms -> +1.0 frame -> frame_no=3.5 -> frame 3 "⠸").
+    rendered_next = running.render(1.24)
+    assert isinstance(rendered_next, Text)
+    assert rendered_next.plain == "⠸ sync"
+
+
+@pytest.mark.parametrize(
+    "spinner_name", ["weather", "hearts", "earth", "grenade", "christmas"]
+)
+def test_dynamic_unicode_versions_on_single_reused_spinner(
+    monkeypatch: pytest.MonkeyPatch,
+    spinner_name: str,
+) -> None:
+    """A single reused Spinner dynamically tracks active UNICODE_VERSION across all 21 versions."""
+    label = "正在同步主备节点"
+    label_width = cell_len(label)
+    spinner_with_text = Spinner(spinner_name, text=label)
+    spinner_bare = Spinner(spinner_name)
+
+    for version in VERSIONS:
+        monkeypatch.setenv("UNICODE_VERSION", version)
+        expected_frame_width = max(cell_len(frame) for frame in spinner_bare.frames)
+        console, _ = _make_console(width=60, time_value=0.0)
+
+        bare_m = Measurement.get(console, console.options, spinner_bare)
+        assert bare_m.maximum == expected_frame_width
+        assert spinner_bare.start_time is None
+
+        text_m = Measurement.get(console, console.options, spinner_with_text)
+        assert text_m.maximum == expected_frame_width + 1 + label_width
+        assert spinner_with_text.start_time is None
+
+        # Spot-check every distinct frame fits on a single line inside Panel.fit.
+        frame_count = len(spinner_with_text.frames)
+        interval_s = spinner_with_text.interval / 1000.0
+        for idx in range(frame_count):
+            panel_console, panel_buf = _make_console(
+                width=60, time_value=idx * interval_s
+            )
+            frame_spinner = Spinner(spinner_name, text=label)
+            frame_spinner.render(0.0)
+            panel_console.print(Panel.fit(frame_spinner))
+            lines = panel_buf.getvalue().splitlines()
+            assert (
+                len(lines) == 3
+            ), f"{spinner_name} wrapped at version={version}, frame={idx}"
+            assert label in lines[1]
+
+    # Switching back and forth on the same instance must immediately reflect new version widths.
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    c_toggle, _ = _make_console(width=60)
+    width_v8 = Measurement.get(c_toggle, c_toggle.options, spinner_bare).maximum
+    assert width_v8 == max(cell_len(frame) for frame in spinner_bare.frames)
+
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    width_v17 = Measurement.get(c_toggle, c_toggle.options, spinner_bare).maximum
+    assert width_v17 == max(cell_len(frame) for frame in spinner_bare.frames)
+
+    monkeypatch.setenv("UNICODE_VERSION", "4.1.0")
+    width_v4 = Measurement.get(c_toggle, c_toggle.options, spinner_bare).maximum
+    assert width_v4 == max(cell_len(frame) for frame in spinner_bare.frames)
+
+
+def test_custom_str_and_list_frames_wide_emoji_zwj_keycap_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Custom str and list[str] frames (CJK, ZWJ, keycap, flag, skin tone, single-cell, empty) measure accurately."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    console, _ = _make_console(width=60)
+
+    # 1. str frames with mixed narrow ASCII and wide CJK: must pick wide CJK (width 2).
+    cjk_str_spinner = Spinner("dots", text="任务")
+    cjk_str_spinner.frames = "a中b文"
+    assert Measurement.get(console, console.options, cjk_str_spinner) == Measurement(
+        4, 2 + 1 + 4
+    )
+    assert cjk_str_spinner.start_time is None
+
+    # 2. Single-cell str fast path (ASCII/Braille).
+    ascii_spinner = Spinner("dots", text="ok")
+    ascii_spinner.frames = "-\\|/"
+    assert Measurement.get(console, console.options, ascii_spinner) == Measurement(2, 4)
+    assert ascii_spinner.start_time is None
+
+    # 3. list[str] frames with ZWJ, keycap, flag, Fitzpatrick skin tone, and wider combo.
+    emoji_spinner = Spinner("dots", text="部署")
+    emoji_spinner.frames = [
+        "*",
+        "👨‍👩‍👧‍👦",
+        "1️⃣",
+        "🇨🇳",
+        "👍🏽",
+        "🚀✅",  # 4 cells widest
+    ]
+    assert Measurement.get(console, console.options, emoji_spinner) == Measurement(
+        4, 4 + 1 + 4
+    )
+    assert emoji_spinner.start_time is None
+
+    # 4. Regional-indicator flag dynamically reflects UNICODE_VERSION (pre-RI 5.2.0 vs 17.0.0).
+    flag_spinner = Spinner("dots")
+    flag_spinner.frames = ["*", "🇨🇳"]
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert Measurement.get(console, console.options, flag_spinner).maximum == cell_len(
+        "🇨🇳"
+    )
+    monkeypatch.setenv("UNICODE_VERSION", "5.2.0")
+    assert Measurement.get(console, console.options, flag_spinner).maximum == cell_len(
+        "🇨🇳"
+    )
+
+    # 5. Empty frames (both list and str) do not raise and do not mutate state.
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    empty_cases: tuple[list[str] | str, ...] = ([], "")
+    for empty_frames in empty_cases:
+        empty_bare = Spinner("dots")
+        empty_bare.frames = empty_frames
+        assert Measurement.get(console, console.options, empty_bare) == Measurement(
+            0, 0
+        )
+        assert empty_bare.start_time is None
+
+        empty_with_text = Spinner("dots", text="中文")
+        empty_with_text.frames = empty_frames
+        assert Measurement.get(
+            console, console.options, empty_with_text
+        ) == Measurement(4, 5)
+        assert empty_with_text.start_time is None
+
+
+def test_compose_variants_style_empty_markup_text_and_renderables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Measurement and rendering agree across style=None/set, empty text, markup, Text, raw str, and RenderableType."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    console, _ = _make_console(width=60, color_system="truecolor")
+
+    # 1. Empty text ("" and Text("")) with and without style.
+    for style in (None, "bold green", Style(color="cyan")):
+        for text_arg in ("", Text("")):
+            sp = Spinner("weather", text=text_arg, style=style)
+            assert Measurement.get(console, console.options, sp) == Measurement(2, 3)
+            assert sp.start_time is None
+
+    # 2. Markup string: markup tags do not inflate width, styles preserved in ANSI output.
+    markup_sp = Spinner(
+        "weather", text="[bold magenta]正在同步主备节点[/bold magenta]", style="green"
+    )
+    markup_sp.render(1.0)
+    c_markup, buf_markup = _make_console(
+        width=40, time_value=1.0, color_system="truecolor"
+    )
+    assert Measurement.get(c_markup, c_markup.options, markup_sp) == Measurement(16, 20)
+    c_markup.print(Panel.fit(markup_sp))
+    styled_out = buf_markup.getvalue()
+    assert "\x1b[" in styled_out
+    plain_lines = Text.from_ansi(styled_out).plain.splitlines()
+    assert len(plain_lines) == 3
+    assert "☀️  正在同步主备节点" in plain_lines[1]
+    assert all(cell_len(line) == 24 for line in plain_lines)
+
+    # 3. Pre-built Text object and directly assigned raw str attribute.
+    text_obj_sp = Spinner("weather", text=Text("正在同步主备节点", style="cyan"))
+    assert Measurement.get(console, console.options, text_obj_sp) == Measurement(16, 20)
+
+    raw_str_sp = Spinner("weather")
+    raw_str_sp.text = "正在同步主备节点"
+    assert Measurement.get(console, console.options, raw_str_sp) == Measurement(16, 20)
+    assert raw_str_sp.start_time is None
+
+    # 4. General RenderableType (Panel, Table, Rule) composed via Table.grid.
+    panel_text = Panel.fit("中文面板")  # width = 8 + 4 = 12
+    panel_sp = Spinner("weather", text=panel_text)
+    panel_sp.render(1.0)
+    c_panel, buf_panel = _make_console(width=40, time_value=1.0)
+    # 3 (widest frame "☀️ ") + 1 (grid padding) + 12 (Panel.fit) = 16
+    assert Measurement.get(c_panel, c_panel.options, panel_sp).maximum == 16
+    c_panel.print(Panel.fit(panel_sp))
+    outer_lines = buf_panel.getvalue().splitlines()
+    assert len(outer_lines) == 5  # 3 lines inner Panel + 2 outer border lines
+    assert "中文面板" in buf_panel.getvalue()
+    assert all(cell_len(line) == 20 for line in outer_lines)
+
+    inner_table = Table(box=None, show_header=False)
+    inner_table.add_row("同步状态", "正常")
+    table_sp = Spinner("weather", text=inner_table)
+    table_m = Measurement.get(console, console.options, table_sp)
+    inner_m = Measurement.get(console, console.options, inner_table)
+    assert table_m.maximum == 3 + 1 + inner_m.maximum
+    assert table_sp.start_time is None
+
+    rule_sp = Spinner("weather", text=Rule("标题"))
+    rule_m = Measurement.get(console, console.options, rule_sp)
+    assert rule_m.minimum >= 3 + 1
+    assert rule_sp.start_time is None
+
+
+def test_all_builtin_spinners_measure_without_mutating_state_and_cover_widest_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every built-in spinner in SPINNERS measures cleanly without mutating start_time and covers every frame width."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    console, _ = _make_console(width=80)
+
+    for name in SPINNERS:
+        sp = Spinner(name, text="ok")
+        m = Measurement.get(console, console.options, sp)
+        assert sp.start_time is None
+        expected_max = max(cell_len(f) for f in sp.frames) + 1 + cell_len("ok")
+        assert m.maximum == expected_max
