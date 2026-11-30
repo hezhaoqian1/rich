@@ -16,6 +16,7 @@ from pygments.util import ClassNotFound
 
 from . import pretty
 from ._loop import loop_first_last, loop_last
+from .cells import cell_len
 from .columns import Columns
 from .console import (
     Console,
@@ -31,7 +32,7 @@ from .highlighter import RegexHighlighter, ReprHighlighter
 from .panel import Panel
 from .scope import render_scope
 from .style import Style
-from .syntax import Syntax, SyntaxPosition
+from .syntax import Syntax, SyntaxPosition, _expand_tabs
 from .text import Text
 from .theme import Theme
 
@@ -67,6 +68,23 @@ def _iter_syntax_lines(
                 yield line_no, 0, column2
             else:
                 yield line_no, 0, -1
+
+
+def _byte_offset_to_char_offset(line: str, byte_offset: int) -> int:
+    """Convert a 0-based UTF-8 byte offset to a 0-based character offset in a line."""
+    if byte_offset <= 0:
+        return 0
+    if line.isascii():
+        return min(byte_offset, len(line))
+    return len(line.encode("utf-8")[:byte_offset].decode("utf-8", errors="replace"))
+
+
+def _column_to_syntax_column(line: str, byte_offset: int, tab_size: int) -> int:
+    """Convert a 0-based UTF-8 byte offset to a 0-based column in tab-expanded syntax code."""
+    char_offset = _byte_offset_to_char_offset(line, byte_offset)
+    if "\t" not in line[:char_offset]:
+        return char_offset
+    return len(_expand_tabs(line[:char_offset], tab_size))
 
 
 def install(
@@ -661,7 +679,9 @@ class Traceback:
                 with console.use_theme(traceback_theme):
                     yield Constrain(
                         Panel(
-                            self._render_syntax_error(stack.syntax_error),
+                            self._render_syntax_error(
+                                stack.syntax_error, tab_size=console.tab_size
+                            ),
                             style=background_style,
                             border_style="traceback.border.syntax_error",
                             expand=True,
@@ -714,7 +734,9 @@ class Traceback:
             yield render_stack(stack, last)
 
     @group()
-    def _render_syntax_error(self, syntax_error: _SyntaxError) -> RenderResult:
+    def _render_syntax_error(
+        self, syntax_error: _SyntaxError, tab_size: int = 8
+    ) -> RenderResult:
         highlighter = ReprHighlighter()
         path_highlighter = PathHighlighter()
         if syntax_error.filename != "<stdin>":
@@ -728,10 +750,16 @@ class Traceback:
                 yield path_highlighter(text)
         syntax_error_text = highlighter(syntax_error.line.rstrip())
         syntax_error_text.no_wrap = True
-        offset = min(syntax_error.offset - 1, len(syntax_error_text))
+        offset = max(0, min(syntax_error.offset - 1, len(syntax_error_text)))
         syntax_error_text.stylize("bold underline", offset, offset)
+        prefix = syntax_error_text.plain[:offset]
+        if "\t" in syntax_error_text.plain:
+            syntax_error_text.expand_tabs(tab_size)
+            if "\t" in prefix:
+                prefix = _expand_tabs(prefix, tab_size)
+        cell_offset = cell_len(prefix)
         syntax_error_text += Text.from_markup(
-            "\n" + " " * offset + "[traceback.offset]▲[/]",
+            "\n" + " " * cell_offset + "[traceback.offset]▲[/]",
             style="pygments.text",
         )
         yield syntax_error_text
@@ -854,16 +882,34 @@ class Traceback:
                         # Stylize a line at a time
                         # So that indentation isn't underlined (which looks bad)
                         for line1, column1, column2 in _iter_syntax_lines(start, end):
+                            if line1 <= 0:
+                                continue
                             try:
-                                if column1 == 0:
-                                    line = code_lines[line1 - 1]
-                                    column1 = len(line) - len(line.lstrip())
-                                if column2 == -1:
-                                    column2 = len(code_lines[line1 - 1])
+                                line = code_lines[line1 - 1]
                             except IndexError:
                                 # Being defensive here
                                 # If last_instruction reports a line out-of-bounds, we don't want to crash
                                 continue
+
+                            expanded_line = (
+                                _expand_tabs(line, syntax.tab_size)
+                                if column1 == 0 or column2 == -1
+                                else line
+                            )
+                            if column1 == 0:
+                                column1 = len(expanded_line) - len(
+                                    expanded_line.lstrip()
+                                )
+                            else:
+                                column1 = _column_to_syntax_column(
+                                    line, column1, syntax.tab_size
+                                )
+                            if column2 == -1:
+                                column2 = len(expanded_line)
+                            else:
+                                column2 = _column_to_syntax_column(
+                                    line, column2, syntax.tab_size
+                                )
 
                             syntax.stylize_range(
                                 style="traceback.error_range",
