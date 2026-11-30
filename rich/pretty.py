@@ -27,7 +27,7 @@ from . import get_console
 from ._loop import loop_last
 from ._pick import pick_bool
 from .abc import RichRenderable
-from .cells import cell_len
+from .cells import cell_len, get_character_cell_size, split_graphemes
 from .control import strip_control_codes
 from .highlighter import NullHighlighter, ReprHighlighter
 from .jupyter import JupyterMixin, JupyterRenderable
@@ -1233,6 +1233,71 @@ def _is_namedtuple(obj: Any) -> bool:
     return isinstance(obj, tuple) and isinstance(fields, tuple)
 
 
+def _grapheme_truncate_index(text: str, max_string: int) -> int:
+    """Snap a string truncation index back so it never splits a grapheme cluster.
+
+    Args:
+        text (str): String being truncated (must satisfy ``0 < max_string < len(text)``).
+        max_string (int): Maximum codepoint prefix length.
+
+    Returns:
+        int: Codepoint index ``<= max_string`` aligned to a grapheme boundary.
+    """
+    next_char = text[max_string]
+    next_cp = ord(next_char)
+    prev_char = text[max_string - 1]
+    if next_cp < 0xA0 and not (prev_char == "\u200d" and next_char.isalnum()):
+        return max_string
+
+    next_is_ri = "\U0001f1e6" <= next_char <= "\U0001f1ff"
+    if (
+        next_char != "\u200d"
+        and next_char != "\ufe0f"
+        and prev_char != "\u200d"
+        and not (next_is_ri and "\U0001f1e6" <= prev_char <= "\U0001f1ff")
+        and get_character_cell_size(next_char) != 0
+    ):
+        return max_string
+
+    win_start = max_string - 1
+    while win_start >= 0:
+        ch = text[win_start]
+        cp = ord(ch)
+        if cp < 0x20 or 0x7F <= cp < 0xA0:
+            win_start += 1
+            break
+        if ch == "\u200d" or ch == "\ufe0f":
+            win_start -= 1
+            continue
+        if "\U0001f1e6" <= ch <= "\U0001f1ff":
+            ri_start = win_start
+            while ri_start > 0 and "\U0001f1e6" <= text[ri_start - 1] <= "\U0001f1ff":
+                ri_start -= 1
+            if ri_start > 0 and text[ri_start - 1] == "\u200d":
+                win_start = ri_start - 1
+                continue
+            win_start -= (win_start - ri_start) & 1
+            break
+        if get_character_cell_size(ch) == 0:
+            win_start -= 1
+            continue
+        if win_start > 0 and text[win_start - 1] == "\u200d":
+            win_start -= 1
+            continue
+        break
+    else:
+        win_start = 0
+
+    if win_start >= max_string:
+        return max_string
+
+    spans, _ = split_graphemes(text[win_start : max_string + 1])
+    last_start = win_start + spans[-1][0]
+    if last_start < max_string:
+        return last_start
+    return max_string
+
+
 def traverse(
     _object: Any,
     max_length: int | None = None,
@@ -1261,8 +1326,13 @@ def traverse(
             and _safe_isinstance(obj, (bytes, str))
             and len(obj) > max_string
         ):
-            truncated = len(obj) - max_string
-            obj_repr = f"{obj[:max_string]!r}+{truncated}"
+            cut = (
+                _grapheme_truncate_index(obj, max_string)
+                if max_string > 0 and isinstance(obj, str)
+                else max_string
+            )
+            truncated = len(obj) - cut
+            obj_repr = f"{obj[:cut]!r}+{truncated}"
         else:
             try:
                 obj_repr = repr(obj)

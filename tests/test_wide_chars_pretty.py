@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import random
+import sys
 import time
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable
@@ -14,7 +15,7 @@ import attr
 import pytest
 
 from rich import box
-from rich.cells import cell_len
+from rich.cells import cell_len, split_graphemes
 from rich.console import Console, ConsoleOptions, RenderableType
 from rich.highlighter import Highlighter, NullHighlighter, ReprHighlighter
 from rich.measure import Measurement
@@ -33,6 +34,7 @@ from rich.pretty import (
 from rich.repr import RichReprResult, auto as rich_repr_auto
 from rich.table import Table
 from rich.text import Span, Text
+from rich.traceback import Traceback
 
 
 def _make_console(width: int = 40, *, tab_size: int = 8) -> Console:
@@ -2063,3 +2065,247 @@ def test_pretty_measure_empty_repr_fallback_with_tab_and_grapheme_modifier() -> 
             measured = Measurement.get(console, console.options, pretty)
             rendered_widths = _rendered_line_widths(console, pretty)
             assert measured == Measurement(max(rendered_widths), max(rendered_widths))
+
+
+# ---------------------------------------------------------------------------
+# 8. max_string grapheme-safe truncation in traverse / to_repr
+# ---------------------------------------------------------------------------
+
+
+def test_max_string_does_not_split_regional_indicator_flags_and_keycaps() -> None:
+    """max_string=80 snaps cleanly before Regional Indicator pairs and keycap emoji."""
+    regions = "支持地区：" + "🇨🇳🇺🇸🇯🇵🇬🇧" * 10  # len = 5 + 80 = 85; index 80 splits 🇺🇸
+    rendered_regions = pretty_repr(regions, max_string=80)
+    assert rendered_regions == f"{regions[:79]!r}+6"
+    assert rendered_regions.endswith("🇨🇳'+6")
+    assert "🇺'" not in rendered_regions
+
+    # Exact boundaries around index 79..81:
+    assert pretty_repr(regions, max_string=79) == f"{regions[:79]!r}+6"
+    assert pretty_repr(regions, max_string=81) == f"{regions[:81]!r}+4"
+    assert pretty_repr(regions, max_string=85) == repr(regions)
+
+    # Keycaps at max_string=80: index 78..81 is 2\ufe0f\u20e3
+    steps = "步骤：" + "1\ufe0f\u20e32\ufe0f\u20e33\ufe0f\u20e3" * 10  # len = 93
+    rendered_steps = pretty_repr(steps, max_string=80)
+    assert rendered_steps == f"{steps[:78]!r}+15"
+    assert rendered_steps.endswith("1\ufe0f\u20e3'+15")
+    assert "2\ufe0f'" not in rendered_steps
+
+    assert pretty_repr(steps, max_string=79) == f"{steps[:78]!r}+15"
+    assert pretty_repr(steps, max_string=78) == f"{steps[:78]!r}+15"
+    assert pretty_repr(steps, max_string=81) == f"{steps[:81]!r}+12"
+
+    # Also applies to dict keys and container items via traverse().
+    mapping = {regions: steps}
+    node = traverse(mapping, max_string=80)
+    assert node.children is not None
+    assert node.children[0].key_repr == f"{regions[:79]!r}+6"
+    assert node.children[0].value_repr == f"{steps[:78]!r}+15"
+
+
+@pytest.mark.parametrize(
+    "prefix,cluster,suffix",
+    [
+        ("ok ", "👍🏽", " end"),
+        ("ok ", "☝🏽", " end"),
+        ("ok ", "⚠️", " end"),
+        ("ok ", "ℹ️", " end"),
+        ("ok ", "❤️", " end"),
+        ("ok ", "❤\ufe0e", " end"),
+        ("ok ", "👨‍👩‍👧‍👦", " end"),
+        ("ok ", "👩🏽\u200d💻", " end"),
+        ("ok ", "🏳️\u200d🌈", " end"),
+        ("ok ", "❤️\u200d🔥", " end"),
+        ("ok ", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", " end"),
+        ("ok ", "1\ufe0f\u20e3", " end"),
+        ("ok ", "#\ufe0f\u20e3", " end"),
+        ("ok ", "e\u0301", " end"),
+        ("ok ", "a\u0308\u0323", " end"),
+        ("中文", "🇺🇸", "完成"),
+        ("🇨🇳", "🇺🇸", "🇯🇵"),
+    ],
+)
+def test_max_string_never_splits_multi_codepoint_grapheme_clusters(
+    prefix: str, cluster: str, suffix: str
+) -> None:
+    """Every interior codepoint boundary of a grapheme cluster snaps to its start."""
+    text = f"{prefix}{cluster}{suffix}"
+    cluster_start = len(prefix)
+    cluster_end = cluster_start + len(cluster)
+
+    for cut in range(cluster_start + 1, cluster_end):
+        expected = f"{prefix!r}+{len(text) - cluster_start}"
+        assert pretty_repr(text, max_string=cut) == expected
+
+    # Exact boundaries before and after the cluster are preserved.
+    assert (
+        pretty_repr(text, max_string=cluster_start)
+        == f"{prefix!r}+{len(text) - cluster_start}"
+    )
+    assert (
+        pretty_repr(text, max_string=cluster_end)
+        == f"{text[:cluster_end]!r}+{len(text) - cluster_end}"
+    )
+
+
+def test_max_string_snaps_to_zero_when_inside_first_grapheme_cluster() -> None:
+    """When max_string falls inside the first grapheme cluster, snap cleanly to ''+len(obj)."""
+    cases: list[tuple[str, int]] = [
+        ("👨‍👩‍👧‍👦abc", 1),
+        ("👨‍👩‍👧‍👦abc", 2),
+        ("👨‍👩‍👧‍👦abc", 6),
+        ("🇺🇸abc", 1),
+        ("👍🏽abc", 1),
+        ("1\ufe0f\u20e3abc", 1),
+        ("1\ufe0f\u20e3abc", 2),
+        ("⚠️abc", 1),
+        ("🏴󠁧󠁢󠁥󠁮󠁧󠁿abc", 1),
+        ("🏴󠁧󠁢󠁥󠁮󠁧󠁿abc", 6),
+        ("e\u0301abc", 1),
+        ("👩\u200da!", 2),
+    ]
+    for text, max_string in cases:
+        assert pretty_repr(text, max_string=max_string) == f"''+{len(text)}"
+
+
+def test_max_string_preserves_ascii_control_bytes_and_non_positive_limits() -> None:
+    """ASCII, C0/C1 controls, bytes, and max_string <= 0 keep exact existing behavior."""
+    # ASCII
+    assert pretty_repr("Hello" * 20, max_string=8) == "'HelloHel'+92"
+
+    # Control chars (escaped by repr) must not pull preceding characters back.
+    assert pretty_repr("abc\ndef", max_string=3) == "'abc'+4"
+    assert pretty_repr("你好\n世界", max_string=2) == "'你好'+3"
+    assert pretty_repr("你好\x85世界", max_string=2) == "'你好'+3"
+    assert pretty_repr("hello\n\u0301world", max_string=6) == "'hello\\n'+6"
+
+    # ZWJ before non-joining CJK does not join in split_graphemes.
+    assert pretty_repr("👩\u200d中!", max_string=2) == "'👩\\u200d'+2"
+
+    # bytes remain exact byte slices (UTF-8 encoding of 🇺🇸 is 8 bytes).
+    raw_flag = "🇺🇸".encode("utf-8")
+    assert pretty_repr(raw_flag, max_string=3) == f"{raw_flag[:3]!r}+5"
+    assert pretty_repr(b"abcdef", max_string=3) == "b'abc'+3"
+
+    # max_string == 0 stays ''+len(obj) and b''+len(obj).
+    assert pretty_repr("🇺🇸abc", max_string=0) == "''+5"
+    assert pretty_repr(b"abcdef", max_string=0) == "b''+6"
+
+
+def test_max_string_unicode_version_regional_indicator_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UNICODE_VERSION controls whether Regional Indicators pair as flags during truncation."""
+    regions = "支持地区：" + "🇨🇳🇺🇸🇯🇵🇬🇧" * 10  # index 80 splits 🇺🇸 under Unicode >= 6.0
+
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert pretty_repr(regions, max_string=80) == f"{regions[:79]!r}+6"
+    assert pretty_repr("🇺🇸abc", max_string=1) == "''+5"
+
+    monkeypatch.setenv("UNICODE_VERSION", "5.2.0")
+    assert pretty_repr(regions, max_string=80) == f"{regions[:80]!r}+5"
+    assert pretty_repr("🇺🇸abc", max_string=1) == "'🇺'+4"
+
+
+def test_traceback_show_locals_does_not_split_emoji_graphemes_at_default_max_string() -> (
+    None
+):
+    """Traceback(show_locals=True) default locals_max_string=80 never emits orphaned emoji halves."""
+
+    def _boom() -> None:
+        regions = "支持地区：" + "🇨🇳🇺🇸🇯🇵🇬🇧" * 10
+        steps = "步骤：" + "1\ufe0f\u20e32\ufe0f\u20e33\ufe0f\u20e3" * 10
+        assert regions and steps
+        raise RuntimeError("emoji locals test")
+
+    tb: Traceback | None = None
+    try:
+        _boom()
+    except RuntimeError:
+        exc_type, exc_value, exc_tb = sys.exc_info()
+        assert exc_type is not None and exc_value is not None
+        tb = Traceback.from_exception(
+            exc_type,
+            exc_value,
+            exc_tb,
+            width=120,
+            show_locals=True,
+        )
+
+    assert tb is not None
+    console = _make_console(width=120)
+    console.print(tb)
+    exported = console.export_text()
+
+    assert "🇨🇳'+6" in exported
+    assert "🇨🇳🇺'+5" not in exported
+    assert "1\ufe0f\u20e3'+15" in exported
+    assert "2\ufe0f'+13" not in exported
+
+
+def test_max_string_huge_strings_fast_path_and_split_graphemes_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Huge strings stay O(1) on ASCII/CJK boundaries, and random Unicode matches split_graphemes."""
+    # Huge ASCII prefix with trailing flag emoji.
+    huge_ascii = "a" * 100_000 + "🇨🇳"
+    t0 = time.perf_counter()
+    for _ in range(200):
+        assert pretty_repr(huge_ascii, max_string=80) == f"{'a' * 80!r}+99922"
+    elapsed_ascii = time.perf_counter() - t0
+    assert elapsed_ascii < 1.0
+
+    # Huge CJK string with large max_string.
+    huge_cjk = "你好世界" * 25_000
+    assert pretty_repr(huge_cjk, max_string=80_000).endswith("+20000")
+
+    # Huge contiguous Regional Indicator run compresses parity cleanly.
+    huge_flags = "🇨🇳" * 25_000
+    assert pretty_repr(huge_flags, max_string=81).endswith("🇨🇳'+49920")
+    assert pretty_repr(huge_flags, max_string=80).endswith("🇨🇳'+49920")
+
+    # Randomized parity check against full split_graphemes across Unicode versions.
+    atoms = (
+        "a",
+        "1",
+        "#",
+        " ",
+        "中",
+        "👍",
+        "☝",
+        "👨",
+        "👩",
+        "🔥",
+        "🏴",
+        "\u200d",
+        "\ufe0f",
+        "\ufe0e",
+        "\u20e3",
+        "\u0301",
+        "\U0001f3fd",
+        "\U0001f1e8",
+        "\U0001f1f3",
+        "\U0001f1fa",
+        "\U0001f1f8",
+        "\U000e0067",
+        "\U000e007f",
+        "\u26a0",
+        "\u2764",
+    )
+    rng = random.Random(20261201)
+    for version in ("17.0.0", "5.2.0"):
+        monkeypatch.setenv("UNICODE_VERSION", version)
+        for _ in range(200):
+            sample = "".join(rng.choice(atoms) for _ in range(rng.randint(2, 14)))
+            spans, _ = split_graphemes(sample)
+            for cut in range(1, len(sample)):
+                expected_cut = cut
+                for start, end, _ in spans:
+                    if start < cut < end:
+                        expected_cut = start
+                        break
+                expected_repr = (
+                    f"{sample[:expected_cut]!r}+{len(sample) - expected_cut}"
+                )
+                assert pretty_repr(sample, max_string=cut) == expected_repr
