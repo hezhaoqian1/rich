@@ -1,0 +1,214 @@
+"""Regression tests for Emoji.__rich_measure__ and wide-char layout integration."""
+
+from __future__ import annotations
+
+import io
+
+import pytest
+
+from rich._unicode_data._versions import VERSIONS
+from rich.align import Align
+from rich.cells import cell_len
+from rich.columns import Columns
+from rich.console import Console
+from rich.emoji import Emoji, EmojiVariant
+from rich.measure import Measurement
+from rich.panel import Panel
+from rich.table import Table
+
+
+def _make_console(width: int = 80) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=width,
+        height=25,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+
+
+def _render_lines(renderable: object, width: int = 80) -> list[str]:
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=width,
+        height=25,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    console.print(renderable)
+    return buf.getvalue().splitlines()
+
+
+@pytest.mark.parametrize(
+    ("name", "variant", "expected_width"),
+    [
+        ("rocket", None, 2),
+        ("rainbow_flag", None, 2),
+        ("family_man_woman_girl_boy", None, 2),
+        ("flag_for_china", None, 2),
+        ("keycap_1", None, 2),
+        ("warning", None, 1),
+        ("warning", "text", 1),
+        ("warning", "emoji", 2),
+        ("information", None, 1),
+        ("information", "text", 1),
+        ("information", "emoji", 2),
+    ],
+)
+def test_emoji_measurement_exact_cell_width(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    variant: EmojiVariant | None,
+    expected_width: int,
+) -> None:
+    """Emoji.__rich_measure__ returns exact terminal cell width, never (0, max_width)."""
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    console = _make_console(width=80)
+    emoji = Emoji(name, variant=variant)
+
+    measured = Measurement.get(console, console.options, emoji)
+    assert measured == Measurement(expected_width, expected_width)
+    assert measured == Measurement(cell_len(str(emoji)), cell_len(str(emoji)))
+
+
+def test_emoji_measurement_clamped_by_console_max_width(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Measurement.get clamps Emoji width when console max_width is smaller."""
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    console = _make_console(width=80)
+    emoji = Emoji("rainbow_flag")
+
+    assert Measurement.get(console, console.options.update_width(1), emoji) == (
+        Measurement(1, 1)
+    )
+    assert Measurement.get(console, console.options.update_width(0), emoji) == (
+        Measurement(0, 0)
+    )
+
+
+def test_panel_fit_emoji_renders_snug_width(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Panel.fit(Emoji(...)) fits tightly around the emoji instead of bloating to 80 cols."""
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+
+    rainbow = Emoji("rainbow_flag")
+    lines = _render_lines(Panel.fit(rainbow), width=80)
+    assert [cell_len(line) for line in lines] == [6, 6, 6]
+    assert str(rainbow) in lines[1]
+
+    warning_text = Emoji("warning", variant="text")
+    text_lines = _render_lines(Panel.fit(warning_text), width=80)
+    assert [cell_len(line) for line in text_lines] == [5, 5, 5]
+
+    warning_emoji = Emoji("warning", variant="emoji")
+    emoji_lines = _render_lines(Panel.fit(warning_emoji), width=80)
+    assert [cell_len(line) for line in emoji_lines] == [6, 6, 6]
+
+
+def test_align_center_emoji_measurement_and_panel_fit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Align.center(Emoji(...)) preserves exact measurement and centers accurately."""
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    console = _make_console(width=80)
+    rainbow = Emoji("rainbow_flag")
+    aligned = Align.center(rainbow)
+
+    assert Measurement.get(console, console.options, aligned) == Measurement(2, 2)
+
+    panel_lines = _render_lines(Panel.fit(aligned), width=80)
+    assert [cell_len(line) for line in panel_lines] == [6, 6, 6]
+
+    centered_lines = _render_lines(aligned, width=20)
+    assert centered_lines == [f"{' ' * 9}{rainbow}{' ' * 9}"]
+    assert cell_len(centered_lines[0]) == 20
+
+
+def test_table_emoji_cell_does_not_crush_sibling_chinese_column(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An Emoji cell in a Table fits tightly and never crushes a 50-cell Chinese column."""
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    desc = "中文测试内容说明" * 3 + "完"
+    assert cell_len(desc) == 50
+
+    table = Table()
+    table.add_column("Icon")
+    table.add_column("描述")
+    table.add_row(Emoji("rainbow_flag"), desc)
+
+    lines = _render_lines(table, width=80)
+    # 5 lines total: top border, header, divider, single unwrapped data row, bottom border.
+    assert len(lines) == 5
+    assert desc in lines[3]
+    widths = [cell_len(line) for line in lines]
+    assert len(set(widths)) == 1
+    assert widths[0] == 61
+
+
+def test_columns_with_emoji_and_chinese_inside_panel_fit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Columns([Emoji, CJK, Emoji]) inside Panel.fit renders on a single snug line."""
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    rocket = Emoji("rocket")
+    rainbow = Emoji("rainbow_flag")
+    columns = Columns([rocket, "中文模块", rainbow])
+
+    lines = _render_lines(Panel.fit(columns), width=80)
+    # Fits on a single content line inside the panel (top, content, bottom).
+    assert len(lines) == 3
+    assert str(rocket) in lines[1]
+    assert "中文模块" in lines[1]
+    assert str(rainbow) in lines[1]
+    widths = [cell_len(line) for line in lines]
+    assert widths == [18, 18, 18]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_emoji_measure_matches_cell_len_across_all_21_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    """Emoji.__rich_measure__ matches cell_len(str(emoji), unicode_version=v) for all 21 versions."""
+    assert len(VERSIONS) == 21
+    monkeypatch.setenv("UNICODE_VERSION", version)
+    console = _make_console(width=80)
+
+    samples: tuple[Emoji, ...] = (
+        Emoji("rocket"),
+        Emoji("rainbow_flag"),
+        Emoji("family_man_woman_girl_boy"),
+        Emoji("flag_for_china"),
+        Emoji("keycap_1"),
+        Emoji("warning"),
+        Emoji("warning", variant="text"),
+        Emoji("warning", variant="emoji"),
+        Emoji("information"),
+        Emoji("information", variant="text"),
+        Emoji("information", variant="emoji"),
+    )
+    for emoji in samples:
+        expected = cell_len(str(emoji), unicode_version=version)
+        measured = Measurement.get(console, console.options, emoji)
+        assert measured == Measurement(expected, expected)
+
+
+def test_emoji_measure_reflects_unicode_version_changes_without_stale_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reusing one Emoji instance reflects active UNICODE_VERSION changes dynamically."""
+    console = _make_console(width=80)
+    rocket = Emoji("rocket")
+
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    assert Measurement.get(console, console.options, rocket) == Measurement(1, 1)
+
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert Measurement.get(console, console.options, rocket) == Measurement(2, 2)

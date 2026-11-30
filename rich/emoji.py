@@ -2,7 +2,9 @@ import sys
 from typing import TYPE_CHECKING, Literal
 
 from ._emoji_replace import _emoji_replace
+from .cells import cell_len
 from .jupyter import JupyterMixin
+from .measure import Measurement
 from .segment import Segment
 from .style import Style
 
@@ -71,6 +73,12 @@ class Emoji(JupyterMixin):
         self, console: "Console", options: "ConsoleOptions"
     ) -> "RenderResult":
         yield Segment(self._char, console.get_style(self.style))
+
+    def __rich_measure__(
+        self, console: "Console", options: "ConsoleOptions"
+    ) -> Measurement:
+        width = cell_len(self._char)
+        return Measurement(width, width)
 
 
 if __name__ == "__main__":  # pragma: no cover
