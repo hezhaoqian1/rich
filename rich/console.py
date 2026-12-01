@@ -1694,6 +1694,45 @@ class Console:
             list[ConsoleRenderable]: A list of things to render.
         """
 
+        _highlighter: HighlighterType = _null_highlighter
+        if highlight or (highlight is None and self._highlight):
+            _highlighter = self.highlighter
+
+        if (
+            isinstance(objects, (tuple, list))
+            and len(objects) == 1
+            and type(first := objects[0]) is str
+        ):
+            rendered = self.render_str(
+                first,
+                emoji=emoji,
+                markup=markup,
+                highlight=highlight,
+                highlighter=_highlighter,
+            )
+            if (
+                type(self) is Console
+                and type(rendered) is Text
+                and rendered.style == ""
+                and rendered.overflow is None
+                and rendered.no_wrap is None
+                and rendered.tab_size is None
+            ):
+                rendered.justify = justify
+                rendered.end = end
+                single_renderable: ConsoleRenderable = rendered
+            else:
+                single_renderable = Text(sep, justify=justify, end=end).join(
+                    (rendered,)
+                )
+            if justify in ("left", "center", "right"):
+                single_renderable = Align(single_renderable, justify)
+            if self.style is not None:
+                single_renderable = Styled(
+                    single_renderable, self.get_style(self.style)
+                )
+            return [single_renderable]
+
         def is_expandable(obj: object) -> bool:
             """Check if an object is expandable by pretty printer."""
             # Permit lazy loading
@@ -1713,10 +1752,6 @@ class Console:
                 _append(Align(renderable, justify))
 
             append = align_append
-
-        _highlighter: HighlighterType = _null_highlighter
-        if highlight or (highlight is None and self._highlight):
-            _highlighter = self.highlighter
 
         def check_text() -> None:
             if text:

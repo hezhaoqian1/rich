@@ -6,7 +6,7 @@ import io
 import re
 import sys
 from types import FrameType
-from typing import Any, Iterable, Literal, Sequence
+from typing import Any, Callable, Iterable, Literal, Sequence
 
 import pytest
 
@@ -2092,3 +2092,366 @@ def test_non_ascii_plain_line_render_lines_style_pad_newlines_differential(
                     for f_line, s_line in zip(fast_lines, slow_lines):
                         for f_seg, s_seg in zip(f_line, s_line):
                             assert (f_seg.style is None) == (s_seg.style is None)
+
+
+# ---------------------------------------------------------------------------
+# Single-str _collect_renderables fast-path parity & guard regression tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "[bold]你好🚀[/] :smile: count=42",
+        "中文测试 👨‍👩‍👧‍👦 123",
+        "",
+    ],
+)
+@pytest.mark.parametrize(
+    "justify",
+    [None, "default", "left", "center", "right", "full"],
+)
+@pytest.mark.parametrize("end", ["\n", "", "!"])
+@pytest.mark.parametrize("console_style", [None, "red"])
+@pytest.mark.parametrize(
+    "highlight,markup,emoji",
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (True, True, True),
+    ],
+)
+def test_single_str_collect_renderables_parity_vs_forced_slow_console(
+    sample: str,
+    justify: JustifyMethod | None,
+    end: str,
+    console_style: str | None,
+    highlight: bool,
+    markup: bool,
+    emoji: bool,
+) -> None:
+    """Single-str Console.print matches _ForcedSlowConsole identically across justify, end, style, highlight, markup, and emoji."""
+    fast_buf = io.StringIO()
+    slow_buf = io.StringIO()
+    fast = Console(
+        file=fast_buf,
+        width=20,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        style=console_style,
+        highlight=highlight,
+        markup=markup,
+        emoji=emoji,
+        _environ={},
+    )
+    slow = _ForcedSlowConsole(
+        file=slow_buf,
+        width=20,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        style=console_style,
+        highlight=highlight,
+        markup=markup,
+        emoji=emoji,
+        _environ={},
+    )
+
+    fast.print(
+        sample,
+        justify=justify,
+        end=end,
+        highlight=highlight,
+        markup=markup,
+        emoji=emoji,
+    )
+    slow.print(
+        sample,
+        justify=justify,
+        end=end,
+        highlight=highlight,
+        markup=markup,
+        emoji=emoji,
+    )
+    assert fast_buf.getvalue() == slow_buf.getvalue()
+
+
+def test_single_str_fast_path_does_not_mutate_user_text_or_paint_justify_padding() -> (
+    None
+):
+    """User-passed Text is never mutated and its base style does not paint justify padding."""
+    fast_buf = io.StringIO()
+    slow_buf = io.StringIO()
+    fast = Console(
+        file=fast_buf,
+        width=16,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    slow = _ForcedSlowConsole(
+        file=slow_buf,
+        width=16,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+
+    user_text = Text("你好🚀", style="on red", overflow="ellipsis", end="!")
+    fast.print(user_text, justify="center")
+    assert user_text.end == "!"
+    assert user_text.justify is None
+    assert user_text.style == "on red"
+    assert user_text.overflow == "ellipsis"
+
+    slow.print(
+        Text("你好🚀", style="on red", overflow="ellipsis", end="!"),
+        justify="center",
+    )
+    output = fast_buf.getvalue()
+    assert output == slow_buf.getvalue()
+    # Center padding around cell_len("你好🚀")==6 in width=16 is 5 leading spaces, unstyled.
+    assert output.startswith("     \x1b[41m你好🚀\x1b[0m")
+    assert not output.startswith("\x1b[41m ")
+
+
+@pytest.mark.parametrize(
+    "hl_style,hl_overflow,hl_no_wrap,hl_tab_size",
+    [
+        ("on red", None, None, None),
+        ("", "crop", None, None),
+        ("", None, True, None),
+        ("", None, None, 4),
+    ],
+)
+def test_single_str_custom_highlighter_configured_text_matches_text_join(
+    hl_style: str,
+    hl_overflow: OverflowMethod | None,
+    hl_no_wrap: bool | None,
+    hl_tab_size: int | None,
+) -> None:
+    """Custom Highlighter returning styled or configured Text falls back to Text.join identically."""
+
+    class _ConfiguredHighlighter(Highlighter):
+        def __call__(self, text: str | Text) -> Text:
+            plain = text.plain if isinstance(text, Text) else text
+            return Text(
+                plain,
+                style=hl_style,
+                overflow=hl_overflow,
+                no_wrap=hl_no_wrap,
+                tab_size=hl_tab_size,
+            )
+
+        def highlight(self, text: Text) -> None:
+            return None
+
+    fast_buf = io.StringIO()
+    slow_buf = io.StringIO()
+    fast = Console(
+        file=fast_buf,
+        width=12,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlighter=_ConfiguredHighlighter(),
+        highlight=True,
+        _environ={},
+    )
+    slow = _ForcedSlowConsole(
+        file=slow_buf,
+        width=12,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlighter=_ConfiguredHighlighter(),
+        highlight=True,
+        _environ={},
+    )
+
+    for sample in ("你好🚀", "a\tb", "你好世界测试示例"):
+        for justify in (None, "center", "right"):
+            fast_buf.seek(0)
+            fast_buf.truncate(0)
+            slow_buf.seek(0)
+            slow_buf.truncate(0)
+            fast.print(sample, justify=justify)
+            slow.print(sample, justify=justify)
+            assert fast_buf.getvalue() == slow_buf.getvalue()
+            if hl_style == "on red" and justify == "center" and sample == "你好🚀":
+                # Leading justify spaces must remain unstyled, matching Text.join
+                assert fast_buf.getvalue().startswith("   \x1b[41m你好🚀\x1b[0m")
+
+
+def test_single_str_subclass_defining_rich_invokes_rich_cast() -> None:
+    """A str subclass defining __rich__ bypasses the exact-str fast path and invokes __rich__."""
+
+    class _RichStr(str):
+        def __rich__(self) -> Text:
+            return Text(f"RICH<{str(self)}>", style="bold green")
+
+    fast_buf = io.StringIO()
+    slow_buf = io.StringIO()
+    fast = Console(
+        file=fast_buf,
+        width=20,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    slow = _ForcedSlowConsole(
+        file=slow_buf,
+        width=20,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+
+    sample = _RichStr("你好🚀")
+    fast.print(sample, justify="center")
+    slow.print(sample, justify="center")
+    assert fast_buf.getvalue() == slow_buf.getvalue()
+    assert "RICH<你好🚀>" in fast_buf.getvalue()
+
+
+def test_single_str_fast_path_skips_text_join_in_collect_renderables() -> None:
+    """Single-str Console.print skips Text.join in _collect_renderables while fallback and slow controls call it."""
+    join_code = Text.join.__code__
+    collect_code = Console._collect_renderables.__code__
+
+    def _count_collect_joins(action: Callable[[], object]) -> int:
+        count = 0
+
+        def _profiler(frame: FrameType, event: str, arg: object) -> None:
+            nonlocal count
+            if event == "call" and frame.f_code is join_code:
+                caller = frame.f_back
+                while caller is not None:
+                    if caller.f_code is collect_code:
+                        count += 1
+                        break
+                    caller = caller.f_back
+
+        sys.setprofile(_profiler)
+        try:
+            action()
+        finally:
+            sys.setprofile(None)
+        return count
+
+    class _StyledHighlighter(Highlighter):
+        def __call__(self, text: str | Text) -> Text:
+            plain = text.plain if isinstance(text, Text) else text
+            return Text(plain, style="on red")
+
+        def highlight(self, text: Text) -> None:
+            return None
+
+    class _SubText(Text):
+        pass
+
+    class _SubTextHighlighter(Highlighter):
+        def __call__(self, text: str | Text) -> Text:
+            plain = text.plain if isinstance(text, Text) else text
+            return _SubText(plain)
+
+        def highlight(self, text: Text) -> None:
+            return None
+
+    class _SubRenderStrConsole(Console):
+        def render_str(
+            self,
+            text: str,
+            *,
+            style: str | Style = "",
+            justify: JustifyMethod | None = None,
+            overflow: OverflowMethod | None = None,
+            emoji: bool | None = None,
+            markup: bool | None = None,
+            highlight: bool | None = None,
+            highlighter: HighlighterType | None = None,
+        ) -> Text:
+            return Text(f"CUSTOM<{text}>", style="cyan")
+
+    fast = _make_console(width=20, highlight=True, markup=True, emoji=True)
+    slow = _make_slow_console(width=20, highlight=True, markup=True, emoji=True)
+    styled_hl_console = Console(
+        file=io.StringIO(),
+        width=20,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlighter=_StyledHighlighter(),
+        highlight=True,
+        _environ={},
+    )
+    subtext_hl_console = Console(
+        file=io.StringIO(),
+        width=20,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlighter=_SubTextHighlighter(),
+        highlight=True,
+        _environ={},
+    )
+    sub_render_str_buf = io.StringIO()
+    sub_render_str_console = _SubRenderStrConsole(
+        file=sub_render_str_buf,
+        width=20,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+
+    # Fast path: single plain str via print() and via _collect_renderables() with tuple or list
+    assert _count_collect_joins(lambda: fast.print("[bold]你好🚀[/]")) == 0
+    assert (
+        _count_collect_joins(
+            lambda: fast._collect_renderables(("[bold]你好🚀[/]",), sep=" ", end="\n")
+        )
+        == 0
+    )
+    assert (
+        _count_collect_joins(
+            lambda: fast._collect_renderables(["[bold]你好🚀[/]"], sep=" ", end="\n")
+        )
+        == 0
+    )
+
+    # Positive controls: _ForcedSlowConsole, Console subclass overriding render_str,
+    # styled/subclass Text from Highlighter, multi-arg print, user Text, and generator iterable use Text.join
+    assert _count_collect_joins(lambda: slow.print("[bold]你好🚀[/]")) == 1
+    assert _count_collect_joins(lambda: sub_render_str_console.print("你好🚀")) == 1
+    assert "CUSTOM<你好🚀>" in sub_render_str_buf.getvalue()
+    assert _count_collect_joins(lambda: styled_hl_console.print("你好🚀")) == 1
+    assert _count_collect_joins(lambda: subtext_hl_console.print("你好🚀")) == 1
+    assert _count_collect_joins(lambda: fast.print("[bold]你好🚀[/]", "extra")) == 1
+    assert _count_collect_joins(lambda: fast.print(Text("你好🚀"))) == 1
+    assert (
+        _count_collect_joins(
+            lambda: fast._collect_renderables(
+                (s for s in ("[bold]你好🚀[/]",)), sep=" ", end="\n"
+            )
+        )
+        == 1
+    )
