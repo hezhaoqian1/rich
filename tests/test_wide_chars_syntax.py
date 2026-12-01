@@ -10,7 +10,7 @@ from rich import box
 from rich._unicode_data._versions import VERSIONS
 from rich.cells import cell_len
 from rich.color import Color
-from rich.console import Console
+from rich.console import Console, OverflowMethod
 from rich.markdown import Markdown
 from rich.measure import Measurement
 from rich.padding import PaddingDimensions
@@ -1066,3 +1066,238 @@ def test_syntax_code_width_extremely_narrow_clamps_to_zero_without_error(
     console.print(syntax)
     lines = console.export_text(styles=False).splitlines()
     assert all(cell_len(line) <= 4 for line in lines)
+
+
+@pytest.mark.parametrize("indent_guides", [False, True])
+def test_syntax_opaque_theme_soft_wrap_preserves_long_line_without_cropping(
+    indent_guides: bool,
+) -> None:
+    """Default opaque monokai theme preserves full wide-char lines under soft_wrap=True."""
+    code = 'msg = "简体中文软换行测试：完整内容不应被裁剪 🚀"'
+    assert cell_len(code) == 49
+
+    console = _make_console(width=20)
+    console.print(
+        Syntax(code, "python", indent_guides=indent_guides),
+        soft_wrap=True,
+    )
+    lines = console.export_text(styles=False).splitlines()
+    assert lines == [code]
+    assert cell_len(lines[0]) == 49
+    assert "…" not in lines[0]
+
+    # Matches transparent ansi_light theme output
+    ansi_console = _make_console(width=20)
+    ansi_console.print(
+        Syntax(code, "python", theme="ansi_light", indent_guides=indent_guides),
+        soft_wrap=True,
+    )
+    assert lines == ansi_console.export_text(styles=False).splitlines()
+
+    # Matches line_numbers=True code content without cropping
+    numbered_console = _make_console(width=20)
+    numbered_console.print(
+        Syntax(code, "python", line_numbers=True, indent_guides=indent_guides),
+        soft_wrap=True,
+    )
+    numbered_lines = numbered_console.export_text(styles=False).splitlines()
+    assert len(numbered_lines) == 1
+    assert numbered_lines[0].endswith(code)
+
+    # Multi-line indented code with both >width and <width lines preserves long line
+    # and pads short lines with opaque theme background (no transparent hole)
+    multiline = '    msg = "简体中文软换行测试：完整内容不应被裁剪 🚀"\n    x = "短"\n'
+    multi_console = _make_console(width=20)
+    multi_syntax = Syntax(multiline, "python", indent_guides=indent_guides)
+    multi_segments = list(
+        multi_console.render(
+            multi_syntax,
+            multi_console.options.update(overflow="ignore", no_wrap=True),
+        )
+    )
+    multi_console.print(multi_syntax, soft_wrap=True)
+    multi_lines = multi_console.export_text(styles=False).splitlines()
+    assert len(multi_lines) == 3
+    assert code in multi_lines[0]
+    assert cell_len(multi_lines[0]) == 53
+    assert cell_len(multi_lines[1]) == 20
+    assert 'x = "短"' in multi_lines[1]
+    assert multi_lines[2] == " " * 20
+
+    expected_bg = Color.parse("#272822")
+    non_newline_segments = [seg for seg in multi_segments if seg.text != "\n"]
+    assert non_newline_segments
+    assert all(
+        seg.style is not None and seg.style.bgcolor == expected_bg
+        for seg in non_newline_segments
+    )
+
+
+@pytest.mark.parametrize(
+    "theme,background_color,expected_bgcolor",
+    [
+        ("monokai", None, "#272822"),
+        ("monokai", "blue", "blue"),
+        ("ansi_dark", "blue", "blue"),
+    ],
+    ids=["monokai_default_bg", "monokai_custom_bg", "ansi_dark_custom_bg"],
+)
+def test_syntax_opaque_theme_soft_wrap_pads_short_line_with_background_color(
+    theme: str,
+    background_color: str | None,
+    expected_bgcolor: str,
+) -> None:
+    """Short lines under overflow='ignore' / soft_wrap=True pad to code_width with theme/custom bgcolor."""
+    code = 'msg = "中文"'
+    assert cell_len(code) == 12
+    expected_bg = Color.parse(expected_bgcolor)
+
+    syntax = Syntax(
+        code,
+        "python",
+        theme=theme,
+        background_color=background_color,
+        code_width=20,
+    )
+    console = _make_console(width=30)
+    segments = list(
+        console.render(
+            syntax,
+            console.options.update(overflow="ignore", no_wrap=True),
+        )
+    )
+    console.print(syntax, soft_wrap=True)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert lines == [code + " " * 8]
+    assert cell_len(lines[0]) == 20
+
+    non_newline_segments = [seg for seg in segments if seg.text != "\n"]
+    assert non_newline_segments
+    assert non_newline_segments[-1].text == " " * 8
+    assert all(
+        seg.style is not None and seg.style.bgcolor == expected_bg
+        for seg in non_newline_segments
+    )
+
+    # Empty code preserves exact parity with non-ignore rendering
+    empty_syntax = Syntax(
+        "",
+        "python",
+        theme=theme,
+        background_color=background_color,
+        code_width=20,
+    )
+    empty_ignore_segs = list(
+        console.render(
+            empty_syntax,
+            console.options.update(overflow="ignore", no_wrap=True),
+        )
+    )
+    empty_crop_segs = list(
+        console.render(
+            empty_syntax,
+            console.options.update(overflow="crop"),
+        )
+    )
+    assert "".join(seg.text for seg in empty_ignore_segs) == " " * 20 + "\n"
+    assert "".join(seg.text for seg in empty_ignore_segs) == "".join(
+        seg.text for seg in empty_crop_segs
+    )
+    empty_non_nl = [seg for seg in empty_ignore_segs if seg.text != "\n"]
+    assert empty_non_nl
+    assert all(
+        seg.style is not None and seg.style.bgcolor == expected_bg
+        for seg in empty_non_nl
+    )
+
+    # code_width=0 with empty code matches non-ignore output cleanly
+    zero_syntax = Syntax(
+        "",
+        "python",
+        theme=theme,
+        background_color=background_color,
+        code_width=0,
+    )
+    zero_ignore_segs = list(
+        console.render(
+            zero_syntax,
+            console.options.update(overflow="ignore", no_wrap=True),
+        )
+    )
+    zero_crop_segs = list(
+        console.render(
+            zero_syntax,
+            console.options.update(overflow="crop"),
+        )
+    )
+    assert [seg.text for seg in zero_ignore_segs] == [
+        seg.text for seg in zero_crop_segs
+    ]
+
+
+@pytest.mark.parametrize("overflow", ["crop", "ellipsis", "fold"])
+def test_syntax_opaque_theme_non_ignore_overflow_modes_unchanged(
+    overflow: OverflowMethod,
+) -> None:
+    """Non-ignore overflow modes and default console.print(Syntax(...)) keep existing cropping/padding."""
+    long_code = 'msg = "简体中文软换行测试：完整内容不应被裁剪 🚀"'
+    short_code = 'msg = "中文"'
+    expected_bg = Color.parse("#272822")
+
+    # Default console.print(Syntax(...)) crops long line to width=20 with monokai bgcolor
+    default_console = _make_console(width=20)
+    default_syntax = Syntax(long_code, "python")
+    default_segments = list(default_console.render(default_syntax))
+    default_console.print(default_syntax)
+    default_lines = default_console.export_text(styles=False).splitlines()
+    assert len(default_lines) == 1
+    assert cell_len(default_lines[0]) == 20
+    assert default_lines[0].startswith('msg = "简体中文')
+    assert all(
+        seg.style is not None and seg.style.bgcolor == expected_bg
+        for seg in default_segments
+        if seg.text != "\n"
+    )
+
+    # Explicit non-ignore overflow mode on long line
+    mode_console = _make_console(width=20)
+    mode_syntax = Syntax(long_code, "python")
+    mode_segments = list(
+        mode_console.render(
+            mode_syntax,
+            mode_console.options.update(overflow=overflow),
+        )
+    )
+    mode_console.print(mode_syntax, overflow=overflow)
+    mode_lines = mode_console.export_text(styles=False).splitlines()
+    assert len(mode_lines) == 1
+    assert cell_len(mode_lines[0]) == 20
+    if overflow == "ellipsis":
+        assert mode_lines[0].endswith("…")
+    else:
+        assert mode_lines == default_lines
+    assert all(
+        seg.style is not None and seg.style.bgcolor == expected_bg
+        for seg in mode_segments
+        if seg.text != "\n"
+    )
+
+    # Explicit non-ignore overflow mode on short line pads to code_width=20 with monokai bgcolor
+    short_console = _make_console(width=30)
+    short_syntax = Syntax(short_code, "python", code_width=20)
+    short_segments = list(
+        short_console.render(
+            short_syntax,
+            short_console.options.update(overflow=overflow),
+        )
+    )
+    short_console.print(short_syntax, overflow=overflow)
+    short_lines = short_console.export_text(styles=False).splitlines()
+    assert short_lines == [short_code + " " * 8]
+    assert cell_len(short_lines[0]) == 20
+    assert all(
+        seg.style is not None and seg.style.bgcolor == expected_bg
+        for seg in short_segments
+        if seg.text != "\n"
+    )

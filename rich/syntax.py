@@ -691,6 +691,19 @@ class Syntax(JupyterMixin):
                 yield from console.render(
                     text, options=options.update(width=code_width)
                 )
+            elif options.overflow == "ignore":
+                base_style = self._get_base_style()
+                for syntax_line in Segment.split_lines(
+                    console.render(
+                        text,
+                        options.update(width=code_width, height=None, justify="left"),
+                    )
+                ):
+                    line_length = Segment.get_line_length(syntax_line)
+                    yield from syntax_line
+                    if line_length < code_width:
+                        yield Segment(" " * (code_width - line_length), base_style)
+                    yield Segment.line()
             else:
                 syntax_lines = console.render_lines(
                     text,
