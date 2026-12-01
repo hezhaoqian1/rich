@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Iterable, NamedTuple, Sequence
 
 from ._unicode_data import _resolve_version
 from .cells import (
+    _SINGLE_CELLS,
     _is_single_cell_widths,
     _split_text,
     cached_cell_len,
@@ -279,6 +280,82 @@ class Segment(NamedTuple):
             yield (line, False)
 
     @classmethod
+    def _crop_line(
+        cls,
+        line: list["Segment"],
+        length: int,
+        unicode_version: str | None,
+    ) -> tuple[list["Segment"], str | None]:
+        """Crop a line of segments to a given cell length."""
+        _cell_len = cell_len
+        _single_cells = _SINGLE_CELLS
+        _is_single_cell = _is_single_cell_widths
+        new_line: list[Segment] = []
+        append = new_line.append
+        line_length = 0
+        for segment in line:
+            text, segment_style, control = segment
+            if control is not None:
+                append(segment)
+                continue
+            if text.isascii() and text.isprintable():
+                segment_length = len(text)
+                if line_length + segment_length < length:
+                    append(segment)
+                    line_length += segment_length
+                else:
+                    remaining = length - line_length
+                    append(
+                        cls(
+                            text[:remaining] if remaining > 0 else "",
+                            segment_style,
+                        )
+                    )
+                    break
+            elif len(text) == 1 and text in _single_cells:
+                if line_length + 1 < length:
+                    append(segment)
+                    line_length += 1
+                else:
+                    append(
+                        cls(
+                            text if length - line_length > 0 else "",
+                            segment_style,
+                        )
+                    )
+                    break
+            elif _is_single_cell(text):
+                segment_length = len(text)
+                if line_length + segment_length < length:
+                    append(segment)
+                    line_length += segment_length
+                else:
+                    remaining = length - line_length
+                    append(
+                        cls(
+                            text[:remaining] if remaining > 0 else "",
+                            segment_style,
+                        )
+                    )
+                    break
+            else:
+                if unicode_version is None:
+                    unicode_version = _resolve_version("auto")
+                segment_length = _cell_len(text, unicode_version)
+                if line_length + segment_length < length:
+                    append(segment)
+                    line_length += segment_length
+                else:
+                    append(
+                        cls(
+                            set_cell_size(text, length - line_length, unicode_version),
+                            segment_style,
+                        )
+                    )
+                    break
+        return new_line, unicode_version
+
+    @classmethod
     def split_and_crop_lines(
         cls,
         segments: Iterable["Segment"],
@@ -301,29 +378,117 @@ class Segment(NamedTuple):
         """
         line: list[Segment] = []
         append = line.append
-
-        adjust_line_length = cls.adjust_line_length
         new_line_segment = cls("\n")
 
+        if (
+            cls is not Segment
+            or Segment.__dict__["adjust_line_length"] is not _SEGMENT_ADJUST_LINE_LENGTH
+        ):
+            for base in cls.__mro__:
+                if "adjust_line_length" in base.__dict__:
+                    if (
+                        base.__dict__["adjust_line_length"]
+                        is not _SEGMENT_ADJUST_LINE_LENGTH
+                    ):
+                        adjust_line_length = cls.adjust_line_length
+                        for segment in segments:
+                            if "\n" in segment.text and segment.control is None:
+                                text, segment_style, _ = segment
+                                while text:
+                                    _text, new_line, text = text.partition("\n")
+                                    if _text:
+                                        append(cls(_text, segment_style))
+                                    if new_line:
+                                        cropped_line = adjust_line_length(
+                                            line, length, style=style, pad=pad
+                                        )
+                                        if include_new_lines:
+                                            cropped_line.append(new_line_segment)
+                                        yield cropped_line
+                                        line.clear()
+                            else:
+                                append(segment)
+                        if line:
+                            yield adjust_line_length(line, length, style=style, pad=pad)
+                        return
+                    break
+
+        _cell_len = cell_len
+        _single_cells = _SINGLE_CELLS
+        _is_single_cell = _is_single_cell_widths
+        unicode_version: str | None = None
+        line_length = 0
+
         for segment in segments:
-            if "\n" in segment.text and segment.control is None:
-                text, segment_style, _ = segment
+            text, segment_style, control = segment
+            if control is not None:
+                append(segment)
+            elif text.isascii() and text.isprintable():
+                append(segment)
+                line_length += len(text)
+            elif text == "\n":
+                if line_length < length:
+                    if pad:
+                        append(cls(" " * (length - line_length), style))
+                elif line_length > length:
+                    line, unicode_version = cls._crop_line(
+                        line, length, unicode_version
+                    )
+                if include_new_lines:
+                    line.append(new_line_segment)
+                yield line
+                line = []
+                append = line.append
+                line_length = 0
+            elif len(text) == 1 and text in _single_cells:
+                append(segment)
+                line_length += 1
+            elif "\n" in text:
                 while text:
                     _text, new_line, text = text.partition("\n")
                     if _text:
                         append(cls(_text, segment_style))
+                        if line_length <= length:
+                            if _text.isascii() and _text.isprintable():
+                                line_length += len(_text)
+                            elif len(_text) == 1 and _text in _single_cells:
+                                line_length += 1
+                            elif _is_single_cell(_text):
+                                line_length += len(_text)
+                            else:
+                                if unicode_version is None:
+                                    unicode_version = _resolve_version("auto")
+                                line_length += _cell_len(_text, unicode_version)
                     if new_line:
-                        cropped_line = adjust_line_length(
-                            line, length, style=style, pad=pad
-                        )
+                        if line_length < length:
+                            if pad:
+                                append(cls(" " * (length - line_length), style))
+                        elif line_length > length:
+                            line, unicode_version = cls._crop_line(
+                                line, length, unicode_version
+                            )
                         if include_new_lines:
-                            cropped_line.append(new_line_segment)
-                        yield cropped_line
-                        line.clear()
+                            line.append(new_line_segment)
+                        yield line
+                        line = []
+                        append = line.append
+                        line_length = 0
             else:
                 append(segment)
+                if line_length <= length:
+                    if _is_single_cell(text):
+                        line_length += len(text)
+                    else:
+                        if unicode_version is None:
+                            unicode_version = _resolve_version("auto")
+                        line_length += _cell_len(text, unicode_version)
         if line:
-            yield adjust_line_length(line, length, style=style, pad=pad)
+            if line_length < length:
+                if pad:
+                    append(cls(" " * (length - line_length), style))
+            elif line_length > length:
+                line, unicode_version = cls._crop_line(line, length, unicode_version)
+            yield line
 
     @classmethod
     def adjust_line_length(
@@ -345,11 +510,17 @@ class Segment(NamedTuple):
             list[Segment]: A line of segments with the desired length.
         """
         _cell_len = cell_len
+        _single_cells = _SINGLE_CELLS
+        _is_single_cell = _is_single_cell_widths
         unicode_version: str | None = None
         line_length = 0
         for text, _style, control in line:
             if control is None:
                 if text.isascii() and text.isprintable():
+                    line_length += len(text)
+                elif len(text) == 1 and text in _single_cells:
+                    line_length += 1
+                elif _is_single_cell(text):
                     line_length += len(text)
                 else:
                     if unicode_version is None:
@@ -364,45 +535,7 @@ class Segment(NamedTuple):
             else:
                 new_line = line[:]
         elif line_length > length:
-            new_line = []
-            append = new_line.append
-            line_length = 0
-            for segment in line:
-                text, segment_style, control = segment
-                if control is not None:
-                    append(segment)
-                    continue
-                if text.isascii() and text.isprintable():
-                    segment_length = len(text)
-                    if line_length + segment_length < length:
-                        append(segment)
-                        line_length += segment_length
-                    else:
-                        remaining = length - line_length
-                        append(
-                            cls(
-                                text[:remaining] if remaining > 0 else "",
-                                segment_style,
-                            )
-                        )
-                        break
-                else:
-                    if unicode_version is None:
-                        unicode_version = _resolve_version("auto")
-                    segment_length = _cell_len(text, unicode_version)
-                    if line_length + segment_length < length:
-                        append(segment)
-                        line_length += segment_length
-                    else:
-                        append(
-                            cls(
-                                set_cell_size(
-                                    text, length - line_length, unicode_version
-                                ),
-                                segment_style,
-                            )
-                        )
-                        break
+            new_line, _ = cls._crop_line(line, length, unicode_version)
         else:
             new_line = line[:]
         return new_line
@@ -710,6 +843,9 @@ class Segment(NamedTuple):
                     return
 
         yield segments_copy()
+
+
+_SEGMENT_ADJUST_LINE_LENGTH: object = Segment.__dict__["adjust_line_length"]
 
 
 class Segments:

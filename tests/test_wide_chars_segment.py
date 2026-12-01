@@ -10,7 +10,10 @@ from typing import IO, Iterable, NamedTuple, Sequence, overload
 import pytest
 
 import rich.jupyter
+import rich.segment
+from rich._unicode_data import _resolve_version as _real_resolve_version
 from rich._unicode_data import load as load_cell_table
+from rich._unicode_data._versions import VERSIONS
 from rich.cells import (
     cached_cell_len,
     cell_len,
@@ -2065,3 +2068,353 @@ def test_screen_crops_excess_height_via_set_shape() -> None:
     zero_height_options.size = ConsoleDimensions(4, 0)
     zero_segments = list(uncropped_console.render(screen, zero_height_options))
     assert zero_segments == []
+
+
+class _ForcedSlowSegment(Segment):
+    """Segment subclass overriding adjust_line_length to force legacy delegation."""
+
+    @classmethod
+    def adjust_line_length(
+        cls,
+        line: list[Segment],
+        length: int,
+        style: Style | None = None,
+        pad: bool = True,
+    ) -> list[Segment]:
+        return super().adjust_line_length(line, length, style=style, pad=pad)
+
+
+def _segments_as_tuples(
+    lines: Iterable[list[Segment]],
+) -> list[list[tuple[str, Style | None, Sequence[ControlCode] | None]]]:
+    return [[(seg.text, seg.style, seg.control) for seg in line] for line in lines]
+
+
+def _make_split_and_crop_streams() -> list[list[Segment]]:
+    red = Style(color="red")
+    cyan = Style(color="cyan")
+    dim = Style(dim=True)
+    link_style = Style(link="https://example.com")
+    ctrl_nl = Segment("\n", None, [(ControlType.HOME,)])
+    ctrl_empty_nl = Segment("a\nb", dim, ())
+    return [
+        [],
+        [Segment("")],
+        [Segment("", red)],
+        [Segment("\n", red)],
+        [Segment("\n\n", red)],
+        [Segment("a\n\nb\n", cyan)],
+        [
+            Segment("│", cyan),
+            Segment("hello", link_style),
+            Segment("│", cyan),
+            Segment("\n"),
+            Segment("┏━━┳━━┓", red),
+            Segment("\n", red),
+            Segment("你好", cyan),
+            Segment("🚀"),
+            Segment("👩\u200d🔧"),
+            Segment("\n"),
+            Segment("a\u2764\ufe0fb"),
+            Segment("e\u0301x"),
+            Segment("เป็นเกม"),
+        ],
+        [
+            ctrl_nl,
+            Segment("中文\n🚀\n│", cyan),
+            ctrl_empty_nl,
+            Segment("┏━━┓\n\nend", red),
+        ],
+        [
+            Segment("a\x00b"),
+            Segment("\x00"),
+            Segment("\t"),
+            Segment("\n"),
+            ctrl_nl,
+            Segment("│"),
+            Segment("x"),
+        ],
+    ]
+
+
+@pytest.mark.parametrize("length", (-2, 0, 1, 2, 3, 5, 10))
+@pytest.mark.parametrize("pad", (False, True))
+@pytest.mark.parametrize("include_new_lines", (False, True))
+@pytest.mark.parametrize("style", (None, Style(bgcolor="blue")))
+def test_split_and_crop_lines_single_pass_parity_with_legacy_path(
+    length: int,
+    pad: bool,
+    include_new_lines: bool,
+    style: Style | None,
+) -> None:
+    """Single-pass Segment.split_and_crop_lines matches legacy adjust_line_length delegation."""
+    for stream in _make_split_and_crop_streams():
+        fast_lines = list(
+            Segment.split_and_crop_lines(
+                stream,
+                length,
+                style=style,
+                pad=pad,
+                include_new_lines=include_new_lines,
+            )
+        )
+        slow_stream: list[Segment] = [
+            _ForcedSlowSegment(s.text, s.style, s.control) for s in stream
+        ]
+        slow_lines = list(
+            _ForcedSlowSegment.split_and_crop_lines(
+                slow_stream,
+                length,
+                style=style,
+                pad=pad,
+                include_new_lines=include_new_lines,
+            )
+        )
+        sub_stream: list[Segment] = [
+            SubSegment(s.text, s.style, s.control) for s in stream
+        ]
+        sub_lines = list(
+            SubSegment.split_and_crop_lines(
+                sub_stream,
+                length,
+                style=style,
+                pad=pad,
+                include_new_lines=include_new_lines,
+            )
+        )
+
+        assert _segments_as_tuples(fast_lines) == _segments_as_tuples(slow_lines)
+        assert _segments_as_tuples(sub_lines) == _segments_as_tuples(slow_lines)
+        assert all(type(seg) is Segment for line in fast_lines for seg in line)
+        assert all(type(seg) is SubSegment for line in sub_lines for seg in line)
+
+
+def test_split_and_crop_lines_caller_mutation_does_not_corrupt_subsequent_lines() -> (
+    None
+):
+    """Mutating yielded line lists in-place never affects subsequent lines."""
+    stream = [
+        Segment("│"),
+        Segment("abc"),
+        Segment("\n"),
+        Segment("de\nfghij\n"),
+        Segment("│"),
+        Segment("你好"),
+        Segment("\n"),
+        Segment("tail"),
+    ]
+    baseline = list(Segment.split_and_crop_lines(stream, 5, pad=True))
+
+    observed: list[list[Segment]] = []
+    for yielded_line in Segment.split_and_crop_lines(stream, 5, pad=True):
+        observed.append(list(yielded_line))
+        yielded_line.append(Segment("MUTATED"))
+        yielded_line.clear()
+
+    assert observed == baseline
+    assert all(seg.text != "MUTATED" for line in observed for seg in line)
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_split_and_crop_lines_and_adjust_line_length_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    unicode_version: str,
+) -> None:
+    """All 21 Unicode versions stay 100% consistent across split_and_crop_lines and adjust_line_length."""
+    assert len(VERSIONS) == 21
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+
+    stream = [
+        Segment("│"),
+        Segment("🚀"),
+        Segment("\u261d\U0001f3fd"),
+        Segment("\n"),
+        Segment("\u2600\ufe0f"),
+        Segment("🇨🇳"),
+        Segment("│"),
+        Segment("\n"),
+        Segment("🚀\n\u261d\U0001f3fd\n\u2600\ufe0f\n🇨🇳\n│\n┏━━┓"),
+    ]
+    slow_stream: list[Segment] = [
+        _ForcedSlowSegment(s.text, s.style, s.control) for s in stream
+    ]
+    pad_style = Style(bgcolor="blue")
+
+    for length in (0, 1, 2, 3, 4):
+        for pad in (False, True):
+            for include_new_lines in (False, True):
+                fast_lines = list(
+                    Segment.split_and_crop_lines(
+                        stream,
+                        length,
+                        style=pad_style,
+                        pad=pad,
+                        include_new_lines=include_new_lines,
+                    )
+                )
+                slow_lines = list(
+                    _ForcedSlowSegment.split_and_crop_lines(
+                        slow_stream,
+                        length,
+                        style=pad_style,
+                        pad=pad,
+                        include_new_lines=include_new_lines,
+                    )
+                )
+                assert _segments_as_tuples(fast_lines) == _segments_as_tuples(
+                    slow_lines
+                )
+                if pad and not include_new_lines:
+                    for line in fast_lines:
+                        assert Segment.get_line_length(line) == length
+
+        for sample_line in (
+            [Segment("🚀"), Segment("\u261d\U0001f3fd")],
+            [Segment("\u2600\ufe0f"), Segment("🇨🇳"), Segment("│")],
+            [Segment("┏━━┓"), Segment("🚀")],
+        ):
+            adjusted = Segment.adjust_line_length(
+                sample_line, length, style=pad_style, pad=True
+            )
+            assert Segment.get_line_length(adjusted) == length
+            assert (
+                sum(cell_len(seg.text, unicode_version) for seg in adjusted) == length
+            )
+
+
+def test_pure_ascii_and_box_drawing_skip_resolve_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pure ASCII and box-drawing lines never call _resolve_version; non-ASCII resolves once per call."""
+    calls: list[str] = []
+
+    def spy_resolve(version: str) -> str:
+        calls.append(version)
+        return _real_resolve_version(version)
+
+    monkeypatch.setattr(rich.segment, "_resolve_version", spy_resolve)
+
+    box_stream = [
+        Segment("┏━━┳━━┓"),
+        Segment("\n"),
+        Segment("│"),
+        Segment("hello"),
+        Segment("│"),
+        Segment("\n"),
+        Segment("│\n┏━━┳━━┓\nabc\n"),
+        Segment("\n", None, [(ControlType.HOME,)]),
+        Segment("│"),
+        Segment("tail"),
+    ]
+    for length in (-1, 0, 1, 3, 5, 10, 20):
+        for pad in (False, True):
+            list(Segment.split_and_crop_lines(box_stream, length, pad=pad))
+        Segment.adjust_line_length(
+            [Segment("│"), Segment("hello"), Segment("│")], length
+        )
+        Segment.adjust_line_length([Segment("┏━━┳━━┓")], length)
+
+    assert calls == []
+
+    # Multi-line non-ASCII stream resolves unicode_version at most once per split_and_crop_lines call
+    wide_stream = [
+        Segment("🚀你好"),
+        Segment("\n"),
+        Segment("👩\u200d🔧世界"),
+        Segment("\n"),
+        Segment("中文\n🚀"),
+    ]
+    list(Segment.split_and_crop_lines(wide_stream, 3, pad=True))
+    assert len(calls) == 1
+
+
+def test_split_and_crop_lines_invokes_subclass_adjust_line_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Subclasses overriding adjust_line_length (and monkeypatches) continue to be invoked."""
+    recorded_calls: list[tuple[list[Segment], int, Style | None, bool]] = []
+
+    class _CustomAdjustSegment(Segment):
+        @classmethod
+        def adjust_line_length(
+            cls,
+            line: list[Segment],
+            length: int,
+            style: Style | None = None,
+            pad: bool = True,
+        ) -> list[Segment]:
+            recorded_calls.append((list(line), length, style, pad))
+            return [cls("CUSTOM")]
+
+    class _GrandChildSegment(_CustomAdjustSegment):
+        pass
+
+    class _StaticAdjustSegment(Segment):
+        @staticmethod
+        def adjust_line_length(
+            line: list[Segment],
+            length: int,
+            style: Style | None = None,
+            pad: bool = True,
+        ) -> list[Segment]:
+            recorded_calls.append((list(line), length, style, pad))
+            return [Segment("STATIC")]
+
+    stream = [Segment("abc"), Segment("\n"), Segment("d\ne")]
+    result = list(
+        _CustomAdjustSegment.split_and_crop_lines(
+            stream, 4, style=Style(bold=True), pad=False, include_new_lines=True
+        )
+    )
+    assert len(recorded_calls) == 3
+    assert result == [
+        [_CustomAdjustSegment("CUSTOM"), _CustomAdjustSegment("\n")],
+        [_CustomAdjustSegment("CUSTOM"), _CustomAdjustSegment("\n")],
+        [_CustomAdjustSegment("CUSTOM")],
+    ]
+
+    recorded_calls.clear()
+    grand_result = list(
+        _GrandChildSegment.split_and_crop_lines(stream, 4, include_new_lines=False)
+    )
+    assert len(recorded_calls) == 3
+    assert grand_result == [
+        [_GrandChildSegment("CUSTOM")],
+        [_GrandChildSegment("CUSTOM")],
+        [_GrandChildSegment("CUSTOM")],
+    ]
+
+    recorded_calls.clear()
+    static_result = list(
+        _StaticAdjustSegment.split_and_crop_lines(stream, 4, include_new_lines=False)
+    )
+    assert len(recorded_calls) == 3
+    assert static_result == [
+        [Segment("STATIC")],
+        [Segment("STATIC")],
+        [Segment("STATIC")],
+    ]
+
+    # Direct monkeypatch on Segment.adjust_line_length is also respected
+    patched_calls = 0
+
+    def fake_adjust(
+        line: list[Segment],
+        length: int,
+        style: Style | None = None,
+        pad: bool = True,
+    ) -> list[Segment]:
+        nonlocal patched_calls
+        patched_calls += 1
+        return [Segment("PATCHED")]
+
+    monkeypatch.setattr(Segment, "adjust_line_length", staticmethod(fake_adjust))
+    patched_result = list(
+        Segment.split_and_crop_lines(stream, 4, include_new_lines=False)
+    )
+    assert patched_calls == 3
+    assert patched_result == [
+        [Segment("PATCHED")],
+        [Segment("PATCHED")],
+        [Segment("PATCHED")],
+    ]
