@@ -11,6 +11,7 @@ import pytest
 
 import rich._wrap as rich_wrap
 import rich.cells as rich_cells
+import rich.console as rich_console
 import rich.containers as rich_containers
 import rich.control as rich_control
 import rich.text as rich_text
@@ -4028,3 +4029,513 @@ def test_render_wrapped_console_spanless_multiline_fast_path(
             case_text.plain, style=case_text.style, spans=list(case_text.spans)
         )
         assert fast_segs == list(slow_text.__rich_console__(console, opts))
+
+
+# ---------------------------------------------------------------------------
+# Proposal #3 Commit B: Console.render_lines + Text._render_lines_fast parity
+# ---------------------------------------------------------------------------
+
+
+class _ForcedSlowLinesConsole(Console):
+    """Console subclass bypassing Console.render_lines fast paths as exact oracle."""
+
+
+def _canonical_line_link_ids(
+    lines: list[list[Segment]],
+) -> list[list[str | None]]:
+    """Map Style._link_id values across rendered lines to deterministic tokens."""
+    seen: dict[str, str] = {}
+    out: list[list[str | None]] = []
+    for line in lines:
+        line_tokens: list[str | None] = []
+        for seg in line:
+            style = seg.style
+            if style is None or not style.link:
+                line_tokens.append(None)
+                continue
+            raw_id = style._link_id
+            token = seen.get(raw_id)
+            if token is None:
+                token = f"L{len(seen)}"
+                seen[raw_id] = token
+            line_tokens.append(token)
+        out.append(line_tokens)
+    return out
+
+
+def _assert_render_lines_exact_parity(
+    fast_con: Console,
+    slow_con: _ForcedSlowLinesConsole,
+    renderable: str | Text,
+    options: ConsoleOptions,
+    *,
+    style: Style | None = None,
+    pad: bool = True,
+    new_lines: bool = False,
+    check_links: bool = False,
+) -> list[list[Segment]]:
+    fast_lines = fast_con.render_lines(
+        renderable, options, style=style, pad=pad, new_lines=new_lines
+    )
+    slow_lines = slow_con.render_lines(
+        renderable, options, style=style, pad=pad, new_lines=new_lines
+    )
+    assert fast_lines == slow_lines
+    assert [[type(seg.style) for seg in ln] for ln in fast_lines] == [
+        [type(seg.style) for seg in ln] for ln in slow_lines
+    ]
+    if check_links:
+        assert _canonical_line_link_ids(fast_lines) == _canonical_line_link_ids(
+            slow_lines
+        )
+    return fast_lines
+
+
+def test_render_lines_fast_plain_str_and_text_bypasses_join_apply_style_and_split_crop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Commit B fast paths bypass Text.join, Segment.apply_style, and split_and_crop_lines with lazy Unicode resolution."""
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    assert hasattr(rich_console, "_wrap_plain_str_lines")
+    assert hasattr(Text, "_render_lines_fast")
+
+    join_calls = 0
+    apply_style_calls = 0
+    split_crop_calls = 0
+    resolve_calls = 0
+
+    real_join = Text.join
+    real_apply_style = Segment.apply_style
+    real_split_crop = Segment.split_and_crop_lines
+    real_resolve = _resolve_unicode_version
+
+    def _counting_join(self: Text, lines: Iterable[Text]) -> Text:
+        nonlocal join_calls
+        join_calls += 1
+        return real_join(self, lines)
+
+    def _counting_apply_style(
+        cls: type[Segment],
+        segments: Iterable[Segment],
+        style: Style | None = None,
+        post_style: Style | None = None,
+    ) -> Iterable[Segment]:
+        nonlocal apply_style_calls
+        apply_style_calls += 1
+        return real_apply_style(segments, style=style, post_style=post_style)
+
+    def _counting_split_crop(
+        cls: type[Segment],
+        segments: Iterable[Segment],
+        length: int,
+        style: Style | None = None,
+        pad: bool = True,
+        include_new_lines: bool = True,
+    ) -> Iterable[list[Segment]]:
+        nonlocal split_crop_calls
+        split_crop_calls += 1
+        return real_split_crop(
+            segments,
+            length,
+            style=style,
+            pad=pad,
+            include_new_lines=include_new_lines,
+        )
+
+    def _counting_resolve(version: str = "auto") -> str:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return real_resolve(version)
+
+    monkeypatch.setattr(Text, "join", _counting_join)
+    monkeypatch.setattr(Segment, "apply_style", classmethod(_counting_apply_style))
+    monkeypatch.setattr(
+        Segment, "split_and_crop_lines", classmethod(_counting_split_crop)
+    )
+    monkeypatch.setattr(rich_console, "_resolve_unicode_version", _counting_resolve)
+    monkeypatch.setattr(rich_text, "_resolve_unicode_version", _counting_resolve)
+    monkeypatch.setattr(rich_wrap, "_resolve_version", _counting_resolve)
+    monkeypatch.setattr(rich_cells, "_resolve_unicode_version", _counting_resolve)
+    monkeypatch.setattr(
+        rich_containers, "_resolve_unicode_version", _counting_resolve, raising=False
+    )
+
+    con = Console(
+        file=io.StringIO(),
+        width=20,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        _environ={},
+    )
+    outer = Style(color="cyan")
+
+    # 1. Wrapped + multiline plain ASCII str: 0 join, 0 apply_style, 0 split_crop, 0 unicode resolutions
+    opts_ascii = con.options.update(width=10, justify="left", overflow="fold")
+    lines_ascii = con.render_lines(
+        "hello world this wraps\nsecond line here", opts_ascii, style=outer, pad=True
+    )
+    assert len(lines_ascii) >= 4
+    assert join_calls == 0
+    assert apply_style_calls == 0
+    assert split_crop_calls == 0
+    assert resolve_calls == 0
+
+    # 2. Wrapped + multiline CJK/emoji plain str: 0 join, 0 apply_style, 0 split_crop, <=1 unicode resolution
+    opts_cjk = con.options.update(width=10, justify="center", overflow="fold")
+    lines_cjk = con.render_lines(
+        "简体中文自动换行测试🚀\n第二行日本語テスト🇨🇳",
+        opts_cjk,
+        style=outer,
+        pad=True,
+    )
+    assert len(lines_cjk) >= 4
+    assert join_calls == 0
+    assert apply_style_calls == 0
+    assert split_crop_calls == 0
+    assert resolve_calls == 1
+
+    # 3. Markup str (hits render_str -> Text._render_lines_fast): 0 join, 0 apply_style, 0 split_crop
+    resolve_calls = 0
+    lines_markup = con.render_lines(
+        "[bold red]简体中文[/] [green]自动换行🚀[/] 12:30",
+        con.options.update(width=12, justify="left", overflow="fold"),
+        style=outer,
+        pad=True,
+    )
+    assert len(lines_markup) >= 2
+    assert join_calls == 0
+    assert apply_style_calls == 0
+    assert split_crop_calls == 0
+    assert resolve_calls <= 1
+
+    # 4. Wrapped spanned Text: 0 join, 0 apply_style, 0 split_crop
+    resolve_calls = 0
+    spanned = Text("第一行 简体中文 测试 🚀\n第二行 English words", style="yellow")
+    spanned.stylize("bold", 0, 8)
+    lines_text = con.render_lines(
+        spanned,
+        con.options.update(width=10, justify="default", overflow="fold"),
+        style=outer,
+        pad=True,
+        new_lines=True,
+    )
+    assert len(lines_text) >= 4
+    assert join_calls == 0
+    assert apply_style_calls == 0
+    assert split_crop_calls == 0
+    assert resolve_calls <= 1
+
+
+def test_render_lines_fast_differential_parity_str_and_text_full_matrix() -> None:
+    """Segment-for-segment parity across str/Text, justifies, overflows, styles, themes, empty lines, ZWJ & spans."""
+    justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+    overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+
+    def _make_pair(
+        *,
+        theme: Theme | None = None,
+        markup: bool = True,
+        emoji: bool = True,
+        highlight: bool = False,
+        tab_size: int = 8,
+    ) -> tuple[Console, _ForcedSlowLinesConsole]:
+        return (
+            Console(
+                file=io.StringIO(),
+                width=20,
+                height=25,
+                force_terminal=True,
+                legacy_windows=False,
+                color_system="truecolor",
+                markup=markup,
+                emoji=emoji,
+                highlight=highlight,
+                theme=theme,
+                tab_size=tab_size,
+                _environ={},
+            ),
+            _ForcedSlowLinesConsole(
+                file=io.StringIO(),
+                width=20,
+                height=25,
+                force_terminal=True,
+                legacy_windows=False,
+                color_system="truecolor",
+                markup=markup,
+                emoji=emoji,
+                highlight=highlight,
+                theme=theme,
+                tab_size=tab_size,
+                _environ={},
+            ),
+        )
+
+    fast_con, slow_con = _make_pair()
+
+    # 1. Plain & markup strings across justifies, overflows, no_wrap, pad, new_lines, styles, widths
+    str_samples = (
+        "",
+        "\n",
+        "a\n\nb",
+        "\na",
+        "a\n",
+        "hello world foo bar",
+        "supercalifragilistic",
+        "中文 测试",
+        "简体中文自动换行测试 🚀 🔥 👍🏽 🇨🇳",
+        "第一行中文\n\n第三行 English\n第四行 👨\u200d👩\u200d👧\u200d👦",
+        "\u200d😀",
+        "\u0301\u200d😀",
+        "\x00\u200d😀",
+        "ab\u200b  ",
+        "中文   ",
+        "a\tb\nc\rd\x07\x08\x0b\x0c",
+        "\x1b[31mhi\x1b[0m",
+        "[1️⃣/2️⃣] 测试 12:30",
+        "[red]❤[/red]\ufe0f",
+        "[red]👨[/red]\u200d👩",
+        "[bold]hello[/] world\n[cyan]简体中文[/] 测试",
+    )
+    outer_styles: tuple[Style | None, ...] = (
+        None,
+        Style.null(),
+        Style(bgcolor="blue"),
+    )
+    for sample in str_samples:
+        for width in (0, 1, 4, 8):
+            for justify in justifies:
+                for overflow in overflows:
+                    for no_wrap in (False, True):
+                        opts = fast_con.options.update(
+                            width=width,
+                            justify=justify,
+                            overflow=overflow,
+                            no_wrap=no_wrap,
+                        )
+                        for style in outer_styles:
+                            for pad in (True, False):
+                                for new_lines in (False, True):
+                                    _assert_render_lines_exact_parity(
+                                        fast_con,
+                                        slow_con,
+                                        sample,
+                                        opts,
+                                        style=style,
+                                        pad=pad,
+                                        new_lines=new_lines,
+                                    )
+
+    # 2. Text instances: styles, spans (mid-grapheme, overlapping, malformed), custom end, tab_size, height
+    text_cases: tuple[Text, ...] = (
+        Text(""),
+        Text("", style="none"),
+        Text("", style="red"),
+        Text("", style=Style.null()),
+        Text("\n", style="cyan"),
+        Text("a\n\nb", style="red"),
+        Text("a\n\nb", style="none"),
+        Text("a\n\nb", style=Style.null()),
+        Text("hello\nworld", spans=[Span(0, 5, "bold")]),
+        Text(
+            "hello world foo bar",
+            style="cyan",
+            spans=[Span(0, 5, "bold"), Span(3, 11, "italic")],
+        ),
+        Text("❤\ufe0f", spans=[Span(0, 1, "red")]),
+        Text("👨\u200d👩", spans=[Span(0, 1, "red")]),
+        Text("☝\U0001f3fd", spans=[Span(0, 1, "red")]),
+        Text("🇨🇳", spans=[Span(0, 1, "red")]),
+        Text("abc", spans=[Span(0, 0, "red")], no_wrap=True),
+        Text("", spans=[Span(0, 0, "red")], no_wrap=True),
+        Text("abc", spans=[Span(-2, 10, "red")], no_wrap=True),
+        Text("hello world", end=""),
+        Text("hello\n", end=""),
+        Text("hello", end="!\n"),
+        Text("hello", end="\n\n"),
+        Text("a\tb\t中文", tab_size=4),
+        Text("a\tb\t中文", tab_size=0),
+        Text("invalid", style="not_a_real_style"),
+        Text("\u200d😀", spans=[Span(0, 2, "bold")]),
+        _ForcedSlowText("subclass\nwrapped text", style="green"),
+    )
+    for text_case in text_cases:
+        for width in (0, 1, 2, 6, 12):
+            for justify in justifies:
+                for overflow in overflows:
+                    opts = fast_con.options.update(
+                        width=width, justify=justify, overflow=overflow
+                    )
+                    for style in outer_styles:
+                        for pad in (True, False):
+                            for new_lines in (False, True):
+                                _assert_render_lines_exact_parity(
+                                    fast_con,
+                                    slow_con,
+                                    text_case,
+                                    opts,
+                                    style=style,
+                                    pad=pad,
+                                    new_lines=new_lines,
+                                )
+
+    # 3. height is not None (0, 1, 4) with str & Text
+    for height in (0, 1, 4):
+        for width in (0, 6):
+            opts_h = fast_con.options.update(width=width, height=height)
+            for item in ("a\nb", "中文测试换行", Text("x\ny", style="cyan")):
+                for new_lines in (False, True):
+                    _assert_render_lines_exact_parity(
+                        fast_con,
+                        slow_con,
+                        item,
+                        opts_h,
+                        style=Style(bgcolor="blue"),
+                        pad=True,
+                        new_lines=new_lines,
+                    )
+
+    # 4. Themes (empty key "" with regular style and linked style) & linked outer/inner/span styles
+    link_outer = Style(color="cyan", link="https://example.com/outer")
+    link_inner = Style(color="yellow", link="https://example.com/inner")
+    for theme in (
+        Theme({"": "bold"}),
+        Theme({"": "bold link https://example.com/theme"}),
+    ):
+        t_fast, t_slow = _make_pair(theme=theme)
+        for item in (
+            "plain text\nsecond line",
+            "hello world foo bar",
+            Text("plain text\nsecond line", style=""),
+            Text("plain text\nsecond line", style="none"),
+            Text("hello\nworld", spans=[Span(0, 5, "red")]),
+            Text("a b c\nd e f", style=link_inner, spans=[Span(2, 3, "bold")]),
+            Text(
+                "a b c\nd e f", spans=[Span(0, 5, link_inner), Span(6, 11, link_inner)]
+            ),
+            Text(
+                "a b c\nd e f",
+                spans=[Span(0, 5, "link https://x"), Span(6, 11, "link https://x")],
+            ),
+        ):
+            for justify in justifies:
+                opts = t_fast.options.update(width=8, justify=justify)
+                for outer_style in (
+                    None,
+                    Style.null(),
+                    Style(color="green"),
+                    link_outer,
+                ):
+                    _assert_render_lines_exact_parity(
+                        t_fast,
+                        t_slow,
+                        item,
+                        opts,
+                        style=outer_style,
+                        pad=True,
+                        new_lines=False,
+                        check_links=True,
+                    )
+
+    # 5. Custom highlighter returning a Text subclass must not be bypassed
+    class _SubTextHighlighter(NullHighlighter):
+        def __call__(self, text: str | Text) -> Text:
+            plain = text if isinstance(text, str) else text.plain
+            return _ForcedSlowText(f"HL:{plain}", style="magenta")
+
+    hl_fast = Console(
+        file=io.StringIO(),
+        width=20,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=True,
+        highlighter=_SubTextHighlighter(),
+        _environ={},
+    )
+    hl_slow = _ForcedSlowLinesConsole(
+        file=io.StringIO(),
+        width=20,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=True,
+        highlighter=_SubTextHighlighter(),
+        _environ={},
+    )
+    _assert_render_lines_exact_parity(
+        hl_fast,
+        hl_slow,
+        "plain",
+        hl_fast.options.update(width=12, justify="left"),
+        style=Style(color="cyan"),
+    )
+
+
+@pytest.mark.parametrize("unicode_version", UNICODE_VERSIONS)
+def test_render_lines_fast_parity_all_21_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Console.render_lines fast paths match _ForcedSlowLinesConsole across all 21 UNICODE_VERSION flips."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    fast_con = Console(
+        file=io.StringIO(),
+        width=12,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        _environ={},
+    )
+    slow_con = _ForcedSlowLinesConsole(
+        file=io.StringIO(),
+        width=12,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        _environ={},
+    )
+    justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+    overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+    items: tuple[str | Text, ...] = (
+        "☝\U0001f3fd ❤\ufe0f ⚠\ufe0f 🇨🇳🇺🇸\n\u200d🔥 简体中文 测试",
+        "\u200d😀",
+        "[red]❤[/red]\ufe0f [blue]👨[/blue]\u200d👩",
+        Text("☝\U0001f3fd ❤\ufe0f 🇨🇳", spans=[Span(0, 1, "red"), Span(3, 4, "cyan")]),
+    )
+    for item in items:
+        for width in (1, 4, 8):
+            for justify in justifies:
+                for overflow in overflows:
+                    opts = fast_con.options.update(
+                        width=width, justify=justify, overflow=overflow
+                    )
+                    for pad in (True, False):
+                        _assert_render_lines_exact_parity(
+                            fast_con,
+                            slow_con,
+                            item,
+                            opts,
+                            style=Style(color="magenta"),
+                            pad=pad,
+                            new_lines=not pad,
+                        )

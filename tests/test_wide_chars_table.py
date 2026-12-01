@@ -40,7 +40,7 @@ from rich.pretty import Pretty
 from rich.segment import ControlType, Segment
 from rich.style import Style, StyleType
 from rich.table import Column, Table, _Cell
-from rich.text import Text
+from rich.text import Span, Text
 from rich.theme import Theme
 from rich.tree import Tree
 
@@ -3334,3 +3334,242 @@ def test_table_add_row_edge_cases() -> None:
     bad_long = Table("A")
     with pytest.raises(NotRenderableError):
         bad_long.add_row("ok", cast(RenderableType, 456))
+
+
+# ---------------------------------------------------------------------------
+# Proposal #3 Commit B: Wrapped & multiline plain-str Table._render parity
+# ---------------------------------------------------------------------------
+
+
+def test_table_wrapped_and_multiline_plain_str_bypasses_render_lines_and_resolves_unicode_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Table._render handles wrapped & multiline plain str cells with 0 render_lines calls and <=1 Unicode resolve."""
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    render_lines_code = Console.render_lines.__code__
+    resolve_calls = 0
+
+    def _counted_resolve(version: str = "auto") -> str:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return _orig_resolve_unicode_version(version)
+
+    monkeypatch.setattr(table_module, "_resolve_unicode_version", _counted_resolve)
+    monkeypatch.setattr(console_module, "_resolve_unicode_version", _counted_resolve)
+
+    for padding in ((0, 0), (0, 1), (1, 2)):
+        # 1. Wrapped + multiline ASCII table: 0 render_lines calls, 0 unicode resolutions
+        ascii_table = Table(
+            box=box.ROUNDED,
+            padding=padding,
+            show_header=True,
+            show_footer=True,
+            row_styles=["", "dim"],
+        )
+        ascii_table.add_column(
+            "ID", footer="Sum", width=6, justify="right", style="cyan"
+        )
+        ascii_table.add_column(
+            "Left", footer="L", width=10, justify="left", overflow="fold"
+        )
+        ascii_table.add_column(
+            "Center", footer="C", width=10, justify="center", overflow="crop"
+        )
+        ascii_table.add_column(
+            "Default", footer="D", width=10, justify="default", overflow="ellipsis"
+        )
+        for i in range(6):
+            ascii_table.add_row(
+                f"#{i:02d}",
+                f"long wrapping ascii sentence number {i}",
+                f"line1\n\nline3-{i}",
+                f"supercalifragilistic\nshort {i}",
+            )
+
+        con_ascii = _make_table_console(width=60, markup=True, emoji=True)
+        extra_ascii = ascii_table._extra_width
+        widths_ascii = ascii_table._calculate_column_widths(
+            con_ascii, con_ascii.options.update_width(60 - extra_ascii)
+        )
+        opts_ascii = con_ascii.options.update(
+            width=sum(widths_ascii) + extra_ascii,
+            highlight=ascii_table.highlight,
+            height=None,
+        )
+
+        render_lines_calls = 0
+        resolve_calls = 0
+
+        def _profiler(frame: FrameType, event: str, arg: object) -> None:
+            nonlocal render_lines_calls
+            if event == "call" and frame.f_code is render_lines_code:
+                render_lines_calls += 1
+
+        sys.setprofile(_profiler)
+        try:
+            list(ascii_table._render(con_ascii, opts_ascii, widths_ascii))
+        finally:
+            sys.setprofile(None)
+
+        assert render_lines_calls == 0
+        assert resolve_calls == 0
+        _assert_console_fast_vs_slow_sha256_parity(ascii_table, width=60)
+
+        # 2. Wrapped + multiline CJK/emoji table: 0 render_lines calls, <=1 unicode resolution
+        cjk_table = Table(
+            box=box.SQUARE,
+            padding=padding,
+            show_header=True,
+            show_footer=True,
+            row_styles=["", "dim"],
+        )
+        cjk_table.add_column(
+            "编号", footer="总计", width=6, justify="right", style="cyan"
+        )
+        cjk_table.add_column(
+            "状态",
+            footer="正常",
+            width=8,
+            justify="center",
+            style="green",
+            overflow="fold",
+        )
+        cjk_table.add_column(
+            "说明", footer="完成", width=12, justify="left", overflow="fold"
+        )
+        cjk_table.add_column(
+            "备注", footer="尾", width=10, justify="default", overflow="ellipsis"
+        )
+        for i in range(6):
+            cjk_table.add_row(
+                f"#{i:02d}",
+                "运行中 🚀🔥\n状态正常",
+                f"简体中文表格自动换行测试 {i} 👍🏽 🇨🇳 日本語テスト",
+                "第一行中文\n\n第三行 👨\u200d👩\u200d👧\u200d👦",
+            )
+
+        con_cjk = _make_table_console(width=60, markup=True, emoji=True)
+        extra_cjk = cjk_table._extra_width
+        widths_cjk = cjk_table._calculate_column_widths(
+            con_cjk, con_cjk.options.update_width(60 - extra_cjk)
+        )
+        opts_cjk = con_cjk.options.update(
+            width=sum(widths_cjk) + extra_cjk,
+            highlight=cjk_table.highlight,
+            height=None,
+        )
+
+        render_lines_calls = 0
+        resolve_calls = 0
+        sys.setprofile(_profiler)
+        try:
+            list(cjk_table._render(con_cjk, opts_cjk, widths_cjk))
+        finally:
+            sys.setprofile(None)
+
+        assert render_lines_calls == 0
+        assert resolve_calls == 1
+        _assert_console_fast_vs_slow_sha256_parity(cjk_table, width=60)
+
+
+@pytest.mark.parametrize(
+    "padding", [(0, 0), (0, 1), (1, 2), (0, 2, 0, 0), (0, 0, 0, 2)]
+)
+@pytest.mark.parametrize("justify", ["default", "left", "center", "right", "full"])
+@pytest.mark.parametrize("overflow", ["fold", "crop", "ellipsis", "ignore"])
+def test_table_wrapped_multiline_plain_str_and_markup_segment_and_sha256_parity(
+    padding: PaddingDimensions,
+    justify: JustifyMethod,
+    overflow: OverflowMethod,
+) -> None:
+    """Segment-for-segment & SHA-256 parity for wrapped/multiline plain str, markup, ZWJ & Text cells in Table."""
+    table = Table(
+        box=box.ROUNDED,
+        padding=padding,
+        show_header=True,
+        show_footer=True,
+        row_styles=["", "dim"],
+    )
+    table.add_column(
+        "Plain", footer="F1", width=8, justify=justify, overflow=overflow, style=""
+    )
+    table.add_column(
+        "CJK 🚀",
+        footer="尾注",
+        width=10,
+        justify=justify,
+        overflow=overflow,
+        style="magenta",
+    )
+    table.add_column(
+        "Markup/Text",
+        footer="[bold]F3[/]",
+        width=10,
+        justify=justify,
+        overflow=overflow,
+        style="cyan",
+    )
+    table.add_row(
+        "a\n\nb",
+        "简体中文自动换行测试 🚀",
+        "[1️⃣/2️⃣] 状态 12:30",
+    )
+    table.add_row(
+        "\na",
+        "\u200d😀",
+        "[red]❤[/red]\ufe0f [blue]👨[/blue]\u200d👩",
+    )
+    table.add_row(
+        "a\n",
+        "\u0301\u200d😀",
+        Text("第一行中文\n\n第三行", style="yellow", spans=[Span(0, 5, "bold")]),
+    )
+    table.add_row(
+        "long ascii words wrapping across multiple lines",
+        "東京 サーバー 折り返し 👍🏽 🇨🇳",
+        Text("no end newline", end=""),
+    )
+    table.add_row(
+        "",
+        "\n",
+        Text("none style", style="none"),
+    )
+
+    _assert_console_fast_vs_slow_sha256_parity(table, width=50)
+    _assert_console_fast_vs_slow_sha256_parity(
+        table, width=50, theme=Theme({"": "bold"})
+    )
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_table_wrapped_plain_str_parity_all_21_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Wrapped & multiline CJK/emoji/ZWJ/VS16/RI tables match _ForcedSlowTableConsole across all 21 versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    table = Table(
+        box=box.SQUARE,
+        padding=(0, 1),
+        show_header=True,
+        show_footer=True,
+        row_styles=["", "dim"],
+    )
+    table.add_column("左", footer="L", width=6, justify="left", overflow="fold")
+    table.add_column("中", footer="C", width=6, justify="center", overflow="crop")
+    table.add_column("右", footer="R", width=6, justify="right", overflow="ellipsis")
+    table.add_column("默", footer="D", width=6, justify="default", overflow="fold")
+
+    table.add_row(
+        "☝\U0001f3fd ❤\ufe0f ⚠\ufe0f 🇨🇳🇺🇸",
+        "\u200d😀\n\u0301\u200d🔥",
+        "简体中文自动换行🚀",
+        "第一行\n\n👨\u200d👩\u200d👧\u200d👦",
+    )
+    table.add_row(
+        "[red]❤[/red]\ufe0f 测试",
+        "[blue]👨[/blue]\u200d👩 12:30",
+        "cafe\u0301 เป็นเกม",
+        "ＡＢＣ　１２３",
+    )
+
+    _assert_console_fast_vs_slow_sha256_parity(table, width=48)

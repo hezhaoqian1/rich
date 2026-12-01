@@ -11,6 +11,7 @@ from ._unicode_data import _resolve_version as _resolve_unicode_version
 from ._wrap import divide_line
 from .align import AlignMethod
 from .cells import (
+    _special_cell_search,
     cell_len,
     get_character_cell_size,
     set_cell_size,
@@ -1330,6 +1331,177 @@ class Text(JupyterMixin):
                 )
         all_lines = Text("\n").join(lines)
         return all_lines.render(console, end=self.end)
+
+    def _render_lines_fast(
+        self,
+        console: "Console",
+        options: "ConsoleOptions",
+        *,
+        style: Style | None = None,
+        pad: bool = True,
+        new_lines: bool = False,
+        resolved_version: str | None = None,
+    ) -> list[list[Segment]] | None:
+        """Render lines of Segments directly without join/apply_style/split_and_crop_lines."""
+        width = options.max_width
+        if width < 1:
+            return []
+        if self.end != "\n" or (style is not None and style._link):
+            return None
+        justify = self.justify or options.justify or DEFAULT_JUSTIFY
+        overflow = self.overflow or options.overflow or DEFAULT_OVERFLOW
+        if overflow == "ignore":
+            return None
+        no_wrap = pick_bool(self.no_wrap, options.no_wrap, False)
+        tab_size = console.tab_size if self.tab_size is None else self.tab_size
+        wrapped_lines, resolved_version = self._wrap_resolved(
+            console,
+            width,
+            justify=justify,
+            overflow=overflow,
+            tab_size=tab_size,
+            no_wrap=no_wrap,
+            resolved_version=resolved_version,
+        )
+        raw_lines = wrapped_lines._lines
+        line_count = len(raw_lines)
+        outer_style = style if style else None
+        has_any_spans = any(line.style or line._spans for line in raw_lines)
+
+        theme_get: Callable[[str], Style | None] | None = None
+        default_line_style: StyleType = self.style
+        default_effective_base: Style = _NULL_STYLE
+        if has_any_spans:
+            theme_get = _get_console_theme_get(console)
+            default_joined_base = _resolve_joined_base_style(
+                console, default_line_style, theme_get
+            )
+            if default_joined_base._link:
+                return None
+            default_effective_base = (
+                outer_style + default_joined_base
+                if outer_style is not None
+                else default_joined_base
+            )
+
+        _Segment = Segment
+        _cell_len = cell_len
+        new_line_seg = _Segment("\n") if new_lines else None
+        exact_justified = justify == "left" or justify == "center"
+        is_right_justify = justify == "right"
+        result: list[list[Segment]] = []
+        append_line = result.append
+
+        for line in raw_lines:
+            line_plain = line.plain
+            line_spans = line._spans
+            if not line_spans:
+                if not has_any_spans:
+                    line_segs = (
+                        [_Segment(line_plain, outer_style)]
+                        if (line_plain or line_count == 1)
+                        else []
+                    )
+                else:
+                    if (
+                        line.style is default_line_style
+                        or line.style == default_line_style
+                    ):
+                        effective_base = default_effective_base
+                    else:
+                        line_joined_base = _resolve_joined_base_style(
+                            console, line.style, theme_get
+                        )
+                        if line_joined_base._link:
+                            return None
+                        effective_base = (
+                            outer_style + line_joined_base
+                            if outer_style is not None
+                            else line_joined_base
+                        )
+                    line_segs = (
+                        [_Segment(line_plain, effective_base)] if line_plain else []
+                    )
+                if pad and not exact_justified:
+                    if not (is_right_justify and "\u200d" not in line_plain):
+                        if line_plain.isascii() and line_plain.isprintable():
+                            line_width = len(line_plain)
+                        else:
+                            if resolved_version is None:
+                                resolved_version = _resolve_unicode_version("auto")
+                            line_width = _cell_len(line_plain, resolved_version)
+                        if line_width < width:
+                            line_segs.append(
+                                _Segment(" " * (width - line_width), style)
+                            )
+            else:
+                if no_wrap and any(
+                    s < 0 or e > len(line_plain) for s, e, _ in line_spans
+                ):
+                    return None
+                if line.style is default_line_style or line.style == default_line_style:
+                    effective_base = default_effective_base
+                else:
+                    line_joined_base = _resolve_joined_base_style(
+                        console, line.style, theme_get
+                    )
+                    if line_joined_base._link:
+                        return None
+                    effective_base = (
+                        outer_style + line_joined_base
+                        if outer_style is not None
+                        else line_joined_base
+                    )
+                line_segs = _render_spans(
+                    console,
+                    line_plain,
+                    line_spans,
+                    effective_base,
+                    "",
+                    theme_get=theme_get,
+                )
+                if (outer_style is not None or line_count > 1) and any(
+                    seg.style is not None and seg.style._link for seg in line_segs
+                ):
+                    return None
+                if (
+                    len(line_segs) > 1
+                    and not (line_plain.isascii() and line_plain.isprintable())
+                    and _special_cell_search(line_plain) is not None
+                ):
+                    if resolved_version is None:
+                        resolved_version = _resolve_unicode_version("auto")
+                    seg_width = 0
+                    for seg in line_segs:
+                        seg_text = seg.text
+                        if seg_text.isascii() and seg_text.isprintable():
+                            seg_width += len(seg_text)
+                        else:
+                            seg_width += _cell_len(seg_text, resolved_version)
+                    if seg_width > width:
+                        line_segs, resolved_version = _Segment._crop_line(
+                            line_segs, width, resolved_version
+                        )
+                    elif seg_width < width and pad:
+                        line_segs.append(_Segment(" " * (width - seg_width), style))
+                elif pad and not exact_justified:
+                    if not (is_right_justify and "\u200d" not in line_plain):
+                        if line_plain.isascii() and line_plain.isprintable():
+                            line_width = len(line_plain)
+                        else:
+                            if resolved_version is None:
+                                resolved_version = _resolve_unicode_version("auto")
+                            line_width = _cell_len(line_plain, resolved_version)
+                        if line_width < width:
+                            line_segs.append(
+                                _Segment(" " * (width - line_width), style)
+                            )
+
+            if new_line_seg is not None:
+                line_segs.append(new_line_seg)
+            append_line(line_segs)
+
+        return result
 
     def __rich_console__(
         self, console: "Console", options: "ConsoleOptions"
