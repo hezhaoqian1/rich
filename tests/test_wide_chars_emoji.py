@@ -8,6 +8,7 @@ import re
 import pytest
 
 from rich import markup
+import rich._emoji_replace as emoji_replace_module
 from rich._emoji_codes import EMOJI
 from rich._emoji_replace import _apply_emoji_variant, _emoji_replace, _ReSubCallable
 from rich._unicode_data._versions import VERSIONS
@@ -525,3 +526,88 @@ def test_emoji_replace_custom_emoji_sub_compatibility() -> None:
         "状态:正常:warning:",
         "状态:正常:warning-text:",
     ]
+
+
+@pytest.mark.parametrize("default_variant", [None, "emoji", "text"])
+def test_emoji_replace_two_colon_fast_miss_guard_returns_same_str_without_regex(
+    monkeypatch: pytest.MonkeyPatch,
+    default_variant: str | None,
+) -> None:
+    """2-colon non-emoji strings return the exact same str object without invoking regex substitution."""
+    samples = [
+        "".join(["16", ":00:05"]),
+        "".join(["23", ":59:59"]),
+        "".join(["foo", ":unknown_code:bar"]),
+        "".join([":warning", "-EMOJI:"]),
+        "".join([":", ":"]),
+    ]
+
+    # Ensure lazy state is loaded, then guard replace_default against invocation
+    emoji_replace_module._load_emoji()
+    state = emoji_replace_module._EMOJI_STATE
+    assert state is not None
+    real_get, _real_replace_default = state
+
+    def fail_replace_default(_match: re.Match[str]) -> str:
+        raise AssertionError(
+            "2-colon fast miss guard should return before invoking _EMOJI_RE.sub"
+        )
+
+    monkeypatch.setattr(
+        emoji_replace_module, "_EMOJI_STATE", (real_get, fail_replace_default)
+    )
+
+    for sample in samples:
+        result = _emoji_replace(sample, default_variant=default_variant)
+        assert result is sample
+
+
+def test_emoji_replace_two_colon_hits_variants_and_three_plus_colons() -> None:
+    """Valid 2-colon numeric/uppercase/variant emojis and 3+ colon strings still replace accurately."""
+    # Numeric emojis inside timestamp-like strings
+    assert _emoji_replace("16:100:05") == "16💯05"
+    assert _emoji_replace("16:100:05", default_variant="emoji") == "16💯\ufe0f05"
+    assert _emoji_replace("16:100:05", default_variant="text") == "16💯\ufe0e05"
+    assert _emoji_replace("a:1234:b") == "a🔢b"
+    assert _emoji_replace("a:1234:b", default_variant="emoji") == "a🔢\ufe0f" + "b"
+
+    # Uppercase emoji codes
+    assert _emoji_replace(":SMILE:") == EMOJI["smile"]
+    assert (
+        _emoji_replace(":SMILE:", default_variant="emoji") == f"{EMOJI['smile']}\ufe0f"
+    )
+
+    # Explicit variant suffixes (2 colons)
+    assert _emoji_replace(":warning-text:") == "\u26a0\ufe0e"
+    assert _emoji_replace(":warning-text:", default_variant="emoji") == "\u26a0\ufe0e"
+    assert _emoji_replace(":warning-emoji:") == "\u26a0\ufe0f"
+    assert _emoji_replace(":warning-emoji:", default_variant="text") == "\u26a0\ufe0f"
+    assert _emoji_replace(":information-emoji:") == "\u2139\ufe0f"
+    assert _emoji_replace(":unknown-emoji:") == ":unknown-emoji:"
+
+    # 3+ colons fall through cleanly to _EMOJI_RE.sub
+    assert _emoji_replace("a:00:smile:b") == "a:00:smile:b"
+    assert _emoji_replace("a:00:b:smile:") == f"a:00:b{EMOJI['smile']}"
+    assert _emoji_replace("状态:正常:white_check_mark:") == "状态:正常✅"
+
+
+@pytest.mark.parametrize("default_variant", [None, "emoji", "text"])
+def test_emoji_replace_custom_emoji_sub_still_called_on_two_colon_miss(
+    default_variant: str | None,
+) -> None:
+    """Passing a custom _emoji_sub bypasses the default-regex 2-colon miss guard."""
+    seen: list[str] = []
+
+    def custom_sub(repl: _ReSubCallable, text: str) -> str:
+        seen.append(text)
+        return emoji_replace_module._EMOJI_RE.sub(repl, text)
+
+    for sample in ("16:00:05", "23:59:59", "foo:unknown_code:bar"):
+        assert (
+            _emoji_replace(
+                sample, default_variant=default_variant, _emoji_sub=custom_sub
+            )
+            == sample
+        )
+
+    assert seen == ["16:00:05", "23:59:59", "foo:unknown_code:bar"]

@@ -805,6 +805,33 @@ def test_render_differential_parity_against_reference_parse() -> None:
         "[/bar=baz]",
         "[@click='view.toggle]foo[/]",
         "[@click=sdfwer(sfs)]foo[/]",
+        "[",
+        "[[",
+        "[[bold]hi[/bold]",
+        "[a[bold]hi[/bold]",
+        "[dim white][url=[/]",
+        "[]",
+        "[1]",
+        "[True]",
+        "[unclosed",
+        "[a\nb]hi[/a\nb]",
+        "[é]hi",
+        "[:smile:]",
+        "foo:bar[1]:smile:",
+        ":foo[1]bar:smile:",
+        "a\\b[bold]hi[/bold]",
+        "[bold][/bold]",
+        "[red]a[/red][blue]b[/blue]",
+        "[red]a[blue]b[/blue]c[/red]",
+        "[red][blue]ab[/blue][/red]",
+        "[bold]a[/bold]\r",
+        "foo[/bar]",
+        "[a]bc[/d]",
+        "[[/d]",
+        "a\r[/=foo]",
+        "a\r[/ ]",
+        "[bold]x[/bar=]",
+        "[bold]16:00:05[/] [green]16:100:05[/] 中文 :white_check_mark:",
     ]
     configs: list[tuple[str | Style, bool, EmojiVariant | None]] = [
         ("", True, None),
@@ -851,3 +878,124 @@ def test_render_differential_parity_against_reference_parse() -> None:
                 assert len(actual) == len(ref_result)
                 assert actual.spans == ref_result.spans
                 assert actual.style == ref_result.style
+                assert actual._text == ref_result._text
+                assert actual.justify is ref_result.justify
+                assert actual.overflow is ref_result.overflow
+                assert actual.no_wrap is ref_result.no_wrap
+                assert actual.end == ref_result.end
+                assert actual.tab_size is ref_result.tab_size
+
+
+def test_render_backslash_free_fast_path_skips_re_tags_and_preserves_escape_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Backslash-free markup uses split('[') without RE_TAGS.finditer; '\\[' still uses RE_TAGS."""
+
+    class _FailRegex:
+        def finditer(self, _text: str) -> list[re.Match[str]]:
+            raise AssertionError(
+                "RE_TAGS.finditer should not run on backslash-free markup"
+            )
+
+    monkeypatch.setattr(markup_module, "RE_TAGS", _FailRegex())
+
+    # Backslash-free cases (including backslash NOT preceding '[')
+    backslash_not_before_bracket = render("a\\b[bold]hi[/bold]")
+    assert backslash_not_before_bracket.plain == "a\\bhi"
+    assert backslash_not_before_bracket.spans == [Span(3, 5, "bold")]
+
+    increasing = render("[red]a[/red][blue]b[/blue]")
+    assert increasing.plain == "ab"
+    assert increasing.spans == [Span(0, 1, "red"), Span(1, 2, "blue")]
+
+    nested = render("[red]a[blue]b[/blue]c[/red]")
+    assert nested.plain == "abc"
+    assert nested.spans == [Span(0, 3, "red"), Span(1, 2, "blue")]
+
+    equal_start = render("[red][blue]ab[/blue][/red]")
+    assert equal_start.plain == "ab"
+    assert equal_start.spans == [Span(0, 2, "red"), Span(0, 2, "blue")]
+
+    timestamp_and_emoji = render(
+        "[bold]16:00:05[/] [green]16:100:05[/] 中文 :white_check_mark:"
+    )
+    assert timestamp_and_emoji.plain == "16:00:05 16💯05 中文 ✅"
+    assert timestamp_and_emoji.spans == [Span(0, 8, "bold"), Span(9, 14, "green")]
+
+    # Non-ASCII lowercase, non-tags, double brackets, multiline tags, emojis with brackets
+    assert render("[é]hi").plain == "[é]hi"
+    assert render("[[bold]hi[/bold]").plain == "[hi"
+    assert render("[[bold]hi[/bold]").spans == [Span(1, 3, "bold")]
+    assert render("foo:bar[1]:smile:").plain == "foo:bar[1]😄"
+    assert render("[:smile:]").plain == "[😄]"
+    assert render("[a\nb]hi[/a\nb]").spans == [Span(0, 2, "a\nb")]
+
+    # Exact MarkupError positions on the backslash-free fast path
+    for bad_markup, expected_msg in (
+        ("foo[/bar]", "closing tag '[/bar]' at position 3 doesn't match any open tag"),
+        ("[a]bc[/d]", "closing tag '[/d]' at position 5 doesn't match any open tag"),
+        ("[[/d]", "closing tag '[/d]' at position 1 doesn't match any open tag"),
+        ("a\r[/]", "closing tag '[/]' at position 2 has nothing to close"),
+        ("a\r[/=foo]", "closing tag '[/]' at position 2 has nothing to close"),
+        ("a\r[/ ]", "closing tag '[/]' at position 2 has nothing to close"),
+    ):
+        with pytest.raises(MarkupError) as exc_info:
+            render(bad_markup)
+        assert str(exc_info.value) == expected_msg
+
+    # Restore RE_TAGS and verify escaped-bracket path still runs cleanly via RE_TAGS.finditer
+    monkeypatch.undo()
+    finditer_calls: list[str] = []
+    real_re_tags = markup_module.RE_TAGS
+
+    class _SpyRegex:
+        def finditer(self, text: str) -> object:
+            finditer_calls.append(text)
+            return real_re_tags.finditer(text)
+
+    monkeypatch.setattr(markup_module, "RE_TAGS", _SpyRegex())
+    escaped = render(r"\[bold]hi[/bold]"[:7] + "hi")
+    assert escaped.plain == "[bold]hi"
+    assert escaped.spans == []
+    assert finditer_calls == [r"\[bold]hi"]
+
+
+def test_render_direct_text_slots_and_empty_text_invariant() -> None:
+    """Direct Text.__new__ construction matches all 9 Text slots including empty plain output."""
+    for empty_markup in ("[bold][/bold]", "[bold]\r[/bold]", "[red]\x07\x08[/red]"):
+        rendered = render(empty_markup, style="cyan")
+        assert rendered._text == [""]
+        assert rendered._length == 0
+        assert rendered.plain == ""
+        assert rendered.style == "cyan"
+        assert rendered.justify is None
+        assert rendered.overflow is None
+        assert rendered.no_wrap is None
+        assert rendered.end == "\n"
+        assert rendered.tab_size is None
+        assert len(rendered.spans) == 1
+        assert rendered.spans[0].start == 0
+        assert rendered.spans[0].end == 0
+
+
+def test_render_skips_emoji_replace_for_single_colon_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-colon text and single-colon chunks skip _emoji_replace calls."""
+    seen: list[str] = []
+
+    def spy_emoji_replace(
+        text: str,
+        default_variant: str | None = None,
+    ) -> str:
+        seen.append(text)
+        return _emoji_replace(text, default_variant=default_variant)
+
+    monkeypatch.setattr(markup_module, "_emoji_replace", spy_emoji_replace)
+
+    assert render("状态:正常").plain == "状态:正常"
+    assert seen == []
+
+    rendered = render("[bold]16:00:05[/]: jobs=4 [green]:smile:[/]")
+    assert rendered.plain == "16:00:05: jobs=4 😄"
+    assert seen == ["16:00:05", ":smile:"]

@@ -11,6 +11,7 @@ _VARIANTS = {"text": "\ufe0e", "emoji": "\ufe0f"}
 _EMOJI_RE = re.compile(
     r"(:([a-zA-Z0-9!#&()*+._ãåçéíôÃÅÇÉÍÔ’\-]*?)(?:(?:\-)(emoji|text))?:)"
 )
+_DEFAULT_EMOJI_SUB: _EmojiSubMethod = _EMOJI_RE.sub
 
 _EMOJI_STATE: tuple[Callable[[str], str | None], _ReSubCallable] | None = None
 
@@ -66,16 +67,23 @@ def _load_emoji() -> tuple[Callable[[str], str | None], _ReSubCallable]:
 def _emoji_replace(
     text: str,
     default_variant: str | None = None,
-    _emoji_sub: _EmojiSubMethod = _EMOJI_RE.sub,
+    _emoji_sub: _EmojiSubMethod = _DEFAULT_EMOJI_SUB,
 ) -> str:
     """Replace emoji code in text."""
     first = text.find(":")
-    if first == -1 or text.find(":", first + 1) == -1:
+    if first == -1:
+        return text
+    second = text.find(":", first + 1)
+    if second == -1:
         return text
     state = _EMOJI_STATE
     if state is None:
         state = _load_emoji()
     get_emoji, replace_default = state
+    if _emoji_sub is _DEFAULT_EMOJI_SUB and text.find(":", second + 1) == -1:
+        inner = text[first + 1 : second]
+        if not inner.endswith(("-emoji", "-text")) and get_emoji(inner.lower()) is None:
+            return text
     default_variant_code = _VARIANTS.get(default_variant, "") if default_variant else ""
     if not default_variant_code:
         return _emoji_sub(replace_default, text)
