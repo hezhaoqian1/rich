@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import random
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 import pytest
@@ -19,7 +20,7 @@ from rich.console import (
     OverflowMethod,
     RenderableType,
 )
-from rich.layout import Layout, LayoutRender, RenderMap
+from rich.layout import Layout, LayoutRender, RenderMap, Splitter
 from rich.measure import Measurement
 from rich.padding import Padding, PaddingDimensions
 from rich.panel import Panel
@@ -1214,3 +1215,288 @@ def test_layout_gap_free_tiling_zero_extra_space_segments() -> None:
         "                              ╰────────────────────────────╯\n"
     )
     assert capture.get() == expected
+
+
+def _slice_after_cells(line: str, target_cells: int) -> tuple[str, str]:
+    """Split a rendered plain line at an exact display cell offset."""
+    cells = 0
+    for idx, ch in enumerate(line):
+        cells += cell_len(ch)
+        if cells == target_cells:
+            return line[: idx + 1], line[idx + 1 :]
+        if cells > target_cells:
+            raise AssertionError(
+                f"Wide character straddled cell boundary {target_cells} in {line!r}"
+            )
+    raise AssertionError(
+        f"Line {line!r} has width {cells}, shorter than {target_cells}"
+    )
+
+
+def test_layout_nested_vertical_overflow_does_not_spill_into_sibling_footer() -> None:
+    """Nested split_column overflow clips to parent Region and never shifts sibling footer."""
+    console = _make_console(60)
+
+    # 1. Dashboard layout (same geometry as python -m rich.layout at height=14):
+    # header=3, main=1, footer=10; side splits into left1 + left2 (each min=1 -> sum 2 > 1).
+    layout = Layout(name="root")
+    layout.split_column(
+        Layout(Panel("顶部标题 🚀"), name="header", size=3),
+        Layout(ratio=1, name="main"),
+        Layout(Panel("底部状态 ✅", title="页脚"), name="footer", size=10),
+    )
+    layout["main"].split_row(
+        Layout(name="side"),
+        Layout(Panel("主内容区"), name="body", ratio=2),
+    )
+    layout["side"].split_column(
+        Layout(Panel("左一"), name="left1"),
+        Layout(Panel("左二"), name="left2"),
+    )
+
+    lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(layout, console.options.update_dimensions(60, 14))
+        )
+    ]
+    assert len(lines) == 14
+    assert [cell_len(line) for line in lines] == [60] * 14
+    _assert_no_dangling_marks(lines)
+
+    # Footer starts at row 4, col 0 with intact full-width borders (not pushed right by left2)
+    assert lines[4].startswith("╭")
+    assert lines[4].endswith("╮")
+    assert "页脚" in lines[4]
+    assert "底部状态 ✅" in lines[5]
+    assert lines[13].startswith("╰")
+    assert lines[13].endswith("╯")
+    assert layout.map[layout["left2"]].region == Region(0, 4, 20, 0)
+    assert layout.map[layout["left2"]].render == []
+
+    # Same dashboard at non-overflowing height=24 matches raw regions identically (fast path)
+    tall_console = _make_console(60)
+    tall_options = tall_console.options.update_dimensions(60, 24)
+    tall_segments = [
+        item
+        for item in layout.__rich_console__(tall_console, tall_options)
+        if isinstance(item, Segment)
+    ]
+    tall_rows = list(Segment.split_lines(tall_segments))
+    assert len(tall_rows) == 24
+    assert [sum(seg.cell_length for seg in row) for row in tall_rows] == [60] * 24
+    tall_raw = layout._make_region_map(60, 24)
+    for leaf_name in ("header", "left1", "left2", "body", "footer"):
+        leaf = layout[leaf_name]
+        assert layout.map[leaf].region == tall_raw[leaf]
+
+    # 2. Partial vertical spillover: side height=3, s_top=2 + s_bot=4 -> s_bot clipped to 1 row
+    partial = Layout(name="root")
+    partial.split_column(
+        Layout(Panel("顶"), name="header", size=2),
+        Layout(name="main", size=3),
+        Layout(Panel("页脚完整", title="底栏"), name="footer", size=3),
+    )
+    partial["main"].split_row(
+        Layout(name="side", size=20),
+        Layout(Panel("正文内容"), name="body"),
+    )
+    partial["side"].split_column(
+        Layout(Panel("上甲"), name="s_top", size=2),
+        Layout(Panel("下乙"), name="s_bot", size=4),
+    )
+
+    partial_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(partial, console.options.update_dimensions(50, 8))
+        )
+    ]
+    assert len(partial_lines) == 8
+    assert [cell_len(line) for line in partial_lines] == [50] * 8
+    _assert_no_dangling_marks(partial_lines)
+    assert partial.map[partial["s_bot"]].region == Region(0, 4, 20, 1)
+    assert len(partial.map[partial["s_bot"]].render) == 1
+    assert partial_lines[5].startswith("╭")
+    assert partial_lines[5].endswith("╮")
+    assert "底栏" in partial_lines[5]
+    assert "页脚完整" in partial_lines[6]
+    assert partial_lines[7].startswith("╰")
+    assert partial_lines[7].endswith("╯")
+
+
+@pytest.mark.parametrize(
+    "sidebar_size,second_content", [(12, "乙"), (11, "乙"), (11, "🚀")]
+)
+def test_layout_nested_horizontal_overflow_clips_wide_chars_without_shearing_sibling(
+    sidebar_size: int, second_content: str
+) -> None:
+    """Nested split_row overflow clips wide chars cleanly and never shears the right sibling pane."""
+    console = _make_console(50)
+    layout = Layout(name="root")
+    layout.split_row(
+        Layout(name="sidebar", size=sidebar_size),
+        Layout(Panel("主监控面板 🚀", title="中文标题"), name="main"),
+    )
+    layout["sidebar"].split_row(
+        Layout(Panel("甲"), name="s1", minimum_size=8),
+        Layout(Panel(second_content), name="s2", minimum_size=8),
+        Layout(Panel("丙"), name="s3", minimum_size=8),
+    )
+
+    lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(layout, console.options.update_dimensions(50, 6))
+        )
+    ]
+    assert len(lines) == 6
+    assert [cell_len(line) for line in lines] == [50] * 6
+    _assert_no_dangling_marks(lines)
+
+    expected_main_width = 50 - sidebar_size
+    for row_idx, line in enumerate(lines):
+        left_part, right_part = _slice_after_cells(line, sidebar_size)
+        assert cell_len(left_part) == sidebar_size
+        assert cell_len(right_part) == expected_main_width
+        expected_left = "╭" if row_idx == 0 else ("╰" if row_idx == 5 else "│")
+        expected_right = "╮" if row_idx == 0 else ("╯" if row_idx == 5 else "│")
+        assert right_part.startswith(expected_left)
+        assert right_part.endswith(expected_right)
+
+    assert "中文标题" in lines[0]
+    assert "主监控面板 🚀" in lines[1]
+    assert layout.map[layout["s2"]].region == Region(8, 0, sidebar_size - 8, 6)
+    assert layout.map[layout["s3"]].region == Region(16, 0, 0, 6)
+    assert layout.map[layout["s3"]].render == []
+
+    # Grandchild overflow under already-clipped s2 still respects grandparent sidebar bounds
+    layout["s2"].split_row(
+        Layout(Panel(second_content), name="g1", minimum_size=4),
+        Layout(Panel("丁"), name="g2", minimum_size=4),
+    )
+    deep_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(layout, console.options.update_dimensions(50, 6))
+        )
+    ]
+    assert len(deep_lines) == 6
+    assert [cell_len(line) for line in deep_lines] == [50] * 6
+    _assert_no_dangling_marks(deep_lines)
+    for row_idx, line in enumerate(deep_lines):
+        _, right_part = _slice_after_cells(line, sidebar_size)
+        expected_left = "╭" if row_idx == 0 else ("╰" if row_idx == 5 else "│")
+        expected_right = "╮" if row_idx == 0 else ("╯" if row_idx == 5 else "│")
+        assert right_part.startswith(expected_left)
+        assert right_part.endswith(expected_right)
+    assert layout.map[layout["g1"]].region == Region(8, 0, sidebar_size - 8, 6)
+    assert layout.map[layout["g2"]].region == Region(12, 0, 0, 6)
+    assert layout.map[layout["g2"]].render == []
+
+
+def test_layout_top_level_overflow_soft_wrap_crop_false_and_edge_clipping() -> None:
+    """Top-level overflow, soft_wrap/crop=False, negative x left-crop, and refresh_screen stay bounded."""
+    # 1. Top-level horizontal overflow under soft_wrap=True and crop=False
+    layout = Layout(name="root")
+    layout.split_row(
+        Layout(Panel("左栏中文"), name="left", size=20),
+        Layout(Panel("右栏内容 🚀"), name="right", size=20),
+        Layout(Panel("溢出栏"), name="extra", size=10),
+    )
+    soft_console = Console(
+        file=io.StringIO(),
+        width=30,
+        height=5,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=None,
+        soft_wrap=True,
+        _environ={},
+    )
+    soft_console.print(layout, crop=False)
+    printed_lines = soft_console.export_text(styles=False).splitlines()
+    assert len(printed_lines) == 5
+    assert [cell_len(line) for line in printed_lines] == [30] * 5
+    _assert_no_dangling_marks(printed_lines)
+    assert layout.map[layout["right"]].region == Region(20, 0, 10, 5)
+    assert layout.map[layout["extra"]].region == Region(40, 0, 0, 5)
+    assert layout.map[layout["extra"]].render == []
+
+    # _make_region_map remains intact and returns unclipped RegionMap
+    raw_region_map = layout._make_region_map(30, 5)
+    assert raw_region_map[layout["right"]] == Region(20, 0, 20, 5)
+    assert raw_region_map[layout["extra"]] == Region(40, 0, 10, 5)
+
+    # 2. Top-level vertical overflow clips to console height
+    v_layout = Layout(name="v_root")
+    v_layout.split_column(
+        Layout(Panel("上"), name="top", size=3),
+        Layout(Panel("下"), name="bottom", size=4),
+    )
+    v_console = _make_console(30)
+    v_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            v_console.render(v_layout, v_console.options.update_dimensions(30, 4))
+        )
+    ]
+    assert len(v_lines) == 4
+    assert [cell_len(line) for line in v_lines] == [30] * 4
+    assert v_layout.map[v_layout["bottom"]].region == Region(0, 3, 30, 1)
+
+    # 3. Custom splitter producing negative x (clip.x > region.x) with CJK straddling cuts
+    class _OffsetSplitter(Splitter):
+        name = "offset"
+
+        def get_tree_icon(self) -> str:
+            return ">"
+
+        def divide(
+            self, children: Sequence[Layout], region: Region
+        ) -> Iterable[tuple[Layout, Region]]:
+            for child in children:
+                yield child, Region(region.x - 2, region.y, 10, region.height)
+
+    offset_layout = Layout(name="offset_root")
+    offset_layout.split(
+        Layout(Text("A中文测试B"), name="shifted"),
+        splitter=_OffsetSplitter(),
+    )
+    o_console = _make_console(6)
+    o_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            o_console.render(offset_layout, o_console.options.update_dimensions(6, 2))
+        )
+    ]
+    assert o_lines == [" 文测 ", "      "]
+    assert [cell_len(line) for line in o_lines] == [6, 6]
+    _assert_no_dangling_marks(o_lines)
+
+    # 4. refresh_screen handles completely-clipped and partially-clipped leaves safely
+    screen_console = Console(
+        file=io.StringIO(),
+        width=30,
+        height=5,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    with screen_console.capture():
+        screen_console.print(layout)
+    with screen_console.screen():
+        with screen_console.capture() as empty_capture:
+            layout.refresh_screen(screen_console, "extra")
+        assert empty_capture.get() == ""
+        with screen_console.capture() as clipped_capture:
+            layout.refresh_screen(screen_console, "right")
+        refreshed = clipped_capture.get()
+        assert "\x1b[1;21H" in refreshed
+        assert len(layout.map[layout["right"]].render) == 5
+        assert all(
+            sum(seg.cell_length for seg in line) == 10
+            for line in layout.map[layout["right"]].render
+        )

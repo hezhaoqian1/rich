@@ -30,6 +30,15 @@ RegionMap = dict["Layout", Region]
 RenderMap = dict["Layout", LayoutRender]
 
 
+def _intersect_region(a: Region, b: Region) -> Region:
+    """Return the intersection of two regions."""
+    x = max(a.x, b.x)
+    y = max(a.y, b.y)
+    width = max(0, min(a.x + a.width, b.x + b.width) - x)
+    height = max(0, min(a.y + a.height, b.y + b.height) - y)
+    return Region(x, y, width, height)
+
+
 class LayoutError(Exception):
     """Layout related error."""
 
@@ -326,32 +335,49 @@ class Layout:
             layout = self[layout_name]
             region, _lines = self._render_map[layout]
             x, y, width, height = region
-            lines = console.render_lines(
-                layout, console.options.update_dimensions(width, height)
-            )
+            if width <= 0 or height <= 0:
+                lines: list[list[Segment]] = []
+            else:
+                lines = console.render_lines(
+                    layout, console.options.update_dimensions(width, height)
+                )
             self._render_map[layout] = LayoutRender(region, lines)
             console.update_screen_lines(lines, x, y)
 
-    def _make_region_map(self, width: int, height: int) -> RegionMap:
-        """Create a dict that maps layout on to Region."""
-        stack: list[tuple[Layout, Region]] = [(self, Region(0, 0, width, height))]
+    def _make_clipped_region_map(
+        self, width: int, height: int
+    ) -> dict["Layout", tuple[Region, Region]]:
+        """Create a dict that maps each layout to its (region, clipped_region)."""
+        root_region = Region(0, 0, width, height)
+        root_clip = Region(0, 0, max(0, width), max(0, height))
+        stack: list[tuple[Layout, Region, Region]] = [(self, root_region, root_clip)]
         push = stack.append
         pop = stack.pop
-        layout_regions: list[tuple[Layout, Region]] = []
+        layout_regions: list[tuple[Layout, Region, Region]] = []
         append_layout_region = layout_regions.append
+        intersect = _intersect_region
         while stack:
-            append_layout_region(pop())
-            layout, region = layout_regions[-1]
+            layout, region, clip = pop()
+            append_layout_region((layout, region, clip))
             children = layout.children
             if children:
-                for child_and_region in layout.splitter.divide(children, region):
-                    push(child_and_region)
+                for child, child_region in layout.splitter.divide(children, region):
+                    push((child, child_region, intersect(clip, child_region)))
 
-        region_map = {
-            layout: region
-            for layout, region in sorted(layout_regions, key=itemgetter(1))
+        return {
+            layout: (region, clip)
+            for layout, region, clip in sorted(layout_regions, key=itemgetter(2))
         }
-        return region_map
+
+    def _make_region_map(self, width: int, height: int) -> RegionMap:
+        """Create a dict that maps layout on to Region."""
+        return {
+            layout: region
+            for layout, (region, _clip) in sorted(
+                self._make_clipped_region_map(width, height).items(),
+                key=lambda item: item[1][0],
+            )
+        }
 
     def render(self, console: Console, options: ConsoleOptions) -> RenderMap:
         """Render the sub_layouts.
@@ -365,21 +391,43 @@ class Layout:
         """
         render_width = options.max_width
         render_height = options.height or console.height
-        region_map = self._make_region_map(render_width, render_height)
-        layout_regions = [
-            (layout, region)
-            for layout, region in region_map.items()
-            if not layout.children
-        ]
+        clipped_map = self._make_clipped_region_map(render_width, render_height)
         render_map: dict["Layout", "LayoutRender"] = {}
         render_lines = console.render_lines
         update_dimensions = options.update_dimensions
+        adjust_line_length = Segment.adjust_line_length
+        divide_segments = Segment.divide
 
-        for layout, region in layout_regions:
+        for layout, (region, clip) in clipped_map.items():
+            if layout.children:
+                continue
+            if clip.width <= 0 or clip.height <= 0:
+                render_map[layout] = LayoutRender(clip, [])
+                continue
             lines = render_lines(
                 layout.renderable, update_dimensions(region.width, region.height)
             )
-            render_map[layout] = LayoutRender(region, lines)
+            if clip == region:
+                render_map[layout] = LayoutRender(region, lines)
+                continue
+            top_crop = clip.y - region.y
+            lines = lines[top_crop : top_crop + clip.height]
+            left_crop = clip.x - region.x
+            if left_crop > 0:
+                right_cut = left_crop + clip.width
+                clipped_lines: list[list[Segment]] = []
+                for line in lines:
+                    parts = list(divide_segments(line, (left_crop, right_cut)))
+                    sliced = parts[1] if len(parts) > 1 else []
+                    clipped_lines.append(
+                        adjust_line_length(sliced, clip.width, pad=True)
+                    )
+                lines = clipped_lines
+            elif clip.width != region.width:
+                lines = [
+                    adjust_line_length(line, clip.width, pad=True) for line in lines
+                ]
+            render_map[layout] = LayoutRender(clip, lines)
         return render_map
 
     def __rich_console__(
