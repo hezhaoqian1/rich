@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import io
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from typing import cast
 
 import pytest
 
 import rich.cells as rich_cells
+import rich.control as rich_control
 import rich.text as rich_text
 from rich import box
 from rich._unicode_data import _resolve_version as _resolve_unicode_version
@@ -19,6 +20,7 @@ from rich.align import AlignMethod
 from rich.cells import cell_len, split_graphemes
 from rich.console import Console, ConsoleOptions, JustifyMethod, OverflowMethod
 from rich.containers import Lines
+from rich.control import _CONTROL_STRIP_TRANSLATE, strip_control_codes
 from rich.highlighter import ISO8601Highlighter, NullHighlighter, ReprHighlighter
 from rich.measure import Measurement
 from rich.panel import Panel
@@ -3061,7 +3063,9 @@ def test_text_wrap_skips_redundant_truncate_for_left_center_right_justify(
     """Text.wrap skips the redundant second line.truncate() for left/center/right justify on exact Text."""
     console = _make_themed_console(width=12)
     truncate_calls = 0
+    resolved_calls = 0
     real_truncate = Text.truncate
+    real_truncate_resolved = Text._truncate_resolved
 
     def _counting_truncate(
         self: Text,
@@ -3074,7 +3078,19 @@ def test_text_wrap_skips_redundant_truncate_for_left_center_right_justify(
         truncate_calls += 1
         real_truncate(self, max_width, overflow=overflow, pad=pad)
 
+    def _counting_truncate_resolved(
+        self: Text,
+        max_width: int,
+        overflow: OverflowMethod | None,
+        pad: bool,
+        resolved_version: str | None,
+    ) -> str | None:
+        nonlocal resolved_calls
+        resolved_calls += 1
+        return real_truncate_resolved(self, max_width, overflow, pad, resolved_version)
+
     monkeypatch.setattr(Text, "truncate", _counting_truncate)
+    monkeypatch.setattr(Text, "_truncate_resolved", _counting_truncate_resolved)
 
     all_justifies: tuple[JustifyMethod, ...] = (
         "left",
@@ -3085,17 +3101,25 @@ def test_text_wrap_skips_redundant_truncate_for_left_center_right_justify(
     )
     for justify in all_justifies:
         truncate_calls = 0
+        resolved_calls = 0
         Text("第一行\n第二行", style="cyan").wrap(console, 10, justify=justify)
         # Exactly 1 truncate per line (never 2!)
-        assert truncate_calls == 2
+        assert resolved_calls == 2
+        if justify in ("left", "center", "right"):
+            assert truncate_calls == 2
+        else:
+            assert truncate_calls == 0
 
     # Text subclass still runs the trailing truncate loop in Text.wrap (4 calls for 2 lines)
     truncate_calls = 0
+    resolved_calls = 0
     _ForcedSlowText("line1\nline2").wrap(console, 10, justify="left")
     assert truncate_calls == 4
+    assert resolved_calls == 4
 
     # Parity across edge inputs, widths, justifies, and overflows
     monkeypatch.setattr(Text, "truncate", real_truncate)
+    monkeypatch.setattr(Text, "_truncate_resolved", real_truncate_resolved)
     samples = (
         "hello world",
         "你好世界测试",
@@ -3181,3 +3205,516 @@ def test_text_theme_get_fast_path_parity_and_subclass_get_style() -> None:
     segs = list(text.__rich_console__(sub_console, sub_console.options))
     assert "magic" in seen_styles
     assert segs == [Segment("你好", Style(color="magenta", bold=True))]
+
+
+def _snapshot_lines(lines: Lines) -> list[
+    tuple[
+        type[Text],
+        str,
+        int,
+        list[Span],
+        StyleType,
+        JustifyMethod | None,
+        OverflowMethod | None,
+        bool | None,
+        str,
+        int | None,
+    ]
+]:
+    return [
+        (
+            type(line),
+            line.plain,
+            len(line),
+            list(line.spans),
+            line.style,
+            line.justify,
+            line.overflow,
+            line.no_wrap,
+            line.end,
+            line.tab_size,
+        )
+        for line in lines
+    ]
+
+
+def test_strip_control_codes_fast_regex_parity_and_identity() -> None:
+    """strip_control_codes preserves exact parity, returns clean non-ASCII str by identity, and respects subclasses/tables."""
+    clean_samples = (
+        "",
+        "hello world",
+        "ascii\twith\nnewlines",
+        "a\x00b\x1b[31mhi\x1b[0m",
+        "".join(["简", "体", "中", "文", "测", "试"]),
+        "".join(["日", "本", "語", "\n", "テ", "キ", "ス", "ト", "\t", "OK"]),
+        "".join(["🚀", "🔥", "❤", "\ufe0f", "\u200d", "🔥", "🇨🇳"]),
+    )
+    for sample in clean_samples:
+        result = strip_control_codes(sample)
+        assert result == sample.translate(_CONTROL_STRIP_TRANSLATE)
+        assert result is sample
+
+    dirty_samples = (
+        "\x07",
+        "\x08",
+        "\x0b",
+        "\x0c",
+        "\r",
+        "\x07\x08\x0b\x0c\r",
+        "foo\rbar\nbaz\tqux",
+        "简体\x07中文\x08测试\x0b日本語\x0c🚀\r\n结束",
+        "🚀\r\n👩\u200d🔧\x07\t\n",
+    )
+    for sample in dirty_samples:
+        assert strip_control_codes(sample) == sample.translate(_CONTROL_STRIP_TRANSLATE)
+
+    # Custom str subclass must NOT bypass translate()
+    translate_calls = 0
+
+    class _TrackedStr(str):
+        def translate(self, table: Mapping[int, int | str | None]) -> str:
+            nonlocal translate_calls
+            translate_calls += 1
+            return super().translate(table)
+
+    for raw in ("hello", "简体中文", "🚀\r"):
+        translate_calls = 0
+        sub = _TrackedStr(raw)
+        assert strip_control_codes(sub) == raw.translate(_CONTROL_STRIP_TRANSLATE)
+        assert translate_calls == 1
+
+    # Custom _translate_table must NOT bypass translate()
+    custom_table: dict[int, None] = {ord("a"): None, ord("中"): None}
+    assert strip_control_codes("abc中文", custom_table) == "bc文"
+    assert strip_control_codes("hello", {ord("l"): None}) == "heo"
+
+
+def test_text_split_and_divide_differential_parity_and_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text.split & Text.divide match _ForcedSlowText across all flags, spans, overlaps, CJK/emoji, and mutated control codes."""
+    samples_and_seps: tuple[tuple[str, str], ...] = (
+        ("", "\n"),
+        ("\n", "\n"),
+        ("\n\n", "\n"),
+        ("a\n", "\n"),
+        ("\na", "\n"),
+        ("a\nb\n", "\n"),
+        ("a\nb", "\n"),
+        ("aaa", "aa"),
+        ("aaaa", "aa"),
+        ("aaaaa", "aa"),
+        ("baaa", "aa"),
+        ("简体中文\n日本語\n🚀👩\u200d🔧\n", "\n"),
+        ("中文--测试--🚀--", "--"),
+        ("a\tb\tc\t", "\t"),
+    )
+    flags = ((False, False), (False, True), (True, False), (True, True))
+
+    for plain, sep in samples_and_seps:
+        span_variants: list[list[Span]] = [[]]
+        if plain:
+            span_variants.extend(
+                [
+                    [Span(0, len(plain), "bold")],
+                    [
+                        Span(0, max(1, len(plain) // 2), "red"),
+                        Span(max(0, len(plain) // 2 - 1), len(plain), "cyan"),
+                    ],
+                    [Span(-2, len(plain) + 5, "magenta"), Span(1, 1, "yellow")],
+                ]
+            )
+        for spans in span_variants:
+            for include_separator, allow_blank in flags:
+                fast = Text(
+                    plain,
+                    style="green",
+                    justify="right",
+                    overflow="ellipsis",
+                    no_wrap=True,
+                    end="",
+                    tab_size=4,
+                    spans=list(spans),
+                )
+                slow = _ForcedSlowText(
+                    plain,
+                    style="green",
+                    justify="right",
+                    overflow="ellipsis",
+                    no_wrap=True,
+                    end="",
+                    tab_size=4,
+                    spans=list(spans),
+                )
+                fast_lines = fast.split(
+                    sep, include_separator=include_separator, allow_blank=allow_blank
+                )
+                slow_lines = slow.split(
+                    sep, include_separator=include_separator, allow_blank=allow_blank
+                )
+                assert _snapshot_lines(fast_lines) == _snapshot_lines(slow_lines)
+
+    # Mutated _text containing raw control codes (including separator="\r")
+    for raw_mutated, sep in (
+        ("中\r文\n🚀\x07测试\n", "\n"),
+        ("a\rb\rc", "\r"),
+        ("a\r\nb\r\n", "\r\n"),
+    ):
+        for spans in ([], [Span(0, len(raw_mutated), "bold")]):
+            for include_separator, allow_blank in flags:
+                fast = Text("", style="cyan", justify="center", overflow="crop")
+                fast._text = [raw_mutated]
+                fast._length = len(raw_mutated)
+                fast._spans = list(spans)
+                slow = _ForcedSlowText(
+                    "", style="cyan", justify="center", overflow="crop"
+                )
+                slow._text = [raw_mutated]
+                slow._length = len(raw_mutated)
+                slow._spans = list(spans)
+                assert _snapshot_lines(
+                    fast.split(
+                        sep,
+                        include_separator=include_separator,
+                        allow_blank=allow_blank,
+                    )
+                ) == _snapshot_lines(
+                    slow.split(
+                        sep,
+                        include_separator=include_separator,
+                        allow_blank=allow_blank,
+                    )
+                )
+
+    # Text.divide differential parity: empty, monotonic, empty-line, non-monotonic, OOB, mutated _text
+    divide_cases: tuple[tuple[str, list[int]], ...] = (
+        ("中文🚀ab", []),
+        ("中文🚀ab", [2, 3]),
+        ("中文🚀ab", [0, 2, 2, 5]),
+        ("中文🚀ab", [4, 1]),
+        ("中文🚀ab", [-1, 2, 20]),
+        ("", []),
+        ("", [0, 0]),
+    )
+    for plain, offsets in divide_cases:
+        for spans in (
+            [],
+            [Span(0, len(plain), "bold"), Span(-1, len(plain) + 2, "red")],
+        ):
+            fast = Text(
+                plain,
+                style="blue",
+                justify="left",
+                overflow="fold",
+                no_wrap=True,
+                end="",
+                tab_size=4,
+                spans=list(spans),
+            )
+            slow = _ForcedSlowText(
+                plain,
+                style="blue",
+                justify="left",
+                overflow="fold",
+                no_wrap=True,
+                end="",
+                tab_size=4,
+                spans=list(spans),
+            )
+            assert _snapshot_lines(fast.divide(offsets)) == _snapshot_lines(
+                slow.divide(offsets)
+            )
+
+    # Spanless exact Text.split bypasses divide() while a subclass overriding divide() still calls it
+    divide_calls = 0
+    real_divide = Text.divide
+
+    def _counting_divide(self: Text, offsets: Iterable[int]) -> Lines:
+        nonlocal divide_calls
+        divide_calls += 1
+        return real_divide(self, offsets)
+
+    monkeypatch.setattr(Text, "divide", _counting_divide)
+    split_res = Text("第一行\n第二行\n第三行", style="red").split("\n")
+    assert [line.plain for line in split_res] == ["第一行", "第二行", "第三行"]
+    assert divide_calls == 0
+
+    subclass_divide_calls = 0
+
+    class _CustomDivideText(Text):
+        def divide(self, offsets: Iterable[int]) -> Lines:
+            nonlocal subclass_divide_calls
+            subclass_divide_calls += 1
+            return super().divide(offsets)
+
+    sub_res = _CustomDivideText("第一行\n第二行", style="red").split("\n")
+    assert [line.plain for line in sub_res] == ["第一行", "第二行"]
+    assert subclass_divide_calls == 1
+
+
+def test_text_rstrip_end_parity() -> None:
+    """Text.rstrip_end matches regex r'\\s+$' semantics across ASCII, CJK, fullwidth space, newlines, empty, and negative sizes."""
+    ref_re = re.compile(r"\s+$")
+    samples = (
+        "",
+        "abc",
+        "abc   ",
+        "   ",
+        "中文🚀",
+        "中文\u3000\u3000",
+        "中文 \t\u3000 ",
+        "abc\n",
+        "abc  \n",
+        "\n",
+        "a \n\n",
+        "a b c",
+    )
+    sizes = (-5, -1, 0, 1, 2, 3, 5, 10, 20)
+    for sample in samples:
+        for size in sizes:
+            spans = [Span(0, len(sample), "bold")] if sample else []
+            actual = Text(sample, spans=list(spans))
+            expected = Text(sample, spans=list(spans))
+
+            actual.rstrip_end(size)
+
+            # Reference pre-optimization logic
+            text_length = len(expected)
+            if text_length > size:
+                excess = text_length - size
+                m = ref_re.search(expected.plain)
+                if m is not None:
+                    expected.right_crop(min(len(m.group(0)), excess))
+
+            assert actual.plain == expected.plain
+            assert len(actual) == len(expected) == len(actual.plain)
+            assert actual.spans == expected.spans
+
+
+def test_text_pad_left_and_pad_right_parity_and_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text.pad_left and Text.pad_right preserve exact parity for ASCII, CJK, control chars, and spans, skipping strip_control_codes for printable ASCII."""
+    chars = (" ", "*", "中", "\r", "\x07")
+    counts = (-2, 0, 1, 3, 5)
+    for sample in ("", "abc", "中文🚀"):
+        spans = [Span(0, 1, "bold"), Span(0, len(sample), "cyan")] if sample else []
+        for char in chars:
+            for count in counts:
+                for method_name in ("pad_left", "pad_right"):
+                    fast = Text(sample, spans=list(spans))
+                    slow = _ForcedSlowText(sample, spans=list(spans))
+                    getattr(fast, method_name)(count, char)
+                    getattr(slow, method_name)(count, char)
+                    assert fast.plain == slow.plain
+                    assert len(fast) == len(slow) == len(fast.plain)
+                    assert fast.spans == slow.spans
+
+    # Verify printable ASCII pad_left/pad_right on exact Text skips strip_control_codes
+    strip_calls = 0
+    real_strip = rich_control.strip_control_codes
+
+    def _counting_strip(
+        text: str, _translate_table: dict[int, None] = _CONTROL_STRIP_TRANSLATE
+    ) -> str:
+        nonlocal strip_calls
+        strip_calls += 1
+        return real_strip(text, _translate_table)
+
+    monkeypatch.setattr(rich_text, "strip_control_codes", _counting_strip)
+    t = Text("中文🚀", spans=[Span(0, 2, "bold")])
+    strip_calls = 0
+    t.pad_left(3, " ")
+    t.pad_right(2, "*")
+    assert strip_calls == 0
+    assert t.plain == "   中文🚀**"
+    assert len(t) == len(t.plain)
+    assert t.spans == [Span(3, 5, "bold")]
+
+
+def test_text_truncate_and_wrap_fast_paths_and_unicode_versions_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text.truncate and Text.wrap match _ForcedSlowText across all 21 UNICODE_VERSIONS, width=1 wide char, 10 CJK+space, and lazy version resolution."""
+    console = _make_themed_console(width=20)
+    all_overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+    all_justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+
+    # 1. Edge cases: width=1 wide char "中", 10 CJK + trailing space at width=20, spans, pad
+    edge_cases: tuple[tuple[str, tuple[int, ...]], ...] = (
+        ("中", (0, 1, 2, 3)),
+        ("一二三四五六七八九十 ", (18, 19, 20, 21, 22)),
+        ("一二三四五六七八九十", (19, 20, 21)),
+        ("一二三四五六七八九  ", (19, 20, 21)),
+        ("hello world  ", (0, 1, 5, 11, 13, 25)),
+        ("cafe\u0301 🚀\n第二行 中文  ", (1, 4, 8, 20)),
+        ("a\tb\t中文", (4, 10, 20)),
+    )
+    for sample, widths in edge_cases:
+        spans = (
+            [Span(0, len(sample), "bold"), Span(-1, len(sample) + 2, "red")]
+            if sample
+            else []
+        )
+        for width in widths:
+            for overflow in all_overflows:
+                for pad in (False, True):
+                    fast = Text(sample, spans=list(spans))
+                    slow = _ForcedSlowText(sample, spans=list(spans))
+                    fast.truncate(width, overflow=overflow, pad=pad)
+                    slow.truncate(width, overflow=overflow, pad=pad)
+                    assert fast.plain == slow.plain
+                    assert len(fast) == len(slow) == len(fast.plain)
+                    assert fast.spans == slow.spans
+                for justify in all_justifies:
+                    for no_wrap in (False, True):
+                        fast_wrap = Text(sample, style="cyan", spans=list(spans)).wrap(
+                            console,
+                            width,
+                            justify=justify,
+                            overflow=overflow,
+                            no_wrap=no_wrap,
+                        )
+                        slow_wrap = _ForcedSlowText(
+                            sample, style="cyan", spans=list(spans)
+                        ).wrap(
+                            console,
+                            width,
+                            justify=justify,
+                            overflow=overflow,
+                            no_wrap=no_wrap,
+                        )
+                        assert _snapshot_lines(fast_wrap) == _snapshot_lines(slow_wrap)
+
+    # 2. All 21 UNICODE_VERSIONS parity for truncate & wrap
+    version_samples = (
+        "中",
+        "🚀",
+        "☝\U0001f3fd",
+        "☀\ufe0f",
+        "🇨🇳",
+        "\u200d🔥",
+        "一二三四五六七八九十 ",
+    )
+    for version in UNICODE_VERSIONS:
+        monkeypatch.setenv("UNICODE_VERSION", version)
+        for sample in version_samples:
+            for width in (1, 2, 20):
+                for overflow in all_overflows:
+                    for pad in (False, True):
+                        fast = Text(sample, spans=[Span(0, len(sample), "green")])
+                        slow = _ForcedSlowText(
+                            sample, spans=[Span(0, len(sample), "green")]
+                        )
+                        fast.truncate(width, overflow=overflow, pad=pad)
+                        slow.truncate(width, overflow=overflow, pad=pad)
+                        assert fast.plain == slow.plain
+                        assert fast.spans == slow.spans
+                    fast_lines = Text(sample).wrap(console, width, overflow=overflow)
+                    slow_lines = _ForcedSlowText(sample).wrap(
+                        console, width, overflow=overflow
+                    )
+                    assert _snapshot_lines(fast_lines) == _snapshot_lines(slow_lines)
+
+    # 3. Verify fast guards: len(plain) * 2 <= width skips cell_len & _resolve_unicode_version,
+    #    and Text.wrap resolves UNICODE_VERSION lazily (0 on ASCII, <=1 on multi-line CJK).
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    cell_len_calls = 0
+    text_resolve_calls = 0
+    cells_resolve_calls = 0
+    real_cell_len = cell_len
+    real_resolve = _resolve_unicode_version
+
+    def _counting_cell_len(text: str, unicode_version: str = "auto") -> int:
+        nonlocal cell_len_calls
+        cell_len_calls += 1
+        return real_cell_len(text, unicode_version)
+
+    def _counting_text_resolve(version: str = "auto") -> str:
+        nonlocal text_resolve_calls
+        text_resolve_calls += 1
+        return real_resolve(version)
+
+    def _counting_cells_resolve(version: str = "auto") -> str:
+        nonlocal cells_resolve_calls
+        cells_resolve_calls += 1
+        return real_resolve(version)
+
+    monkeypatch.setattr(rich_text, "cell_len", _counting_cell_len)
+    monkeypatch.setattr(rich_text, "_resolve_unicode_version", _counting_text_resolve)
+    monkeypatch.setattr(rich_cells, "_resolve_unicode_version", _counting_cells_resolve)
+
+    # truncate(not pad) with len(plain) * 2 <= max_width skips cell_len & version resolution
+    cell_len_calls = 0
+    text_resolve_calls = 0
+    cells_resolve_calls = 0
+    t_short = Text("中文🚀")
+    t_short.truncate(6, overflow="ellipsis", pad=False)
+    assert t_short.plain == "中文🚀"
+    assert cell_len_calls == 0
+    assert text_resolve_calls == 0
+    assert cells_resolve_calls == 0
+
+    # truncate on non-ASCII that actually truncates resolves version once (for both cell_len & set_cell_size)
+    cell_len_calls = 0
+    text_resolve_calls = 0
+    cells_resolve_calls = 0
+    t_trunc = Text("简体中文测试")
+    t_trunc.truncate(5, overflow="ellipsis", pad=False)
+    assert t_trunc.plain == "简体…"
+    assert text_resolve_calls == 1
+    assert cells_resolve_calls == 0
+
+    # wrap on pure printable ASCII resolves version 0 times and skips cell_len
+    cell_len_calls = 0
+    text_resolve_calls = 0
+    cells_resolve_calls = 0
+    ascii_wrapped = Text("hello world\nshort\nthis is a longer ascii line").wrap(
+        console, 10, overflow="fold"
+    )
+    assert [line.plain for line in ascii_wrapped] == [
+        "hello ",
+        "world",
+        "short",
+        "this is a ",
+        "longer ",
+        "ascii line",
+    ]
+    assert text_resolve_calls == 0
+    assert cells_resolve_calls == 0
+    assert cell_len_calls == 0
+
+    # wrap on multi-line CJK resolves version at most once across all lines (both wrap and no_wrap)
+    cjk_doc = "第一行简体中文很长需要换行测试\n第二行日本語テスト\n第三行🚀"
+    text_resolve_calls = 0
+    Text(cjk_doc).wrap(console, 10, overflow="fold")
+    assert text_resolve_calls == 1
+
+    text_resolve_calls = 0
+    cells_resolve_calls = 0
+    Text(cjk_doc).wrap(console, 10, overflow="ellipsis", no_wrap=True)
+    assert text_resolve_calls == 1
+    assert cells_resolve_calls == 0
+
+    # wrap on short CJK lines (len(plain) * 2 <= width) resolves version 0 times and calls cell_len 0 times
+    cell_len_calls = 0
+    text_resolve_calls = 0
+    cells_resolve_calls = 0
+    Text("中文\n日本語\n🚀").wrap(console, 10, overflow="fold")
+    assert text_resolve_calls == 0
+    assert cells_resolve_calls == 0
+    assert cell_len_calls == 0
+
+    # wrap reusing freshly split line still clamps invalid spans without mutating source Text._spans
+    orig_spans = [Span(-2, 10, "bold"), Span(2, 2, "red"), Span(3, 1, "cyan")]
+    src = Text("中文", spans=list(orig_spans))
+    wrapped = src.wrap(console, 10, overflow="fold")
+    assert len(wrapped) == 1
+    assert wrapped[0].spans == [Span(0, 2, "bold")]
+    assert src.spans == orig_spans

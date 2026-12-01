@@ -17,7 +17,7 @@ from .cells import (
     split_graphemes,
 )
 from .containers import Lines
-from .control import strip_control_codes
+from .control import _CONTROL_STRIP_RE, strip_control_codes
 from .emoji import EmojiVariant
 from .errors import StyleSyntaxError
 from .jupyter import JupyterMixin
@@ -30,9 +30,6 @@ if TYPE_CHECKING:  # pragma: no cover
 
 DEFAULT_JUSTIFY: "JustifyMethod" = "default"
 DEFAULT_OVERFLOW: "OverflowMethod" = "fold"
-
-
-_re_whitespace = re.compile(r"\s+$")
 
 _LAYOUT_CONTROL_CHARS = frozenset("\n\t\r\x07\x08\x0b\x0c")
 _CONTROL_CHARS_RE = re.compile(r"[\n\t\r\x07\x08\x0b\x0c]+")
@@ -437,6 +434,53 @@ def _render_spans(
     if end:
         append(_Segment(end))
     return segments
+
+
+def _make_divided_lines(
+    text: str,
+    chunks: list[str],
+    style: StyleType,
+    justify: "JustifyMethod | None",
+    overflow: "OverflowMethod | None",
+    *,
+    _text_is_clean: bool = False,
+) -> Lines:
+    """Create ``Lines`` of ``Text`` chunks without per-chunk control-code scans."""
+    if _text_is_clean or (
+        type(text) is str
+        and (
+            (text.isascii() and text.isprintable())
+            or _CONTROL_STRIP_RE.search(text) is None
+        )
+    ):
+        _new_text = Text.__new__
+        _Text = Text
+        lines_list: list[Text] = []
+        append = lines_list.append
+        for chunk in chunks:
+            line = _new_text(_Text)
+            line._text = [chunk]
+            line.style = style
+            line.justify = justify
+            line.overflow = overflow
+            line.no_wrap = None
+            line.end = "\n"
+            line.tab_size = None
+            line._spans = []
+            line._length = len(chunk)
+            append(line)
+        result = Lines.__new__(Lines)
+        result._lines = lines_list
+        return result
+    return Lines(
+        Text(
+            chunk,
+            style=style,
+            justify=justify,
+            overflow=overflow,
+        )
+        for chunk in chunks
+    )
 
 
 class Text(JupyterMixin):
@@ -1078,11 +1122,10 @@ class Text(JupyterMixin):
         """
         text_length = len(self)
         if text_length > size:
-            excess = text_length - size
-            whitespace_match = _re_whitespace.search(self.plain)
-            if whitespace_match is not None:
-                whitespace_count = len(whitespace_match.group(0))
-                self.right_crop(min(whitespace_count, excess))
+            plain = self.plain
+            if plain and plain[-1].isspace():
+                whitespace_count = len(plain) - len(plain.rstrip())
+                self.right_crop(min(whitespace_count, text_length - size))
 
     def set_length(self, new_length: int) -> None:
         """Set new length of the text, clipping or padding is required."""
@@ -1456,6 +1499,49 @@ class Text(JupyterMixin):
         self._length = len(self.plain)
         self._spans[:] = result._spans
 
+    def _truncate_resolved(
+        self,
+        max_width: int,
+        overflow: "OverflowMethod | None",
+        pad: bool,
+        resolved_version: str | None,
+    ) -> str | None:
+        _overflow = overflow or self.overflow or DEFAULT_OVERFLOW
+        if _overflow != "ignore":
+            if max_width <= 0:
+                self.plain = ""
+                return resolved_version
+            plain = self.plain
+            if not pad and len(plain) * 2 <= max_width:
+                return resolved_version
+            if plain.isascii() and plain.isprintable():
+                length = len(plain)
+                if length > max_width:
+                    if _overflow == "ellipsis":
+                        self.plain = f"{plain[: max_width - 1]}…"
+                    else:
+                        self.plain = plain[:max_width]
+                elif pad and length < max_width:
+                    padded = f"{plain}{' ' * (max_width - length)}"
+                    self._text = [padded]
+                    self._length = len(padded)
+                return resolved_version
+            if resolved_version is None:
+                resolved_version = _resolve_unicode_version("auto")
+            length = cell_len(plain, resolved_version)
+            if length > max_width:
+                if _overflow == "ellipsis":
+                    self.plain = (
+                        set_cell_size(plain, max_width - 1, resolved_version) + "…"
+                    )
+                else:
+                    self.plain = set_cell_size(plain, max_width, resolved_version)
+            elif pad and length < max_width:
+                padded = f"{plain}{' ' * (max_width - length)}"
+                self._text = [padded]
+                self._length = len(padded)
+        return resolved_version
+
     def truncate(
         self,
         max_width: int,
@@ -1470,21 +1556,7 @@ class Text(JupyterMixin):
             overflow (str, optional): Overflow method: "crop", "fold", or "ellipsis". Defaults to None, to use self.overflow.
             pad (bool, optional): Pad with spaces if the length is less than max_width. Defaults to False.
         """
-        _overflow = overflow or self.overflow or DEFAULT_OVERFLOW
-        if _overflow != "ignore":
-            if max_width <= 0:
-                self.plain = ""
-                return
-            length = cell_len(self.plain)
-            if length > max_width:
-                if _overflow == "ellipsis":
-                    self.plain = set_cell_size(self.plain, max_width - 1) + "…"
-                else:
-                    self.plain = set_cell_size(self.plain, max_width)
-            if pad and length < max_width:
-                spaces = max_width - length
-                self._text = [f"{self.plain}{' ' * spaces}"]
-                self._length = len(self.plain)
+        self._truncate_resolved(max_width, overflow, pad, None)
 
     def _trim_spans(self) -> None:
         """Remove or modify any spans that are over the end of the text."""
@@ -1526,12 +1598,18 @@ class Text(JupyterMixin):
         """
         assert len(character) == 1, "Character must be a string of length 1"
         if count > 0:
-            self.plain = f"{character * count}{self.plain}"
-            _Span = Span
-            self._spans[:] = [
-                _Span(start + count, end + count, style)
-                for start, end, style in self._spans
-            ]
+            if type(self) is Text and character.isascii() and character.isprintable():
+                padded = f"{character * count}{self.plain}"
+                self._text = [padded]
+                self._length = len(padded)
+            else:
+                self.plain = f"{character * count}{self.plain}"
+            if self._spans:
+                _Span = Span
+                self._spans[:] = [
+                    _Span(start + count, end + count, style)
+                    for start, end, style in self._spans
+                ]
 
     def pad_right(self, count: int, character: str = " ") -> None:
         """Pad the right with a given character.
@@ -1542,7 +1620,12 @@ class Text(JupyterMixin):
         """
         assert len(character) == 1, "Character must be a string of length 1"
         if count > 0:
-            self.plain = f"{self.plain}{character * count}"
+            if type(self) is Text and character.isascii() and character.isprintable():
+                padded = f"{self.plain}{character * count}"
+                self._text = [padded]
+                self._length = len(padded)
+            else:
+                self.plain = f"{self.plain}{character * count}"
 
     def align(self, align: AlignMethod, width: int, character: str = " ") -> None:
         """Align text to a given width.
@@ -1713,20 +1796,50 @@ class Text(JupyterMixin):
         if separator not in text:
             return Lines([self.copy()])
 
-        if include_separator:
-            lines = self.divide(
-                match.end() for match in re.finditer(re.escape(separator), text)
+        if (
+            type(self) is Text
+            and not self._spans
+            and type(text) is str
+            and _CONTROL_STRIP_RE.search(text) is None
+        ):
+            parts = text.split(separator)
+            if include_separator:
+                chunks = [f"{part}{separator}" for part in parts[:-1]]
+                if allow_blank or not text.endswith(separator):
+                    chunks.append(parts[-1])
+            else:
+                chunks = parts
+                if not allow_blank and text.endswith(separator):
+                    chunks.pop()
+            return _make_divided_lines(
+                text,
+                chunks,
+                self.style,
+                self.justify,
+                self.overflow,
+                _text_is_clean=True,
             )
+
+        sep_len = len(separator)
+        find = text.find
+        offsets: list[int] = []
+        append_offset = offsets.append
+        if include_separator:
+            pos = find(separator)
+            while pos != -1:
+                pos += sep_len
+                append_offset(pos)
+                pos = find(separator, pos)
+            lines = self.divide(offsets)
         else:
-
-            def flatten_spans() -> Iterable[int]:
-                for match in re.finditer(re.escape(separator), text):
-                    start, end = match.span()
-                    yield start
-                    yield end
-
+            pos = find(separator)
+            while pos != -1:
+                append_offset(pos)
+                pos += sep_len
+                append_offset(pos)
+                pos = find(separator, pos)
             lines = Lines(
-                line for line in self.divide(flatten_spans()) if line.plain != separator
+                line for line in self.divide(offsets) if line.plain != separator
             )
 
         if not allow_blank and text.endswith(separator):
@@ -1773,16 +1886,25 @@ class Text(JupyterMixin):
         style = self.style
         justify = self.justify
         overflow = self.overflow
-        _Text = Text
-        new_lines = Lines(
-            _Text(
-                text[start:end],
-                style=style,
-                justify=justify,
-                overflow=overflow,
+        if type(self) is Text:
+            new_lines = _make_divided_lines(
+                text,
+                [text[start:end] for start, end in line_ranges],
+                style,
+                justify,
+                overflow,
             )
-            for start, end in line_ranges
-        )
+        else:
+            _Text = Text
+            new_lines = Lines(
+                _Text(
+                    text[start:end],
+                    style=style,
+                    justify=justify,
+                    overflow=overflow,
+                )
+                for start, end in line_ranges
+            )
         if not self._spans:
             return new_lines
 
@@ -1966,32 +2088,87 @@ class Text(JupyterMixin):
 
         no_wrap = pick_bool(no_wrap, self.no_wrap, False) or wrap_overflow == "ignore"
 
+        is_exact_text = type(self) is Text
+        resolved_version: str | None = None
+        fold = wrap_overflow == "fold"
         lines = Lines()
         for line in self.split(allow_blank=True):
-            if "\t" in line:
+            line_plain = line.plain
+            if "\t" in line_plain:
                 line.expand_tabs(tab_size)
+                line_plain = line.plain
             if no_wrap:
                 if wrap_overflow == "ignore":
                     lines.append(line)
                     continue
+                if is_exact_text and wrap_justify == "default":
+                    resolved_version = line._truncate_resolved(
+                        width, wrap_overflow, False, resolved_version
+                    )
+                    lines.append(line)
+                    continue
                 new_lines = Lines([line])
             else:
-                line_plain = line.plain
-                offsets = (
-                    []
-                    if width <= 0 or cell_len(line_plain) <= width
-                    else divide_line(line_plain, width, fold=wrap_overflow == "fold")
-                )
-                new_lines = line.divide(offsets)
-                for line in new_lines:
+                if width <= 0 or len(line_plain) * 2 <= width:
+                    offsets: list[int] = []
+                elif line_plain.isascii() and line_plain.isprintable():
+                    offsets = (
+                        []
+                        if len(line_plain) <= width
+                        else divide_line(line_plain, width, fold=fold)
+                    )
+                else:
+                    if resolved_version is None:
+                        resolved_version = _resolve_unicode_version("auto")
+                    offsets = (
+                        []
+                        if cell_len(line_plain, resolved_version) <= width
+                        else divide_line(line_plain, width, fold=fold)
+                    )
+                if is_exact_text and not offsets:
+                    if line._spans:
+                        text_length = line._length
+                        for start, end, _ in line._spans:
+                            if start < 0 or end > text_length or start >= end:
+                                _Span = Span
+                                clamped_spans: list[Span] = []
+                                append_span = clamped_spans.append
+                                for span_start, span_end, span_style in line._spans:
+                                    if span_start < 0:
+                                        span_start = 0
+                                    if span_end > text_length:
+                                        span_end = text_length
+                                    if span_start < span_end:
+                                        append_span(
+                                            _Span(span_start, span_end, span_style)
+                                        )
+                                line._spans = clamped_spans
+                                break
                     line.rstrip_end(width)
+                    if wrap_justify == "default":
+                        resolved_version = line._truncate_resolved(
+                            width, wrap_overflow, False, resolved_version
+                        )
+                        lines.append(line)
+                        continue
+                    new_lines = Lines([line])
+                else:
+                    new_lines = line.divide(offsets)
+                    for wrapped_line in new_lines:
+                        wrapped_line.rstrip_end(width)
             if wrap_justify != "default":
                 new_lines.justify(
                     console, width, justify=wrap_justify, overflow=wrap_overflow
                 )
-            if not (type(self) is Text and wrap_justify in ("left", "center", "right")):
-                for line in new_lines:
-                    line.truncate(width, overflow=wrap_overflow)
+            if not (is_exact_text and wrap_justify in ("left", "center", "right")):
+                if is_exact_text:
+                    for wrapped_line in new_lines:
+                        resolved_version = wrapped_line._truncate_resolved(
+                            width, wrap_overflow, False, resolved_version
+                        )
+                else:
+                    for wrapped_line in new_lines:
+                        wrapped_line.truncate(width, overflow=wrap_overflow)
             lines.extend(new_lines)
         return lines
 

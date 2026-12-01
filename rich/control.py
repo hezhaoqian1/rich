@@ -1,3 +1,4 @@
+import re
 import time
 from typing import TYPE_CHECKING, Callable, Final, Iterable
 
@@ -16,6 +17,7 @@ STRIP_CONTROL_CODES: Final = [
 _CONTROL_STRIP_TRANSLATE: Final = {
     _codepoint: None for _codepoint in STRIP_CONTROL_CODES
 }
+_CONTROL_STRIP_RE: Final = re.compile(r"[\x07\x08\x0b-\x0d]")
 
 CONTROL_ESCAPE: Final = {
     7: "\\a",
@@ -192,8 +194,10 @@ def strip_control_codes(
     if (
         _translate_table is _CONTROL_STRIP_TRANSLATE
         and type(text) is str
-        and text.isascii()
-        and text.isprintable()
+        and (
+            (text.isascii() and text.isprintable())
+            or _CONTROL_STRIP_RE.search(text) is None
+        )
     ):
         return text
     return text.translate(_translate_table)
