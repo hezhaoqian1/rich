@@ -1264,3 +1264,242 @@ def test_large_json_with_quoted_emoji_skips_split_graphemes(
         unquoted.plain[s.start : s.end] == "1" and s.style == "json.number"
         for s in unquoted.spans
     )
+
+
+@pytest.mark.parametrize(
+    "sample, expected_spans",
+    [
+        (
+            repr("D:\\项目\\"),
+            [Span(0, 10, "repr.str")],
+        ),
+        (
+            repr({"dir": "D:\\项目\\", "file": "配置.yaml"}),
+            [
+                Span(0, 1, "repr.brace"),
+                Span(37, 38, "repr.brace"),
+                Span(1, 6, "repr.str"),
+                Span(8, 18, "repr.str"),
+                Span(20, 26, "repr.str"),
+                Span(28, 37, "repr.str"),
+            ],
+        ),
+        (
+            r'dir="D:\\项目\\" status="正常"',
+            [
+                Span(0, 3, "repr.attrib_name"),
+                Span(4, 6, "repr.attrib_value"),
+                Span(15, 21, "repr.attrib_name"),
+                Span(22, 26, "repr.attrib_value"),
+                Span(4, 14, "repr.str"),
+                Span(22, 26, "repr.str"),
+            ],
+        ),
+        (
+            r"'''D:\\项目\\'''",
+            [Span(0, 14, "repr.str")],
+        ),
+        (
+            r'"""中文\\\\"""',
+            [Span(0, 12, "repr.str")],
+        ),
+        (
+            "'''a''b'''",
+            [Span(0, 10, "repr.str")],
+        ),
+        (
+            "'''a''''",
+            [Span(0, 7, "repr.str")],
+        ),
+        (
+            r"'''a\'b'''",
+            [Span(0, 10, "repr.str")],
+        ),
+        (
+            r"'''a\'''",
+            [Span(0, 2, "repr.str"), Span(2, 7, "repr.str")],
+        ),
+        (
+            r"b'D:\\'",
+            [Span(0, 7, "repr.str")],
+        ),
+        (
+            r'b"D:\\"',
+            [Span(0, 7, "repr.str")],
+        ),
+        (
+            r"b'''D:\\'''",
+            [Span(0, 11, "repr.str")],
+        ),
+        (
+            r'b"""D:\\"""',
+            [Span(0, 11, "repr.str")],
+        ),
+        (
+            r"\'foo'",
+            [],
+        ),
+        (
+            "it's no 'string'",
+            [Span(8, 16, "repr.str")],
+        ),
+        (
+            r"'D:\'",
+            [],
+        ),
+        (
+            r"'D:\\\'",
+            [],
+        ),
+        (
+            r"'D:\\\\'",
+            [Span(0, 8, "repr.str")],
+        ),
+    ],
+)
+def test_repr_highlighter_escaped_backslash_strings(
+    sample: str, expected_spans: list[Span]
+) -> None:
+    """ReprHighlighter handles strings ending in escaped backslashes without bleed or drop."""
+    text = ReprHighlighter()(sample)
+    assert text.spans == expected_spans
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "'" + "a" * 100_000 + "'",
+        '"' + "中" * 100_000 + '"',
+        "'" + "\\\\" * 25_000 + "'",
+        "'''" + "a" * 100_000 + "'''",
+        "'''" + "'a" * 5_000 + "'''",
+    ],
+)
+def test_repr_highlighter_large_string_stack_safe_and_fast(sample: str) -> None:
+    """Unrolled string regex handles 100 KB strings in linear time without SRE stack blowup."""
+    rh = ReprHighlighter()
+    t0 = time.perf_counter()
+    text = rh(sample)
+    elapsed = time.perf_counter() - t0
+
+    assert text.spans == [Span(0, len(sample), "repr.str")]
+    assert elapsed < 0.5, f"ReprHighlighter too slow on large string ({elapsed:.3f}s)"
+
+
+@pytest.mark.parametrize(
+    "sample, expected_spans",
+    [
+        (
+            "<foo>",
+            [
+                Span(0, 1, "repr.tag_start"),
+                Span(1, 4, "repr.tag_name"),
+                Span(4, 5, "repr.tag_end"),
+            ],
+        ),
+        (
+            "<foo: <bar: 23>>",
+            [
+                Span(0, 1, "repr.tag_start"),
+                Span(1, 5, "repr.tag_name"),
+                Span(5, 15, "repr.tag_contents"),
+                Span(15, 16, "repr.tag_end"),
+                Span(12, 14, "repr.number"),
+            ],
+        ),
+        (
+            "<a>b>",
+            [
+                Span(0, 1, "repr.tag_start"),
+                Span(1, 2, "repr.tag_name"),
+                Span(2, 4, "repr.tag_contents"),
+                Span(4, 5, "repr.tag_end"),
+            ],
+        ),
+        (
+            "<>",
+            [
+                Span(0, 1, "repr.tag_start"),
+                Span(1, 2, "repr.tag_end"),
+            ],
+        ),
+        (
+            "<1\ufe0f\u20e3>",
+            [
+                Span(0, 1, "repr.tag_start"),
+                Span(4, 5, "repr.tag_end"),
+            ],
+        ),
+        (
+            "foo.bar(1)",
+            [
+                Span(7, 8, "repr.brace"),
+                Span(9, 10, "repr.brace"),
+                Span(0, 7, "repr.call"),
+                Span(8, 9, "repr.number"),
+            ],
+        ),
+        (
+            "中文函数(参数)",
+            [
+                Span(4, 5, "repr.brace"),
+                Span(7, 8, "repr.brace"),
+                Span(0, 4, "repr.call"),
+            ],
+        ),
+        (
+            "(1, 2)",
+            [
+                Span(0, 1, "repr.brace"),
+                Span(5, 6, "repr.brace"),
+                Span(1, 2, "repr.number"),
+                Span(4, 5, "repr.number"),
+            ],
+        ),
+        (
+            "foo((bar))",
+            [
+                Span(3, 4, "repr.brace"),
+                Span(4, 5, "repr.brace"),
+                Span(8, 9, "repr.brace"),
+                Span(9, 10, "repr.brace"),
+                Span(0, 3, "repr.call"),
+            ],
+        ),
+        (
+            "...()",
+            [
+                Span(3, 4, "repr.brace"),
+                Span(4, 5, "repr.brace"),
+                Span(0, 3, "repr.call"),
+            ],
+        ),
+    ],
+)
+def test_repr_highlighter_tag_and_call_exact_spans(
+    sample: str, expected_spans: list[Span]
+) -> None:
+    """Non-backtracking tag and call patterns preserve exact match spans."""
+    text = ReprHighlighter()(sample)
+    assert text.spans == expected_spans
+    _assert_no_mid_grapheme_spans(text)
+
+
+@pytest.mark.parametrize(
+    "case_id, payload",
+    [
+        ("cjk_40k", "中" * 40_000),
+        ("hex_40k", "deadbeef" * 5_000),
+        ("tag_40k", "<" + "中" * 40_000),
+        ("unclosed_triple_5k", "'''" + "'a" * 5_000),
+    ],
+)
+def test_repr_highlighter_linear_time_no_redos(case_id: str, payload: str) -> None:
+    """ReprHighlighter tag, call, and string regexes scale linearly without quadratic ReDoS."""
+    rh = ReprHighlighter()
+    t0 = time.perf_counter()
+    text = rh(payload)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.5, f"{case_id} took {elapsed:.3f}s (expected < 0.5s)"
+    _assert_no_mid_grapheme_spans(text)
