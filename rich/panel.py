@@ -1,13 +1,17 @@
+from typing import TYPE_CHECKING
+
 from .align import AlignMethod
 from .box import ROUNDED, Box
 from .cells import cell_len, get_character_cell_size, split_text
-from .console import Console, ConsoleOptions, RenderableType, RenderResult
 from .jupyter import JupyterMixin
 from .measure import Measurement, measure_renderables
 from .padding import Padding, PaddingDimensions
 from .segment import Segment
 from .style import Style, StyleType
 from .text import Span, Text, TextType
+
+if TYPE_CHECKING:
+    from .console import Console, ConsoleOptions, RenderableType, RenderResult
 
 
 def _unpad_text(text: Text, plain: str) -> Text:
