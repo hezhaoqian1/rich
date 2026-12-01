@@ -140,7 +140,12 @@ class Rule(JupyterMixin):
         self, chars_len: int, width: int, characters: str | None = None
     ) -> Text:
         chars = self.characters if characters is None else characters
-        rule_text = Text(chars * ((width // chars_len) + 1), self.style, no_wrap=True)
+        rule_text = Text(
+            chars * ((width // chars_len) + 1),
+            self.style,
+            no_wrap=True,
+            end=self.end,
+        )
         rule_text.truncate(width)
         rule_text.plain = set_cell_size(rule_text.plain, width)
         return rule_text

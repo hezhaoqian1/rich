@@ -562,3 +562,71 @@ def test_rule_single_cell_characters_unchanged(
     ).rstrip("\n")
     assert line == expected
     assert cell_len(line) == width
+
+
+@pytest.mark.parametrize(
+    "width,expected",
+    [
+        (6, "＝＝＝"),
+        (7, "＝＝＝ "),
+    ],
+)
+def test_rule_untitled_wide_chars_honors_empty_end(width: int, expected: str) -> None:
+    """Untitled Rule with wide characters honors end='' without emitting a trailing newline."""
+    rendered = _render_rule_plain(Rule("", characters="＝", end=""), width=width)
+    assert rendered == expected
+    assert "\n" not in rendered
+    assert cell_len(rendered) == width
+
+    console = _make_console(width=width)
+    console.print(Rule("", characters="＝", end=""))
+    assert console.export_text(styles=False) == expected
+
+
+@pytest.mark.parametrize(
+    "characters,width,expected",
+    [
+        ("─", 6, "──────\n\n"),
+        ("＝", 6, "＝＝＝\n\n"),
+        ("＝", 7, "＝＝＝ \n\n"),
+    ],
+)
+def test_rule_untitled_honors_custom_multiline_end(
+    characters: str, width: int, expected: str
+) -> None:
+    """Untitled Rule honors custom multi-character end values for narrow and wide fills."""
+    rendered = _render_rule_plain(
+        Rule("", characters=characters, end="\n\n"), width=width
+    )
+    assert rendered == expected
+    assert rendered.endswith("\n\n")
+    assert cell_len(rendered[:-2]) == width
+
+
+@pytest.mark.parametrize(
+    "width,expected",
+    [
+        (7, "＝ … ＝"),
+        (6, "＝＝＝"),
+    ],
+)
+def test_rule_wide_chars_center_fallback_boundary_honors_empty_end(
+    width: int, expected: str
+) -> None:
+    """Titled center Rule honors end='' consistently on both sides of the narrow fallback boundary."""
+    rendered = _render_rule_plain(
+        Rule("中文", characters="＝", align="center", end=""), width=width
+    )
+    assert rendered == expected
+    assert "\n" not in rendered
+    assert cell_len(rendered) == width
+
+
+def test_rule_wide_chars_narrow_left_fallback_honors_crlf_end() -> None:
+    """Narrow left-aligned wide-char Rule fallback honors custom CRLF end."""
+    rendered = _render_rule_plain(
+        Rule("中文", characters="🔥", align="left", end="\r\n"), width=3
+    )
+    assert rendered == "🔥 \r\n"
+    assert rendered.endswith("\r\n")
+    assert cell_len(rendered[:-2]) == 3
