@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import io
+import re
 
 import pytest
 
+from rich import markup
 from rich._emoji_codes import EMOJI
-from rich._emoji_replace import _apply_emoji_variant
+from rich._emoji_replace import _apply_emoji_variant, _emoji_replace, _ReSubCallable
 from rich._unicode_data._versions import VERSIONS
 from rich.align import Align
 from rich.cells import cell_len
@@ -372,3 +374,154 @@ def test_all_emoji_entries_variants_never_produce_invalid_sequences(
             assert (
                 from_init == raw
             ), f"Skin-tone modifier altered for {name!r} ({variant}): {from_init!r}"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("状态:正常:white_check_mark:", "状态:正常✅"),
+        ("状态:正常，节点:rocket:", "状态:正常，节点🚀"),
+        ("状态:正常:warning-emoji:", "状态:正常\u26a0\ufe0f"),
+        ("状态:正常:warning-text:", "状态:正常\u26a0\ufe0e"),
+        ("进度:100%:white_check_mark:", "进度:100%✅"),
+        (r"D:\项目:rocket:", "D:\\项目🚀"),
+        ("[12:34]:rocket:", "[12:34]🚀"),
+        ("https://example.com:rocket:", "https://example.com🚀"),
+    ],
+)
+def test_emoji_replace_cjk_and_delimited_text_after_ascii_colon(
+    source: str,
+    expected: str,
+) -> None:
+    """ASCII colons before CJK, URLs, paths, percents, or brackets never swallow emojis."""
+    assert Emoji.replace(source) == expected
+
+
+def test_emoji_replace_markup_and_default_variant_after_cjk_colon() -> None:
+    """Markup rendering and default_variant work when an ASCII colon precedes CJK text."""
+    rendered = markup.render("[bold]状态:正常:white_check_mark:[/]")
+    assert rendered.plain == "状态:正常✅"
+    assert len(rendered.spans) == 1
+    assert rendered.spans[0].start == 0
+    assert rendered.spans[0].end == len("状态:正常✅")
+
+    assert (
+        _emoji_replace("状态:正常:warning:", default_variant="emoji")
+        == "状态:正常\u26a0\ufe0f"
+    )
+    assert (
+        _emoji_replace("状态:正常:warning:", default_variant="text")
+        == "状态:正常\u26a0\ufe0e"
+    )
+    assert (
+        _emoji_replace("状态:正常:warning-text:", default_variant="emoji")
+        == "状态:正常\u26a0\ufe0e"
+    )
+    assert (
+        _emoji_replace("状态:正常:warning-emoji:", default_variant="text")
+        == "状态:正常\u26a0\ufe0f"
+    )
+    assert (
+        _emoji_replace("状态:正常:warning:", default_variant="unknown")
+        == "状态:正常\u26a0"
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "user:profile:id:123",
+        "MyClass::new: invalid",
+        "16:00:05",
+        "状态:正常",
+        "plain text without colons",
+    ],
+)
+def test_emoji_replace_no_false_positives(text: str) -> None:
+    """Non-emoji colon sequences, scope operators, and timestamps remain unchanged."""
+    assert Emoji.replace(text) == text
+    assert _emoji_replace(text, default_variant="emoji") == text
+
+
+def test_emoji_replace_exhaustive_all_keys_and_uppercase() -> None:
+    """Every single one of the 3,608 EMOJI keys and its uppercase form resolves identically."""
+    assert len(EMOJI) == 3608
+    for name, char in EMOJI.items():
+        assert Emoji.replace(f":{name}:") == char, f"Failed lowercase key {name!r}"
+        assert (
+            Emoji.replace(f":{name.upper()}:") == char
+        ), f"Failed uppercase key {name.upper()!r}"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (":e-mail-emoji:", f"{EMOJI['e-mail']}\ufe0f"),
+        (":t-rex-text:", f"{EMOJI['t-rex']}\ufe0e"),
+        (":-1:", EMOJI["-1"]),
+        (":-1-emoji:", f"{EMOJI['-1']}\ufe0f"),
+        (":warning-foo:", ":warning-foo:"),
+        (":-emoji:", ":-emoji:"),
+    ],
+)
+def test_emoji_replace_hyphenated_names_and_variants(
+    source: str,
+    expected: str,
+) -> None:
+    """Hyphenated emoji names and explicit/invalid variant suffixes parse accurately."""
+    assert Emoji.replace(source) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (":côte_d’ivoire:", EMOJI["côte_d’ivoire"]),
+        (":CÔTE_D’IVOIRE:", EMOJI["côte_d’ivoire"]),
+        (":åland_islands:", EMOJI["åland_islands"]),
+        (":ÅLAND_ISLANDS:", EMOJI["åland_islands"]),
+        (":são_tomé_&_príncipe:", EMOJI["são_tomé_&_príncipe"]),
+        (":SÃO_TOMÉ_&_PRÍNCIPE:", EMOJI["são_tomé_&_príncipe"]),
+        (":curaçao:", EMOJI["curaçao"]),
+        (":réunion:", EMOJI["réunion"]),
+        (":eight_o’clock:", EMOJI["eight_o’clock"]),
+    ],
+)
+def test_emoji_replace_non_ascii_keys_and_uppercase(
+    source: str,
+    expected: str,
+) -> None:
+    """Non-ASCII accented and curly-apostrophe emoji keys match in lower and upper case."""
+    assert Emoji.replace(source) == expected
+
+
+def test_emoji_replace_custom_emoji_sub_compatibility() -> None:
+    """Custom _emoji_sub parameter remains supported for default and explicit variants."""
+    custom_pattern = re.compile(r"(:([a-z_]+)(?:(?:\-)(emoji|text))?:)")
+    calls: list[str] = []
+
+    def spy_sub(repl: _ReSubCallable, text: str) -> str:
+        calls.append(text)
+        return custom_pattern.sub(repl, text)
+
+    assert _emoji_replace("状态:正常:rocket:", _emoji_sub=spy_sub) == "状态:正常🚀"
+    assert (
+        _emoji_replace(
+            "状态:正常:warning:",
+            default_variant="emoji",
+            _emoji_sub=spy_sub,
+        )
+        == "状态:正常\u26a0\ufe0f"
+    )
+    assert (
+        _emoji_replace(
+            "状态:正常:warning-text:",
+            default_variant="emoji",
+            _emoji_sub=spy_sub,
+        )
+        == "状态:正常\u26a0\ufe0e"
+    )
+    assert calls == [
+        "状态:正常:rocket:",
+        "状态:正常:warning:",
+        "状态:正常:warning-text:",
+    ]

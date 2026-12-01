@@ -8,6 +8,12 @@ _EmojiSubMethod = Callable[[_ReSubCallable, str], str]  # Sub method of a compil
 
 _VARIANTS = {"text": "\ufe0e", "emoji": "\ufe0f"}
 
+_EMOJI_RE = re.compile(
+    r"(:([a-zA-Z0-9!#&()*+._ãåçéíôÃÅÇÉÍÔ’\-]*?)(?:(?:\-)(emoji|text))?:)"
+)
+
+_EMOJI_STATE: tuple[Callable[[str], str | None], _ReSubCallable] | None = None
+
 
 def _apply_emoji_variant(char: str, variant_code: str) -> str:
     """Apply a variation selector (VS15/VS16) to an emoji sequence."""
@@ -32,30 +38,61 @@ def _apply_emoji_variant(char: str, variant_code: str) -> str:
     return f"{char}{variant_code}"
 
 
+def _load_emoji() -> tuple[Callable[[str], str | None], _ReSubCallable]:
+    """Lazily load emoji lookup state and the default-variant callback."""
+    global _EMOJI_STATE
+    state = _EMOJI_STATE
+    if state is None:
+        from ._emoji_codes import EMOJI
+
+        get_emoji = EMOJI.get
+        get_variant = _VARIANTS.get
+        apply_variant = _apply_emoji_variant
+
+        def replace_default(match: Match[str]) -> str:
+            emoji_code, emoji_name, variant = match.groups()
+            emoji = get_emoji(emoji_name.lower())
+            if emoji is None:
+                return emoji_code
+            if variant is None:
+                return emoji
+            return apply_variant(emoji, get_variant(variant, ""))
+
+        state = (get_emoji, replace_default)
+        _EMOJI_STATE = state
+    return state
+
+
 def _emoji_replace(
     text: str,
     default_variant: str | None = None,
-    _emoji_sub: _EmojiSubMethod = re.compile(r"(:(\S*?)(?:(?:\-)(emoji|text))?:)").sub,
+    _emoji_sub: _EmojiSubMethod = _EMOJI_RE.sub,
 ) -> str:
     """Replace emoji code in text."""
-    if ":" not in text or text.count(":") < 2:
+    first = text.find(":")
+    if first == -1 or text.find(":", first + 1) == -1:
         return text
-    from ._emoji_codes import EMOJI
-
-    get_emoji = EMOJI.__getitem__
-    get_variant = _VARIANTS.get
+    state = _EMOJI_STATE
+    if state is None:
+        state = _load_emoji()
+    get_emoji, replace_default = state
     default_variant_code = _VARIANTS.get(default_variant, "") if default_variant else ""
+    if not default_variant_code:
+        return _emoji_sub(replace_default, text)
+
+    get_variant = _VARIANTS.get
     apply_variant = _apply_emoji_variant
 
     def do_replace(match: Match[str]) -> str:
         emoji_code, emoji_name, variant = match.groups()
-        try:
-            emoji = get_emoji(emoji_name.lower())
-        except KeyError:
+        emoji = get_emoji(emoji_name.lower())
+        if emoji is None:
             return emoji_code
-        variant_code = get_variant(variant, default_variant_code)
-        if not variant_code:
-            return emoji
+        variant_code = (
+            default_variant_code
+            if variant is None
+            else get_variant(variant, default_variant_code)
+        )
         return apply_variant(emoji, variant_code)
 
     return _emoji_sub(do_replace, text)
