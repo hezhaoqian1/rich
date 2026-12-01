@@ -33,6 +33,7 @@ from ._emoji_replace import _emoji_replace
 from ._export_format import CONSOLE_HTML_FORMAT, CONSOLE_SVG_FORMAT
 from ._fileno import get_fileno
 from ._log_render import FormatTimeCallable, LogRender
+from ._pick import pick_bool
 from ._unicode_data import _resolve_version as _resolve_unicode_version
 from .align import Align, AlignMethod
 from .cells import cell_len, get_character_cell_size
@@ -50,7 +51,7 @@ from .segment import Segment
 from .style import Style, StyleType
 from .styled import Styled
 from .terminal_theme import DEFAULT_TERMINAL_THEME, SVG_EXPORT_THEME, TerminalTheme
-from .text import Text, TextType
+from .text import DEFAULT_JUSTIFY, DEFAULT_OVERFLOW, Text, TextType
 from .theme import Theme, ThemeStack
 
 if TYPE_CHECKING:
@@ -1345,7 +1346,10 @@ class Console:
         return measurement
 
     def _try_render_plain_line(
-        self, renderable: str, options: ConsoleOptions
+        self,
+        renderable: str,
+        options: ConsoleOptions,
+        unicode_version: str | None = None,
     ) -> tuple[str, int] | None:
         """Render a single-line fitting plain string without Text allocation."""
         width = options.max_width
@@ -1386,7 +1390,8 @@ class Console:
 
             if _PLAIN_LINE_EXCLUDE_RE.search(renderable) is not None:
                 return None
-            unicode_version = _resolve_unicode_version("auto")
+            if unicode_version is None:
+                unicode_version = _resolve_unicode_version("auto")
             s_width = cell_len(renderable, unicode_version)
             if s_width > width:
                 return None
@@ -1488,11 +1493,14 @@ class Console:
                 f"object {render_iterable!r} is not renderable"
             )
         _Segment = Segment
-        _options = _options.reset_height()
+        height_reset = False
         for render_output in iter_render:
             if isinstance(render_output, _Segment):
                 yield render_output
             else:
+                if not height_reset:
+                    _options = _options.reset_height()
+                    height_reset = True
                 yield from self.render(render_output, _options)
 
     def render_lines(
@@ -1521,25 +1529,37 @@ class Console:
         """
         with self._lock:
             render_options = options or self.options
+            _rendered: Iterable[Segment]
             if (
                 type(renderable) is str
                 and render_options.height is None
                 and type(self) is Console
-                and (style is None or not style.link)
-                and (result := self._try_render_plain_line(renderable, render_options))
-                is not None
+                and (style is None or not style._link)
             ):
-                out, out_width = result
-                width = render_options.max_width
-                seg_style = style if style else None
-                line_segs = [Segment(out, seg_style)]
-                if out_width < width and pad:
-                    line_segs.append(Segment(" " * (width - out_width), style))
-                if new_lines:
-                    line_segs.append(Segment("\n"))
-                return [line_segs]
-
-            _rendered = self.render(renderable, render_options)
+                if render_options.max_width < 1:
+                    return []
+                result = self._try_render_plain_line(renderable, render_options)
+                if result is not None:
+                    out, out_width = result
+                    width = render_options.max_width
+                    seg_style = style if style else None
+                    line_segs = [Segment(out, seg_style)]
+                    if out_width < width and pad:
+                        line_segs.append(Segment(" " * (width - out_width), style))
+                    if new_lines:
+                        line_segs.append(Segment("\n"))
+                    return [line_segs]
+                text_renderable = self.render_str(
+                    renderable,
+                    highlight=render_options.highlight,
+                    markup=render_options.markup,
+                )
+                if type(text_renderable) is Text:
+                    _rendered = text_renderable.__rich_console__(self, render_options)
+                else:
+                    _rendered = self.render(text_renderable, render_options)
+            else:
+                _rendered = self.render(renderable, render_options)
             if style:
                 _rendered = Segment.apply_style(_rendered, style)
 
@@ -1660,7 +1680,7 @@ class Console:
             style = self._theme_stack.get(name)
             if style is None:
                 style = Style.parse(name)
-            return style.copy() if style.link else style
+            return style.copy() if style._link else style
         except errors.StyleSyntaxError as error:
             if default is not None:
                 return self.get_style(default)
@@ -1919,6 +1939,47 @@ class Console:
             )
             for hook in render_hooks:
                 renderables = hook.process_renderables(renderables)
+            if (
+                type(self) is Console
+                and style is None
+                and not new_line_start
+                and len(renderables) == 1
+                and type(first_renderable := renderables[0]) is Text
+            ):
+                console_width = (
+                    self._width
+                    if (self._width is not None and self._height is not None)
+                    else self.width
+                )
+                max_width = (
+                    min(width, console_width) if width is not None else console_width
+                )
+                if max_width < 1:
+                    return
+                fast_justify = first_renderable.justify or justify or DEFAULT_JUSTIFY
+                fast_overflow = (
+                    first_renderable.overflow or overflow or DEFAULT_OVERFLOW
+                )
+                fast_no_wrap = pick_bool(first_renderable.no_wrap, no_wrap, False)
+                fast_result = first_renderable._render_single_line(
+                    self,
+                    max_width,
+                    justify=fast_justify,
+                    overflow=fast_overflow,
+                    no_wrap=fast_no_wrap,
+                    theme_get=self._theme_stack.get,
+                )
+                if fast_result is not None:
+                    fast_segments, crop_safe = fast_result
+                    if not crop or crop_safe:
+                        self._buffer.extend(fast_segments)
+                    else:
+                        buffer_extend = self._buffer.extend
+                        for line in Segment.split_and_crop_lines(
+                            fast_segments, console_width, pad=False
+                        ):
+                            buffer_extend(line)
+                    return
             render_options = self.options.update(
                 justify=justify,
                 overflow=overflow,

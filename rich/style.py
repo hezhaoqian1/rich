@@ -760,7 +760,7 @@ class Style:
 
     def __add__(self, style: "Style | None") -> "Style":
         combined_style = self._add(style)
-        return combined_style.copy() if combined_style.link else combined_style
+        return combined_style.copy() if combined_style._link else combined_style
 
 
 NULL_STYLE = Style()

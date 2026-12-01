@@ -20,9 +20,11 @@ from rich.console import (
     Console,
     ConsoleDimensions,
     ConsoleOptions,
+    ConsoleRenderable,
     HighlighterType,
     JustifyMethod,
     OverflowMethod,
+    RenderHook,
     RenderResult,
     detect_legacy_windows,
 )
@@ -30,9 +32,10 @@ from rich.control import Control
 from rich.highlighter import Highlighter, NullHighlighter
 from rich.panel import Panel
 from rich.segment import ControlCode, ControlType, Segment, Segments
-from rich.style import Style
+from rich.style import Style, StyleType
 from rich.table import Table
-from rich.text import Text
+from rich.text import Span, Text
+from rich.theme import Theme
 
 
 def _make_console(
@@ -2698,3 +2701,413 @@ def test_jupyter_mixin_repr_mimebundle_escapes_link_attributes(
         ({"href": xss_url, "target": "_blank"}, "点击"),
     ]
     assert all("onclick" not in dict(attrs) for attrs, _ in parsed.anchors)
+
+
+_OSC8_ID_RE = re.compile(r"\x1b\]8;id=([^;]+);")
+
+
+def _normalize_osc8_link_ids(output: str) -> str:
+    """Normalize per-render OSC-8 link ids while preserving equality/sharing pattern."""
+    mapping: dict[str, int] = {}
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_id = match.group(1)
+        idx = mapping.setdefault(raw_id, len(mapping))
+        return f"\x1b]8;id=L{idx};"
+
+    return _OSC8_ID_RE.sub(_replace, output)
+
+
+def _assert_print_parity(
+    make_renderable: Callable[[], object],
+    *,
+    console_width: int = 20,
+    console_height: int | None = 25,
+    console_style: StyleType | None = None,
+    theme: Theme | None = None,
+    environ: dict[str, str] | None = None,
+    hooks: Sequence[RenderHook] = (),
+    print_kwargs: dict[str, Any] | None = None,
+) -> None:
+    """Assert Console.print matches _ForcedSlowConsole byte-for-byte including exports."""
+    kwargs = {} if print_kwargs is None else dict(print_kwargs)
+    env = {} if environ is None else dict(environ)
+    fast_buf = io.StringIO()
+    slow_buf = io.StringIO()
+    fast = Console(
+        file=fast_buf,
+        width=console_width,
+        height=console_height,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        style=console_style,
+        theme=theme,
+        _environ=env,
+    )
+    slow = _ForcedSlowConsole(
+        file=slow_buf,
+        width=console_width,
+        height=console_height,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        style=console_style,
+        theme=theme,
+        _environ=env,
+    )
+    for hook in hooks:
+        fast.push_render_hook(hook)
+        slow.push_render_hook(hook)
+
+    fast.print(make_renderable(), **kwargs)
+    slow.print(make_renderable(), **kwargs)
+
+    assert _normalize_osc8_link_ids(fast_buf.getvalue()) == _normalize_osc8_link_ids(
+        slow_buf.getvalue()
+    )
+    assert fast.export_text(styles=False, clear=False) == slow.export_text(
+        styles=False, clear=False
+    )
+    assert _normalize_osc8_link_ids(
+        fast.export_text(styles=True, clear=False)
+    ) == _normalize_osc8_link_ids(slow.export_text(styles=True, clear=False))
+    assert fast.export_html(inline_styles=False, clear=False) == slow.export_html(
+        inline_styles=False, clear=False
+    )
+    assert fast.export_html(inline_styles=True, clear=True) == slow.export_html(
+        inline_styles=True, clear=True
+    )
+
+
+def test_console_print_single_text_fast_path_differential_parity() -> None:
+    """Console.print single-Text fast path matches _ForcedSlowConsole across all edge cases."""
+    shared_link = Style(link="https://shared.example")
+
+    samples: list[Callable[[], object]] = [
+        lambda: "hello",
+        lambda: "",
+        lambda: "   ",
+        lambda: "北京节点 auth-api 正常",
+        lambda: "🚀👩\u200d🔧🇺🇸",
+        lambda: "\u200d🔥",
+        lambda: "[bold green]部署完成[/] 北京节点 🚀 status=200",
+        lambda: "\x1b[31mhi\x1b[0m",
+        lambda: Text("hello", spans=[Span(0, 5, "[not_a_style]")]),
+        lambda: Text(
+            "a b c",
+            spans=[
+                Span(0, 1, shared_link),
+                Span(2, 3, shared_link),
+                Span(4, 5, "link https://str.example"),
+            ],
+        ),
+        lambda: Text("👍🏽", spans=[Span(0, 1, "red"), Span(1, 2, "blue")]),
+        lambda: Text(
+            "👍🏽", spans=[Span(0, 1, "red"), Span(1, 2, "blue")], justify="left"
+        ),
+    ]
+
+    # 1. Core matrix: grapheme-splitting spans, overflow='ignore', crop, soft_wrap, custom end
+    for sample_fn in samples:
+        for width in (3, 4, 5, 20):
+            for overflow in ("fold", "crop", "ellipsis", "ignore"):
+                for crop in (True, False):
+                    _assert_print_parity(
+                        sample_fn,
+                        console_width=width,
+                        print_kwargs={"overflow": overflow, "crop": crop},
+                    )
+
+    for end in ("\n", "", "!\n", "   "):
+        for crop in (True, False):
+            _assert_print_parity(
+                lambda: Text("你好🚀", style="cyan", end=end),
+                console_width=6,
+                print_kwargs={"end": end, "crop": crop},
+            )
+            _assert_print_parity(
+                lambda: "[bold]你好🚀[/]",
+                console_width=6,
+                print_kwargs={"end": end, "crop": crop},
+            )
+
+    # 2. soft_wrap, width=0/-1/5, height=0, new_line_start, style, Console(style=...)
+    for extra_kwargs in (
+        {"soft_wrap": True},
+        {"width": 0},
+        {"width": -1},
+        {"width": 5},
+        {"height": 0},
+        {"new_line_start": True},
+        {"style": "red"},
+    ):
+        _assert_print_parity(
+            lambda: "[bold]北京节点 🚀[/] 正常",
+            console_width=12,
+            print_kwargs=extra_kwargs,
+        )
+        _assert_print_parity(
+            lambda: Text("👍🏽", spans=[Span(0, 1, "red"), Span(1, 2, "blue")]),
+            console_width=3,
+            print_kwargs=extra_kwargs,
+        )
+
+    _assert_print_parity(
+        lambda: "[bold]北京节点 🚀[/]",
+        console_width=12,
+        console_style="blue",
+    )
+
+    # 3. Console(width=100, height=None) on dumb terminal preserves is_dumb_terminal width (80)
+    _assert_print_parity(
+        lambda: "X" * 90,
+        console_width=100,
+        console_height=None,
+        environ={"TERM": "dumb"},
+        print_kwargs={"overflow": "ignore", "crop": True},
+    )
+
+    # 4. Custom Theme({"": ...}) parity
+    for theme in (
+        Theme({"": "bold"}),
+        Theme({"": Style(link="https://theme.example")}),
+    ):
+        _assert_print_parity(
+            lambda: "[cyan]你好🚀[/] ok",
+            console_width=20,
+            theme=theme,
+        )
+        _assert_print_parity(
+            lambda: Text("你好🚀", style="red"),
+            console_width=20,
+            theme=theme,
+        )
+
+    # 5. Render hooks returning single Text (with custom justify/end/spans) or multiple renderables
+    class _SingleTextHook(RenderHook):
+        def process_renderables(
+            self, renderables: list[ConsoleRenderable]
+        ) -> list[ConsoleRenderable]:
+            return [
+                Text(
+                    "👍🏽",
+                    style="bold",
+                    spans=[Span(0, 1, "red"), Span(1, 2, "blue")],
+                    justify="left",
+                    end="!\n",
+                )
+            ]
+
+    class _MultiTextHook(RenderHook):
+        def process_renderables(
+            self, renderables: list[ConsoleRenderable]
+        ) -> list[ConsoleRenderable]:
+            return [Text("A"), Text("B")]
+
+    _assert_print_parity(
+        lambda: "ignored",
+        console_width=3,
+        hooks=[_SingleTextHook()],
+    )
+    _assert_print_parity(
+        lambda: "ignored",
+        console_width=10,
+        hooks=[_MultiTextHook()],
+    )
+
+
+def test_console_print_single_text_fast_path_all_unicode_versions_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Console.print single-Text fast path matches _ForcedSlowConsole across all 21 UNICODE_VERSIONs."""
+    for version in VERSIONS:
+        monkeypatch.setenv("UNICODE_VERSION", version)
+        for sample_fn in (
+            lambda: "🚀",
+            lambda: "☝\U0001f3fd",
+            lambda: "☀\ufe0f",
+            lambda: "🇨🇳",
+            lambda: "\u200d🔥",
+            lambda: Text("👍🏽", spans=[Span(0, 1, "red"), Span(1, 2, "blue")]),
+        ):
+            for width in (2, 3, 6):
+                _assert_print_parity(
+                    sample_fn,
+                    console_width=width,
+                    print_kwargs={"crop": True},
+                )
+
+
+def test_console_print_single_text_skips_split_and_crop_and_render(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Console.print skips Segment.split_and_crop_lines and Console.render on safe single-line Text."""
+    split_calls = 0
+    render_calls = 0
+    real_split = Segment.split_and_crop_lines
+    real_render = Console.render
+
+    def _counting_split(
+        cls: type[Segment],
+        segments: Iterable[Segment],
+        length: int,
+        style: Style | None = None,
+        pad: bool = True,
+        include_new_lines: bool = True,
+    ) -> Iterable[list[Segment]]:
+        nonlocal split_calls
+        split_calls += 1
+        return real_split(
+            segments,
+            length,
+            style=style,
+            pad=pad,
+            include_new_lines=include_new_lines,
+        )
+
+    def _counting_render(
+        self: Console,
+        renderable: Any,
+        options: ConsoleOptions | None = None,
+    ) -> Iterable[Segment]:
+        nonlocal render_calls
+        render_calls += 1
+        return real_render(self, renderable, options)
+
+    monkeypatch.setattr(Segment, "split_and_crop_lines", classmethod(_counting_split))
+    monkeypatch.setattr(Console, "render", _counting_render)
+
+    fast = _make_console(width=60, highlight=True, markup=True, emoji=True)
+    fast.print("[bold green]部署完成[/] 北京节点 🚀 status=200")
+    fast.print(Text("中文日志 🚀", style="cyan", spans=[Span(0, 4, "bold")]))
+    assert split_calls == 0
+    assert render_calls == 0
+
+    # Unsafe crop cases MUST still run Segment.split_and_crop_lines when crop=True
+    narrow = _make_console(width=3, highlight=False, markup=False, emoji=False)
+    split_calls = 0
+    render_calls = 0
+    narrow.print(Text("👍🏽", spans=[Span(0, 1, "red"), Span(1, 2, "blue")]))
+    assert split_calls == 1
+    assert render_calls == 0
+
+    split_calls = 0
+    narrow.print("overflow line", overflow="ignore", crop=True)
+    assert split_calls == 1
+
+    split_calls = 0
+    fast.print("hello", end="!\n", crop=True)
+    assert split_calls == 1
+
+    # Positive control: _ForcedSlowConsole uses both Console.render and split_and_crop_lines
+    slow = _make_slow_console(width=60, highlight=True, markup=True, emoji=True)
+    split_calls = 0
+    render_calls = 0
+    slow.print("[bold green]部署完成[/] 北京节点 🚀 status=200")
+    assert render_calls >= 1
+    assert split_calls >= 1
+
+
+def test_console_render_lines_does_not_retry_try_render_plain_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Console.render_lines calls _try_render_plain_line at most once on wrapping/markup str inputs."""
+    try_calls = 0
+    real_try = Console._try_render_plain_line
+
+    def _counting_try(
+        self: Console,
+        renderable: str,
+        options: ConsoleOptions,
+    ) -> tuple[str, int] | None:
+        nonlocal try_calls
+        try_calls += 1
+        return real_try(self, renderable, options)
+
+    monkeypatch.setattr(Console, "_try_render_plain_line", _counting_try)
+
+    cases: list[tuple[str, int, bool]] = [
+        ("hello world foo bar", 8, False),
+        ("简体中文测试文本 🚀", 6, False),
+        ("[bold red]hello[/]", 20, False),
+        ("status :rocket:", 20, False),
+        ("count=42", 20, True),
+    ]
+    for sample, width, highlight in cases:
+        fast = _make_console(width=width, highlight=highlight, markup=True, emoji=True)
+        slow = _make_slow_console(
+            width=width, highlight=highlight, markup=True, emoji=True
+        )
+        opts_fast = fast.options.update(width=width, height=None, highlight=highlight)
+        opts_slow = slow.options.update(width=width, height=None, highlight=highlight)
+        try_calls = 0
+        fast_lines = fast.render_lines(sample, opts_fast, pad=True)
+        assert try_calls == 1
+        assert fast_lines == slow.render_lines(sample, opts_slow, pad=True)
+
+    # max_width < 1 with height=None returns [] cleanly; with height=2 pads identically
+    fast_zero = _make_console(width=10)
+    slow_zero = _make_slow_console(width=10)
+    assert (
+        fast_zero.render_lines(
+            "hello", fast_zero.options.update(width=0, height=None), pad=True
+        )
+        == []
+    )
+    assert fast_zero.render_lines(
+        "hello", fast_zero.options.update(width=0, height=2), pad=True
+    ) == slow_zero.render_lines(
+        "hello", slow_zero.options.update(width=0, height=2), pad=True
+    )
+
+
+def test_console_render_lazy_reset_height_skipped_for_leaf_renderables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Console.render skips ConsoleOptions.reset_height() when renderable yields only Segments."""
+    reset_calls = 0
+    real_reset = ConsoleOptions.reset_height
+
+    def _counting_reset(self: ConsoleOptions) -> ConsoleOptions:
+        nonlocal reset_calls
+        reset_calls += 1
+        return real_reset(self)
+
+    monkeypatch.setattr(ConsoleOptions, "reset_height", _counting_reset)
+
+    console = _make_console(width=20)
+    slow = _make_slow_console(width=20)
+    opts = console.options.update(width=20, height=5)
+
+    # Leaf Text yields only Segments -> 0 reset_height calls
+    reset_calls = 0
+    text_segs = list(console.render(Text("line1\nline2"), opts))
+    assert reset_calls == 0
+    assert text_segs == list(slow.render(Text("line1\nline2"), opts))
+
+    # Nested renderable yielding multiple non-Segment children calls reset_height lazily once
+    seen_child_heights: list[int | None] = []
+
+    class _ChildInspect:
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            seen_child_heights.append(options.height)
+            yield Segment("child")
+
+    class _ParentNested:
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            yield Segment("lead")
+            yield _ChildInspect()
+            yield _ChildInspect()
+
+    reset_calls = 0
+    nested_segs = list(console.render(_ParentNested(), opts))
+    assert reset_calls == 1
+    assert seen_child_heights == [None, None]
+    assert nested_segs == list(slow.render(_ParentNested(), opts))

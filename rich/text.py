@@ -19,6 +19,7 @@ from .cells import (
 from .containers import Lines
 from .control import strip_control_codes
 from .emoji import EmojiVariant
+from .errors import StyleSyntaxError
 from .jupyter import JupyterMixin
 from .measure import Measurement
 from .segment import Segment
@@ -214,14 +215,61 @@ class Span(NamedTuple):
 
 _EVENT_KEY = itemgetter(0, 1)
 _NULL_STYLE = Style.null()
+_CONSOLE_TYPE: "type[Console] | None" = None
 
 
-def _resolve_joined_base_style(console: "Console", style: StyleType) -> Style:
+def _get_console_theme_get(
+    console: "Console",
+) -> Callable[[str], Style | None] | None:
+    """Return ``console._theme_stack.get`` only for exact ``Console`` instances."""
+    global _CONSOLE_TYPE
+    console_type = _CONSOLE_TYPE
+    if console_type is None:
+        from .console import Console as _Console
+
+        _CONSOLE_TYPE = console_type = _Console
+    return console._theme_stack.get if type(console) is console_type else None
+
+
+def _resolve_style_with_theme(
+    console: "Console",
+    style: StyleType,
+    theme_get: Callable[[str], Style | None],
+) -> Style:
+    """Resolve a style matching ``Console.get_style(style, default=_NULL_STYLE)``."""
+    if isinstance(style, str):
+        resolved = theme_get(style)
+        if resolved is None:
+            try:
+                resolved = Style.parse(style)
+            except StyleSyntaxError:
+                return _NULL_STYLE
+        return resolved.copy() if resolved._link else resolved
+    if isinstance(style, Style):
+        return style
+    return console.get_style(style, default=_NULL_STYLE)
+
+
+def _resolve_joined_base_style(
+    console: "Console",
+    style: StyleType,
+    theme_get: Callable[[str], Style | None] | None = None,
+) -> Style:
     """Resolve effective base style matching ``Text("\\n").join([line]).render(console)``."""
-    empty_style = console.get_style("", default=_NULL_STYLE)
-    if not style:
-        return empty_style
-    line_style = console.get_style(style, default=_NULL_STYLE)
+    if theme_get is not None:
+        empty_style = theme_get("")
+        if empty_style is None:
+            empty_style = _NULL_STYLE
+        elif empty_style._link:
+            empty_style = empty_style.copy()
+        if not style:
+            return empty_style
+        line_style = _resolve_style_with_theme(console, style, theme_get)
+    else:
+        empty_style = console.get_style("", default=_NULL_STYLE)
+        if not style:
+            return empty_style
+        line_style = console.get_style(style, default=_NULL_STYLE)
     if line_style._null and not empty_style._link:
         return empty_style
     if empty_style._null and not line_style._link:
@@ -237,7 +285,8 @@ def _render_spans(
     end: str,
     *,
     is_disjoint: bool | None = None,
-) -> Iterable[Segment]:
+    theme_get: Callable[[str], Style | None] | None = None,
+) -> list[Segment]:
     """Render non-empty spans over ``text`` with ``base_style``."""
     _Segment = Segment
     text_len = len(text)
@@ -251,7 +300,10 @@ def _render_spans(
             prev_end = span_end
 
     get_style = console.get_style
+    parse_style = Style.parse
     null_style = _NULL_STYLE
+    segments: list[Segment] = []
+    append = segments.append
 
     if is_disjoint:
         base_is_null = base_style._null
@@ -260,8 +312,26 @@ def _render_spans(
         cursor = 0
         for start, span_end, style in raw_spans:
             if start > cursor:
-                yield _Segment(text[cursor:start], base_style)
-            span_style = get_style(style, default=null_style)
+                append(_Segment(text[cursor:start], base_style))
+            if theme_get is not None:
+                if isinstance(style, str):
+                    resolved_style = theme_get(style)
+                    if resolved_style is None:
+                        try:
+                            resolved_style = parse_style(style)
+                        except StyleSyntaxError:
+                            resolved_style = null_style
+                    span_style = (
+                        resolved_style.copy()
+                        if resolved_style._link
+                        else resolved_style
+                    )
+                elif isinstance(style, Style):
+                    span_style = style
+                else:
+                    span_style = get_style(style, default=null_style)
+            else:
+                span_style = get_style(style, default=null_style)
             if span_style._null and not base_has_link:
                 seg_style = base_style
             elif base_is_null and not span_style._link:
@@ -274,16 +344,37 @@ def _render_spans(
                     cached_style = base_style + span_style
                     combined_cache[span_style] = cached_style
                 seg_style = cached_style
-            yield _Segment(text[start:span_end], seg_style)
+            append(_Segment(text[start:span_end], seg_style))
             cursor = span_end
         if cursor < text_len:
-            yield _Segment(text[cursor:], base_style)
+            append(_Segment(text[cursor:], base_style))
         if end:
-            yield _Segment(end)
-        return
+            append(_Segment(end))
+        return segments
 
     style_map: list[Style] = [base_style]
-    style_map.extend(get_style(span.style, default=null_style) for span in raw_spans)
+    if theme_get is not None:
+        style_map_append = style_map.append
+        for span in raw_spans:
+            span_raw_style = span.style
+            if isinstance(span_raw_style, str):
+                resolved_style = theme_get(span_raw_style)
+                if resolved_style is None:
+                    try:
+                        resolved_style = parse_style(span_raw_style)
+                    except StyleSyntaxError:
+                        resolved_style = null_style
+                style_map_append(
+                    resolved_style.copy() if resolved_style._link else resolved_style
+                )
+            elif isinstance(span_raw_style, Style):
+                style_map_append(span_raw_style)
+            else:
+                style_map_append(get_style(span_raw_style, default=null_style))
+    else:
+        style_map.extend(
+            get_style(span.style, default=null_style) for span in raw_spans
+        )
 
     spans: list[tuple[int, bool, int]] = [(0, False, 0)]
     append_event = spans.append
@@ -339,12 +430,13 @@ def _render_spans(
         else:
             stack_append(style_id)
         if next_offset > offset:
-            yield _Segment(text[offset:next_offset], get_current_style())
+            append(_Segment(text[offset:next_offset], get_current_style()))
         offset = next_offset
         leaving = next_leaving
         style_id = next_style_id
     if end:
-        yield _Segment(end)
+        append(_Segment(end))
+    return segments
 
 
 class Text(JupyterMixin):
@@ -1001,122 +1093,140 @@ class Text(JupyterMixin):
             else:
                 self.right_crop(length - new_length)
 
-    def __rich_console__(
-        self, console: "Console", options: "ConsoleOptions"
-    ) -> Iterable[Segment]:
-        justify = self.justify or options.justify or DEFAULT_JUSTIFY
-        overflow = self.overflow or options.overflow or DEFAULT_OVERFLOW
-        no_wrap = pick_bool(self.no_wrap, options.no_wrap, False)
-        if type(self) is Text and options.max_width > 0:
-            plain = self.plain
-            if "\n" not in plain and "\t" not in plain:
-                raw_spans = self._spans
-                plain_len = len(plain)
-                spans_valid = True
-                is_disjoint = True
-                if raw_spans:
-                    prev_end = 0
-                    for start, span_end, _ in raw_spans:
-                        if start < 0 or start >= span_end or span_end > plain_len:
-                            spans_valid = False
-                            break
-                        if start < prev_end:
-                            is_disjoint = False
-                        prev_end = span_end
-                if spans_valid:
-                    width = options.max_width
-                    can_fast = False
-                    out = plain
-                    out_spans = raw_spans
-                    if overflow == "ignore":
-                        can_fast = True
-                    else:
-                        if plain.isascii() and plain.isprintable():
-                            plain_width = plain_len
-                            resolved_version = ""
-                        else:
-                            resolved_version = _resolve_unicode_version("auto")
-                            plain_width = cell_len(plain, resolved_version)
-                        if plain_width <= width and (
-                            no_wrap or plain_len <= width or not plain[-1].isspace()
+    def _render_single_line(
+        self,
+        console: "Console",
+        max_width: int,
+        *,
+        justify: "JustifyMethod",
+        overflow: "OverflowMethod",
+        no_wrap: bool,
+        theme_get: Callable[[str], Style | None] | None = None,
+    ) -> tuple[list[Segment], bool] | None:
+        plain = self.plain
+        if "\n" in plain or "\t" in plain:
+            return None
+        raw_spans = self._spans
+        plain_len = len(plain)
+        is_disjoint = True
+        if raw_spans:
+            prev_end = 0
+            for start, span_end, _ in raw_spans:
+                if start < 0 or start >= span_end or span_end > plain_len:
+                    return None
+                if start < prev_end:
+                    is_disjoint = False
+                prev_end = span_end
+        width = max_width
+        can_fast = False
+        out = plain
+        out_spans = raw_spans
+        out_is_ascii_printable = False
+        if overflow == "ignore":
+            can_fast = True
+        elif (justify == "default" or justify == "full") and plain_len * 2 <= width:
+            can_fast = True
+        else:
+            if plain.isascii() and plain.isprintable():
+                plain_width = plain_len
+                resolved_version = ""
+                out_is_ascii_printable = True
+            else:
+                resolved_version = _resolve_unicode_version("auto")
+                plain_width = cell_len(plain, resolved_version)
+            if plain_width <= width and (
+                no_wrap or plain_len <= width or not plain[-1].isspace()
+            ):
+                if justify == "default" or justify == "full":
+                    can_fast = True
+                elif justify == "left":
+                    if plain_width < width:
+                        out = plain + " " * (width - plain_width)
+                    can_fast = True
+                elif justify == "right" or justify == "center":
+                    stripped = plain.rstrip()
+                    if not raw_spans or len(stripped) == plain_len:
+                        if not (
+                            resolved_version
+                            and stripped
+                            and "\u200d" in stripped
+                            and get_character_cell_size(stripped[0], resolved_version)
+                            == 0
                         ):
-                            if justify == "default" or justify == "full":
-                                can_fast = True
-                            elif justify == "left":
-                                if plain_width < width:
-                                    out = plain + " " * (width - plain_width)
-                                can_fast = True
-                            elif justify == "right" or justify == "center":
-                                stripped = plain.rstrip()
-                                if not raw_spans or len(stripped) == plain_len:
-                                    if not (
-                                        resolved_version
-                                        and stripped
-                                        and "\u200d" in stripped
-                                        and get_character_cell_size(
-                                            stripped[0], resolved_version
-                                        )
-                                        == 0
-                                    ):
-                                        stripped_width = (
-                                            plain_width
-                                            if len(stripped) == plain_len
-                                            else (
-                                                len(stripped)
-                                                if not resolved_version
-                                                else cell_len(
-                                                    stripped, resolved_version
-                                                )
-                                            )
-                                        )
-                                        if justify == "right":
-                                            left = width - stripped_width
-                                            out = (
-                                                " " * left + stripped
-                                                if left
-                                                else stripped
-                                            )
-                                        else:
-                                            excess = width - stripped_width
-                                            left = excess // 2
-                                            out = (
-                                                " " * left
-                                                + stripped
-                                                + " " * (excess - left)
-                                                if excess
-                                                else stripped
-                                            )
-                                        if raw_spans and left:
-                                            _Span = Span
-                                            out_spans = [
-                                                _Span(s + left, e + left, st)
-                                                for s, e, st in raw_spans
-                                            ]
-                                        can_fast = True
-                            else:
-                                can_fast = True
-
-                    if can_fast:
-                        if not out_spans:
-                            if not self.style:
-                                yield Segment(out)
-                            elif out:
-                                yield Segment(
-                                    out, _resolve_joined_base_style(console, self.style)
+                            stripped_width = (
+                                plain_width
+                                if len(stripped) == plain_len
+                                else (
+                                    len(stripped)
+                                    if not resolved_version
+                                    else cell_len(stripped, resolved_version)
                                 )
-                            if self.end:
-                                yield Segment(self.end)
-                            return
-                        yield from _render_spans(
-                            console,
-                            out,
-                            out_spans,
-                            _resolve_joined_base_style(console, self.style),
-                            self.end,
-                            is_disjoint=is_disjoint,
-                        )
-                        return
+                            )
+                            if justify == "right":
+                                left = width - stripped_width
+                                out = " " * left + stripped if left else stripped
+                            else:
+                                excess = width - stripped_width
+                                left = excess // 2
+                                out = (
+                                    " " * left + stripped + " " * (excess - left)
+                                    if excess
+                                    else stripped
+                                )
+                            if raw_spans and left:
+                                _Span = Span
+                                out_spans = [
+                                    _Span(s + left, e + left, st)
+                                    for s, e, st in raw_spans
+                                ]
+                            can_fast = True
+                else:
+                    can_fast = True
 
+        if not can_fast:
+            return None
+
+        crop_safe = (
+            overflow != "ignore"
+            and (self.end == "\n" or self.end == "")
+            and (out_is_ascii_printable or len(out) * 2 <= width or not out_spans)
+        )
+        if not out_spans:
+            segments: list[Segment] = []
+            if not self.style:
+                segments.append(Segment(out))
+            elif out:
+                segments.append(
+                    Segment(
+                        out,
+                        _resolve_joined_base_style(console, self.style, theme_get),
+                    )
+                )
+            if self.end:
+                segments.append(Segment(self.end))
+            return segments, crop_safe
+        return (
+            _render_spans(
+                console,
+                out,
+                out_spans,
+                _resolve_joined_base_style(console, self.style, theme_get),
+                self.end,
+                is_disjoint=is_disjoint,
+                theme_get=theme_get,
+            ),
+            crop_safe,
+        )
+
+    def _render_wrapped_console(
+        self,
+        console: "Console",
+        options: "ConsoleOptions",
+        *,
+        justify: "JustifyMethod",
+        overflow: "OverflowMethod",
+        no_wrap: bool,
+    ) -> Iterable[Segment]:
         tab_size: int = console.tab_size if self.tab_size is None else self.tab_size
         lines = self.wrap(
             console,
@@ -1129,26 +1239,58 @@ class Text(JupyterMixin):
         if type(self) is Text and len(lines) == 1:
             line = lines[0]
             line_spans = line._spans
+            theme_get = _get_console_theme_get(console)
             if not line_spans:
+                segments: list[Segment] = []
                 if not line.style:
-                    yield Segment(line.plain)
+                    segments.append(Segment(line.plain))
                 elif line.plain:
-                    yield Segment(
-                        line.plain, _resolve_joined_base_style(console, line.style)
+                    segments.append(
+                        Segment(
+                            line.plain,
+                            _resolve_joined_base_style(console, line.style, theme_get),
+                        )
                     )
                 if self.end:
-                    yield Segment(self.end)
-                return
-            yield from _render_spans(
-                console,
-                line.plain,
-                line_spans,
-                _resolve_joined_base_style(console, line.style),
-                self.end,
+                    segments.append(Segment(self.end))
+                return iter(segments)
+            return iter(
+                _render_spans(
+                    console,
+                    line.plain,
+                    line_spans,
+                    _resolve_joined_base_style(console, line.style, theme_get),
+                    self.end,
+                    theme_get=theme_get,
+                )
             )
-            return
         all_lines = Text("\n").join(lines)
-        yield from all_lines.render(console, end=self.end)
+        return all_lines.render(console, end=self.end)
+
+    def __rich_console__(
+        self, console: "Console", options: "ConsoleOptions"
+    ) -> Iterable[Segment]:
+        justify = self.justify or options.justify or DEFAULT_JUSTIFY
+        overflow = self.overflow or options.overflow or DEFAULT_OVERFLOW
+        no_wrap = pick_bool(self.no_wrap, options.no_wrap, False)
+        if type(self) is Text and options.max_width > 0:
+            fast_result = self._render_single_line(
+                console,
+                options.max_width,
+                justify=justify,
+                overflow=overflow,
+                no_wrap=no_wrap,
+                theme_get=_get_console_theme_get(console),
+            )
+            if fast_result is not None:
+                return iter(fast_result[0])
+        return self._render_wrapped_console(
+            console,
+            options,
+            justify=justify,
+            overflow=overflow,
+            no_wrap=no_wrap,
+        )
 
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
@@ -1160,28 +1302,39 @@ class Text(JupyterMixin):
             text = text.replace("\t", "")
             has_tabs = False
         lines = text.splitlines()
+        _cell_len = cell_len
+        unicode_version: str | None = None
+
+        def _measure_str(value: str) -> int:
+            nonlocal unicode_version
+            if value.isascii() and value.isprintable():
+                return len(value)
+            if unicode_version is None:
+                unicode_version = _resolve_unicode_version("auto")
+            return _cell_len(value, unicode_version)
+
         if has_tabs:
 
             def _line_width(line: str) -> int:
                 if "\t" not in line:
-                    return cell_len(line)
+                    return _measure_str(line)
                 parts = line.split("\t")
-                cell_position = cell_len(parts[0]) if parts[0] else 0
+                cell_position = _measure_str(parts[0]) if parts[0] else 0
                 for part in parts[1:]:
                     cell_position += tab_size - (cell_position % tab_size)
                     if part:
                         if "\u200d" in part:
-                            cell_position += cell_len(f" {part}") - 1
+                            cell_position += _measure_str(f" {part}") - 1
                         else:
-                            cell_position += cell_len(part)
+                            cell_position += _measure_str(part)
                 return cell_position
 
             max_text_width = max(_line_width(line) for line in lines) if lines else 0
         else:
-            max_text_width = max(cell_len(line) for line in lines) if lines else 0
+            max_text_width = max(_measure_str(line) for line in lines) if lines else 0
         words = text.split()
         min_text_width = (
-            max(cell_len(word) for word in words) if words else max_text_width
+            max(_measure_str(word) for word in words) if words else max_text_width
         )
         return Measurement(min_text_width, max_text_width)
 
@@ -1198,16 +1351,22 @@ class Text(JupyterMixin):
         _Segment = Segment
         text = self.plain
         if not self._spans:
-            yield _Segment(text)
-            if end:
-                yield _Segment(end)
-            return
-        yield from _render_spans(
-            console,
-            text,
-            self._spans,
-            console.get_style(self.style, default=_NULL_STYLE),
-            end,
+            return iter((_Segment(text), _Segment(end)) if end else (_Segment(text),))
+        theme_get = _get_console_theme_get(console)
+        base_style = (
+            _resolve_style_with_theme(console, self.style, theme_get)
+            if theme_get is not None
+            else console.get_style(self.style, default=_NULL_STYLE)
+        )
+        return iter(
+            _render_spans(
+                console,
+                text,
+                self._spans,
+                base_style,
+                end,
+                theme_get=theme_get,
+            )
         )
 
     def join(self, lines: Iterable["Text"]) -> "Text":
@@ -1830,8 +1989,9 @@ class Text(JupyterMixin):
                 new_lines.justify(
                     console, width, justify=wrap_justify, overflow=wrap_overflow
                 )
-            for line in new_lines:
-                line.truncate(width, overflow=wrap_overflow)
+            if not (type(self) is Text and wrap_justify in ("left", "center", "right")):
+                for line in new_lines:
+                    line.truncate(width, overflow=wrap_overflow)
             lines.extend(new_lines)
         return lines
 

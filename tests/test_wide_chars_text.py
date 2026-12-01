@@ -9,8 +9,10 @@ from typing import cast
 
 import pytest
 
+import rich.cells as rich_cells
 import rich.text as rich_text
 from rich import box
+from rich._unicode_data import _resolve_version as _resolve_unicode_version
 from rich._unicode_data._versions import VERSIONS as UNICODE_VERSIONS
 from rich._wrap import divide_line
 from rich.align import AlignMethod
@@ -2909,3 +2911,273 @@ def test_text_fast_paths_bypass_wrap_join_and_default_justify(
     assert justify_calls == 0
     Text("line1\nline2", style="cyan").wrap(console, 20, justify="left")
     assert justify_calls > 0
+
+
+def test_text_rich_console_and_render_return_iterators_and_skip_cell_len_on_double_len_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text.__rich_console__/render return iterators and skip cell_len when plain_len * 2 <= width."""
+    console = _make_themed_console(width=20)
+    opts = console.options.update(width=20, justify="default", overflow="fold")
+
+    # Direct next() on both __rich_console__ and render must work without iter()
+    spanned = Text("中文 🚀", style="bold", spans=[Span(0, 2, "cyan")], end="\n")
+    it_console = spanned.__rich_console__(console, opts)
+    assert isinstance(it_console, Iterator)
+    first_console_seg = next(it_console)
+    rest_console_segs = [first_console_seg, *it_console]
+    assert rest_console_segs == list(
+        _ForcedSlowText(
+            "中文 🚀", style="bold", spans=[Span(0, 2, "cyan")], end="\n"
+        ).__rich_console__(console, opts)
+    )
+
+    it_render = spanned.render(console, end="\n")
+    assert isinstance(it_render, Iterator)
+    first_render_seg = next(it_render)
+    assert [first_render_seg, *it_render] == _reference_text_render(
+        spanned, console, end="\n"
+    )
+
+    cell_len_calls = 0
+    resolve_calls = 0
+    real_cell_len = cell_len
+    real_resolve = _resolve_unicode_version
+
+    def _counting_cell_len(text: str, unicode_version: str = "auto") -> int:
+        nonlocal cell_len_calls
+        cell_len_calls += 1
+        return real_cell_len(text, unicode_version)
+
+    def _counting_resolve(version: str = "auto") -> str:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return real_resolve(version)
+
+    monkeypatch.setattr(rich_text, "cell_len", _counting_cell_len)
+    monkeypatch.setattr(rich_text, "_resolve_unicode_version", _counting_resolve)
+
+    # plain_len * 2 <= width with justify in ("default", "full") skips cell_len & version resolution
+    fast_justifies: tuple[JustifyMethod, ...] = ("default", "full")
+    for plain, width in (("", 1), ("中文🚀", 6), ("北京节点 🚀", 14)):
+        for justify in fast_justifies:
+            cell_len_calls = 0
+            resolve_calls = 0
+            case_opts = console.options.update(
+                width=width, justify=justify, overflow="fold"
+            )
+            fast = Text(
+                plain,
+                style="green",
+                spans=[Span(0, len(plain), "bold")] if plain else [],
+            )
+            slow = _ForcedSlowText(
+                plain,
+                style="green",
+                spans=[Span(0, len(plain), "bold")] if plain else [],
+            )
+            fast_segs = list(fast.__rich_console__(console, case_opts))
+            assert cell_len_calls == 0
+            assert resolve_calls == 0
+            slow_segs = list(slow.__rich_console__(console, case_opts))
+            assert fast_segs == slow_segs
+
+    # Positive control: plain_len * 2 > width or justify="left" still measures via cell_len
+    cell_len_calls = 0
+    resolve_calls = 0
+    list(
+        Text("中文🚀").__rich_console__(
+            console, console.options.update(width=5, justify="default")
+        )
+    )
+    assert cell_len_calls >= 1
+    assert resolve_calls >= 1
+
+    cell_len_calls = 0
+    resolve_calls = 0
+    list(
+        Text("中文🚀").__rich_console__(
+            console, console.options.update(width=10, justify="left")
+        )
+    )
+    assert cell_len_calls >= 1
+    assert resolve_calls >= 1
+
+
+def test_text_rich_measure_resolves_unicode_version_at_most_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text.__rich_measure__ resolves Unicode version at most once per call on multi-line CJK text."""
+    console = _make_themed_console(width=60)
+    opts = console.options
+    resolve_calls = 0
+    real_resolve = _resolve_unicode_version
+
+    def _counting_resolve(version: str = "auto") -> str:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return real_resolve(version)
+
+    monkeypatch.setattr(rich_text, "_resolve_unicode_version", _counting_resolve)
+    monkeypatch.setattr(rich_cells, "_resolve_unicode_version", _counting_resolve)
+
+    # Pure printable ASCII multi-line resolves version 0 times
+    resolve_calls = 0
+    assert Text("hello world\nfoo bar\nbaz").__rich_measure__(
+        console, opts
+    ) == Measurement(5, 11)
+    assert resolve_calls == 0
+
+    # Multi-line CJK/emoji with and without tabs resolves version at most once
+    samples = (
+        "第一行 中文 测试\n第二行 日本語 🚀\n第三行 👩\u200d🔧 正常",
+        "北京节点\tauth-api\t正常\n上海节点\tweb-api\t异常\n深圳节点\t\u200d🔥",
+    )
+    for sample in samples:
+        resolve_calls = 0
+        measured = Text(sample).__rich_measure__(console, opts)
+        assert resolve_calls == 1
+        expanded = Text(sample)
+        expanded.expand_tabs(console.tab_size)
+        expected_max = max(cell_len(line) for line in expanded.plain.splitlines())
+        expected_min = max(cell_len(word) for word in sample.split())
+        assert measured == Measurement(expected_min, expected_max)
+
+    # Parity across all 21 UNICODE_VERSIONS
+    for version in UNICODE_VERSIONS:
+        monkeypatch.setenv("UNICODE_VERSION", version)
+        sample = "🚀 ☝\U0001f3fd\n☀\ufe0f 🇨🇳\n\u200d🔥 中文"
+        resolve_calls = 0
+        measured = Text(sample).__rich_measure__(console, opts)
+        assert resolve_calls == 1
+        expected_max = max(cell_len(line, version) for line in sample.splitlines())
+        expected_min = max(cell_len(word, version) for word in sample.split())
+        assert measured == Measurement(expected_min, expected_max)
+
+
+def test_text_wrap_skips_redundant_truncate_for_left_center_right_justify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text.wrap skips the redundant second line.truncate() for left/center/right justify on exact Text."""
+    console = _make_themed_console(width=12)
+    truncate_calls = 0
+    real_truncate = Text.truncate
+
+    def _counting_truncate(
+        self: Text,
+        max_width: int,
+        *,
+        overflow: OverflowMethod | None = None,
+        pad: bool = False,
+    ) -> None:
+        nonlocal truncate_calls
+        truncate_calls += 1
+        real_truncate(self, max_width, overflow=overflow, pad=pad)
+
+    monkeypatch.setattr(Text, "truncate", _counting_truncate)
+
+    all_justifies: tuple[JustifyMethod, ...] = (
+        "left",
+        "center",
+        "right",
+        "default",
+        "full",
+    )
+    for justify in all_justifies:
+        truncate_calls = 0
+        Text("第一行\n第二行", style="cyan").wrap(console, 10, justify=justify)
+        # Exactly 1 truncate per line (never 2!)
+        assert truncate_calls == 2
+
+    # Text subclass still runs the trailing truncate loop in Text.wrap (4 calls for 2 lines)
+    truncate_calls = 0
+    _ForcedSlowText("line1\nline2").wrap(console, 10, justify="left")
+    assert truncate_calls == 4
+
+    # Parity across edge inputs, widths, justifies, and overflows
+    monkeypatch.setattr(Text, "truncate", real_truncate)
+    samples = (
+        "hello world",
+        "你好世界测试",
+        "🚀👩\u200d🔧 正常",
+        "\u200d🔥",
+        "a  \nb  ",
+    )
+    all_overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+    for sample in samples:
+        for width in (0, -1, 4, 10):
+            for justify in all_justifies:
+                for overflow in all_overflows:
+                    fast_lines = Text(sample, style="red").wrap(
+                        console, width, justify=justify, overflow=overflow
+                    )
+                    slow_lines = _ForcedSlowText(sample, style="red").wrap(
+                        console, width, justify=justify, overflow=overflow
+                    )
+                    assert [
+                        (line.plain, line.style, line.spans) for line in fast_lines
+                    ] == [(line.plain, line.style, line.spans) for line in slow_lines]
+
+
+def test_text_theme_get_fast_path_parity_and_subclass_get_style() -> None:
+    """theme_get style resolution matches Console.get_style on themes, invalid styles, links, and subclasses."""
+    link_obj = Style(link="https://obj")
+    input_link_ids = {link_obj._link_id: 0}
+
+    themes: tuple[Theme | None, ...] = (
+        None,
+        Theme({"": "bold"}),
+        Theme({"": Style(link="https://theme")}),
+    )
+    span_sets: tuple[list[Span], ...] = (
+        [],
+        [Span(0, 2, "[not_a_style]"), Span(2, 4, "bold red")],
+        [Span(0, 2, "link https://str"), Span(2, 4, "link https://str")],
+        [Span(0, 2, link_obj), Span(2, 4, link_obj)],
+        [
+            Span(0, 4, "bold"),
+            Span(1, 3, "[bad_overlap]"),
+            Span(2, 4, "link https://ov"),
+        ],
+    )
+    for theme in themes:
+        console = _make_themed_console(width=12, theme=theme)
+        opts = console.options.update(width=12, justify="default", overflow="fold")
+        for base_style in ("", "[not_a_style]", "bold", "link https://base", link_obj):
+            for spans in span_sets:
+                fast = Text("中文ab", style=base_style, spans=list(spans), end="\n")
+                slow = _ForcedSlowText(
+                    "中文ab", style=base_style, spans=list(spans), end="\n"
+                )
+                _assert_render_exact_parity(console, opts, fast, slow, input_link_ids)
+                _assert_segments_exact_parity(
+                    list(fast.render(console, end="\n")),
+                    _reference_text_render(fast, console, end="\n"),
+                    input_link_ids,
+                )
+
+    # Console subclass overriding get_style MUST invoke the subclass override
+    seen_styles: list[str | Style] = []
+
+    class _CustomGetStyleConsole(Console):
+        def get_style(
+            self, name: str | Style, *, default: Style | str | None = None
+        ) -> Style:
+            seen_styles.append(name)
+            if name == "magic":
+                return Style(color="magenta", bold=True)
+            return super().get_style(name, default=default)
+
+    sub_console = _CustomGetStyleConsole(
+        file=io.StringIO(),
+        width=20,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    text = Text("你好", style="magic", spans=[Span(0, 2, "magic")], end="")
+    segs = list(text.__rich_console__(sub_console, sub_console.options))
+    assert "magic" in seen_styles
+    assert segs == [Segment("你好", Style(color="magenta", bold=True))]
