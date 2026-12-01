@@ -150,6 +150,7 @@ class Inspect(JupyterMixin):
 
         items_table = Table.grid(padding=(0, 1), expand=False)
         items_table.add_column(justify="right")
+        items_table.add_column(overflow="fold")
         add_row = items_table.add_row
         highlighter = self.highlighter
 
