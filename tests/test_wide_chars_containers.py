@@ -6,12 +6,17 @@ import io
 
 import pytest
 
+import rich.cells as rich_cells
+import rich.containers as rich_containers
+import rich.text as rich_text
 from rich import box
+from rich._unicode_data import _resolve_version as _resolve_unicode_version
+from rich._unicode_data._versions import VERSIONS as UNICODE_VERSIONS
 from rich.cells import cell_len
-from rich.console import Console
+from rich.console import Console, JustifyMethod, OverflowMethod
 from rich.containers import Lines
 from rich.control import STRIP_CONTROL_CODES
-from rich.style import Style
+from rich.style import Style, StyleType
 from rich.table import Table
 from rich.text import Span, Text
 
@@ -689,3 +694,252 @@ def test_full_justify_all_c0_del_c1_control_codes_space_boundaries() -> None:
         cjk_lines.justify(console, 16, justify="full")
         assert cjk_lines[0].plain == f"中文        {ctrl}测试"
         assert cell_len(cjk_lines[0].plain) == 16
+
+
+class _RefText(Text):
+    """Trivial Text subclass that bypasses exact-Text fast paths for differential parity."""
+
+
+def _snapshot_justified(lines: Lines, console: Console) -> list[
+    tuple[
+        str,
+        int,
+        list[Span],
+        StyleType,
+        JustifyMethod | None,
+        OverflowMethod | None,
+        bool | None,
+        str,
+        int | None,
+        list[tuple[str, Style | None]],
+    ]
+]:
+    return [
+        (
+            line.plain,
+            len(line),
+            list(line.spans),
+            line.style,
+            line.justify,
+            line.overflow,
+            line.no_wrap,
+            line.end,
+            line.tab_size,
+            [(seg.text, seg.style) for seg in line.render(console, end=line.end)],
+        )
+        for line in lines
+    ]
+
+
+def test_justify_differential_parity_all_modes_widths_and_graphemes() -> None:
+    """Lines.justify on exact Text matches _RefText across all 4 justify x 4 overflow x widths and wide graphemes."""
+    console = _make_console(width=20)
+    justifies: tuple[JustifyMethod, ...] = ("left", "center", "right", "full")
+    overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+    widths = (0, 1, 2, 3, 5, 8, 12, 20)
+    samples = (
+        "",
+        "   ",
+        "hello",
+        "hello world  ",
+        "中文",
+        "中文 测试  ",
+        "🚀🔥",
+        "👨\u200d👩\u200d👧\u200d👦",
+        "❤\ufe0f",
+        "⚠\ufe0f",
+        "☝\U0001f3fd",
+        "🇨🇳🇺🇸",
+        "e\u0301",
+        "\u3000" * 5,
+        "a\x00b",
+        "  a b  ",
+        "  中文 测试  ",
+    )
+
+    for sample in samples:
+        span_variants: list[list[Span]] = [[]]
+        if sample:
+            span_variants.append(
+                [Span(0, len(sample), "bold"), Span(0, max(1, len(sample) // 2), "red")]
+            )
+        for spans in span_variants:
+            for width in widths:
+                for justify in justifies:
+                    for overflow in overflows:
+                        fast_items = [
+                            Text(sample, style="cyan", spans=list(spans)),
+                            Text("tail 中文", style="green"),
+                        ]
+                        ref_items = [
+                            _RefText(sample, style="cyan", spans=list(spans)),
+                            _RefText("tail 中文", style="green"),
+                        ]
+                        fast_lines = Lines(fast_items)
+                        ref_lines = Lines(ref_items)
+                        fast_lines.justify(
+                            console, width, justify=justify, overflow=overflow
+                        )
+                        ref_lines.justify(
+                            console, width, justify=justify, overflow=overflow
+                        )
+                        assert _snapshot_justified(
+                            fast_lines, console
+                        ) == _snapshot_justified(ref_lines, console)
+
+
+def test_justify_leading_zwj_theorem_guard_parity() -> None:
+    """Leading-ZWJ and zero-width+ZWJ strings match _RefText under center & right justification."""
+    console = _make_console(width=20)
+    samples = (
+        "\u200dA",
+        "\u0301\u200dA",
+        "  \u200dA  ",
+        "\u200d🔥",
+        "\u200d",
+        "\x00\u200dA",
+    )
+    justifies: tuple[JustifyMethod, ...] = ("center", "right")
+    overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+    widths = (0, 1, 2, 3, 5, 8, 12)
+
+    for sample in samples:
+        spans = [Span(0, len(sample), "bold magenta")]
+        for width in widths:
+            for justify in justifies:
+                for overflow in overflows:
+                    fast = Lines([Text(sample, spans=list(spans))])
+                    ref = Lines([_RefText(sample, spans=list(spans))])
+                    fast.justify(console, width, justify=justify, overflow=overflow)
+                    ref.justify(console, width, justify=justify, overflow=overflow)
+                    assert _snapshot_justified(fast, console) == _snapshot_justified(
+                        ref, console
+                    )
+
+
+def test_justify_text_subclass_override_hooks_still_called() -> None:
+    """Lines.justify still calls overridden truncate/rstrip/pad_left/pad_right on Text subclasses."""
+    console = _make_console(width=12)
+    calls: list[str] = []
+
+    class _TrackedText(Text):
+        def truncate(
+            self,
+            max_width: int,
+            *,
+            overflow: OverflowMethod | None = None,
+            pad: bool = False,
+        ) -> None:
+            calls.append(f"truncate:{pad}")
+            super().truncate(max_width, overflow=overflow, pad=pad)
+
+        def rstrip(self) -> None:
+            calls.append("rstrip")
+            super().rstrip()
+
+        def pad_left(self, count: int, character: str = " ") -> None:
+            calls.append(f"pad_left:{count}")
+            super().pad_left(count, character)
+
+        def pad_right(self, count: int, character: str = " ") -> None:
+            calls.append(f"pad_right:{count}")
+            super().pad_right(count, character)
+
+    subclass_cases: tuple[tuple[JustifyMethod, list[str]], ...] = (
+        ("left", ["truncate:True"]),
+        ("center", ["rstrip", "truncate:False", "pad_left:3", "pad_right:3"]),
+        ("right", ["rstrip", "truncate:False", "pad_left:6"]),
+        ("full", ["rstrip"]),
+    )
+    for justify, expected_calls in subclass_cases:
+        calls.clear()
+        lines = Lines([_TrackedText("中文 "), _TrackedText("last")])
+        if justify != "full":
+            lines = Lines([_TrackedText("中文 ")])
+        lines.justify(console, 10, justify=justify, overflow="fold")
+        assert calls == expected_calls
+
+
+def test_justify_live_unicode_version_flips_all_21_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lines.justify tracks live UNICODE_VERSION env flips across all 21 Unicode versions."""
+    console = _make_console(width=16)
+    samples = ("☝\U0001f3fd", "❤\ufe0f", "⚠\ufe0f", "🇨🇳🇺🇸", "\u200d🔥", "中文 测试")
+    justifies: tuple[JustifyMethod, ...] = ("left", "center", "right", "full")
+    overflows: tuple[OverflowMethod, ...] = ("fold", "ellipsis", "ignore")
+
+    for version in UNICODE_VERSIONS:
+        monkeypatch.setenv("UNICODE_VERSION", version)
+        for sample in samples:
+            for width in (1, 2, 6, 12):
+                for justify in justifies:
+                    for overflow in overflows:
+                        fast = Lines([Text(sample), Text("end")])
+                        ref = Lines([_RefText(sample), _RefText("end")])
+                        fast.justify(console, width, justify=justify, overflow=overflow)
+                        ref.justify(console, width, justify=justify, overflow=overflow)
+                        assert _snapshot_justified(
+                            fast, console
+                        ) == _snapshot_justified(ref, console)
+
+
+def test_justify_single_measure_and_lazy_unicode_version_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lines.justify skips cell_len & version resolution on printable ASCII and measures/resolves once on CJK."""
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    console = _make_console(width=20)
+    cell_len_calls = 0
+    resolve_calls = 0
+    real_cell_len = rich_cells.cell_len
+    real_resolve = _resolve_unicode_version
+
+    def _counting_cell_len(text: str, unicode_version: str = "auto") -> int:
+        nonlocal cell_len_calls
+        cell_len_calls += 1
+        return real_cell_len(text, unicode_version)
+
+    def _counting_resolve(version: str = "auto") -> str:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return real_resolve(version)
+
+    monkeypatch.setattr(rich_containers, "cell_len", _counting_cell_len)
+    monkeypatch.setattr(rich_text, "cell_len", _counting_cell_len)
+    monkeypatch.setattr(rich_cells, "_resolve_unicode_version", _counting_resolve)
+    monkeypatch.setattr(rich_text, "_resolve_unicode_version", _counting_resolve)
+    monkeypatch.setattr(
+        rich_containers, "_resolve_unicode_version", _counting_resolve, raising=False
+    )
+
+    # Pure printable ASCII: 0 cell_len calls and 0 version resolutions across all 4 justify modes
+    all_justifies: tuple[JustifyMethod, ...] = ("left", "center", "right", "full")
+    for justify in all_justifies:
+        cell_len_calls = 0
+        resolve_calls = 0
+        ascii_lines = Lines([Text("hello world"), Text("foo bar"), Text("last")])
+        ascii_lines.justify(console, 20, justify=justify, overflow="fold")
+        assert cell_len_calls == 0, f"expected 0 cell_len calls for ASCII {justify}"
+        assert resolve_calls == 0, f"expected 0 resolve calls for ASCII {justify}"
+
+    # Multi-line CJK: resolves UNICODE_VERSION at most once and measures each line at most once for center/right
+    for justify in all_justifies:
+        cell_len_calls = 0
+        resolve_calls = 0
+        cjk_lines = Lines(
+            [
+                Text("中文 测试"),
+                Text("日本語 テスト"),
+                Text("한국어 테스트"),
+                Text("末行"),
+            ]
+        )
+        cjk_lines.justify(console, 20, justify=justify, overflow="fold")
+        assert (
+            resolve_calls == 1
+        ), f"expected 1 resolve call for CJK {justify}, got {resolve_calls}"
+        if justify in ("center", "right"):
+            assert cell_len_calls == len(
+                cjk_lines
+            ), f"expected 1 cell_len per line for CJK {justify}, got {cell_len_calls}"

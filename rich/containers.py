@@ -9,12 +9,24 @@ if TYPE_CHECKING:
         RenderResult,
         RenderableType,
     )
-    from .text import Text
+    from .text import Span, Text
 
-from .cells import cell_len, split_graphemes
+from ._unicode_data import _resolve_version as _resolve_unicode_version
+from .cells import cell_len, get_character_cell_size, set_cell_size, split_graphemes
 from .measure import Measurement
 
 T = TypeVar("T")
+
+_TEXT_TYPES: "tuple[type[Text], type[Span]] | None" = None
+
+
+def _get_text_types() -> "tuple[type[Text], type[Span]]":
+    global _TEXT_TYPES
+    if _TEXT_TYPES is None:
+        from .text import Span, Text
+
+        _TEXT_TYPES = (Text, Span)
+    return _TEXT_TYPES
 
 
 def _is_control_char(character: str) -> bool:
@@ -115,30 +127,122 @@ class Lines:
             overflow (str, optional): Default overflow for text: "crop", "fold", or "ellipsis". Defaults to "fold".
 
         """
+        self._justify_resolved(console, width, justify, overflow, None)
+
+    def _justify_resolved(
+        self,
+        console: "Console",
+        width: int,
+        justify: "JustifyMethod" = "left",
+        overflow: "OverflowMethod" = "fold",
+        resolved_version: str | None = None,
+    ) -> str | None:
+        _Text, _Span = _get_text_types()
         if justify == "left":
             for line in self._lines:
-                line.truncate(width, overflow=overflow, pad=True)
-        elif justify == "center":
+                if type(line) is _Text:
+                    resolved_version = line._truncate_resolved(
+                        width, overflow, True, resolved_version
+                    )
+                else:
+                    line.truncate(width, overflow=overflow, pad=True)
+        elif justify == "center" or justify == "right":
+            is_center = justify == "center"
             for line in self._lines:
-                line.rstrip()
-                line.truncate(width, overflow=overflow)
-                line.pad_left((width - cell_len(line.plain)) // 2)
-                line.pad_right(width - cell_len(line.plain))
-        elif justify == "right":
-            for line in self._lines:
-                line.rstrip()
-                line.truncate(width, overflow=overflow)
-                line.pad_left(width - cell_len(line.plain))
+                if type(line) is not _Text:
+                    line.rstrip()
+                    line.truncate(width, overflow=overflow)
+                    if is_center:
+                        line.pad_left((width - cell_len(line.plain)) // 2)
+                        line.pad_right(width - cell_len(line.plain))
+                    else:
+                        line.pad_left(width - cell_len(line.plain))
+                    continue
+                plain = line.plain
+                if plain and plain[-1].isspace():
+                    line.rstrip()
+                    plain = line.plain
+                _overflow = overflow or line.overflow or "fold"
+                if width <= 0:
+                    if _overflow != "ignore":
+                        line.plain = ""
+                    continue
+                if plain.isascii() and plain.isprintable():
+                    length = len(plain)
+                    if _overflow != "ignore" and length > width:
+                        if _overflow == "ellipsis":
+                            line.plain = f"{plain[: width - 1]}…"
+                        else:
+                            line.plain = plain[:width]
+                        continue
+                    excess = width - length
+                    if excess > 0:
+                        if is_center:
+                            left = excess // 2
+                            right = excess - left
+                            if left:
+                                padded = f"{' ' * left}{plain}{' ' * right}"
+                                line._text = [padded]
+                                line._length = len(padded)
+                                if line._spans:
+                                    line._spans[:] = [
+                                        _Span(start + left, end + left, style)
+                                        for start, end, style in line._spans
+                                    ]
+                            else:
+                                line.pad_right(right)
+                        else:
+                            line.pad_left(excess)
+                else:
+                    if resolved_version is None:
+                        resolved_version = _resolve_unicode_version("auto")
+                    length = cell_len(plain, resolved_version)
+                    if _overflow != "ignore" and length > width:
+                        if _overflow == "ellipsis":
+                            line.plain = (
+                                set_cell_size(plain, width - 1, resolved_version) + "…"
+                            )
+                        else:
+                            line.plain = set_cell_size(plain, width, resolved_version)
+                        continue
+                    excess = width - length
+                    if excess > 0:
+                        if is_center:
+                            left = excess // 2
+                            if (
+                                left > 0
+                                and plain
+                                and "\u200d" in plain
+                                and get_character_cell_size(plain[0], resolved_version)
+                                == 0
+                            ):
+                                line.pad_left(left)
+                                line.pad_right(
+                                    width - cell_len(line.plain, resolved_version)
+                                )
+                            else:
+                                right = excess - left
+                                if left:
+                                    padded = f"{' ' * left}{plain}{' ' * right}"
+                                    line._text = [padded]
+                                    line._length = len(padded)
+                                    if line._spans:
+                                        line._spans[:] = [
+                                            _Span(start + left, end + left, style)
+                                            for start, end, style in line._spans
+                                        ]
+                                else:
+                                    line.pad_right(right)
+                        else:
+                            line.pad_left(excess)
         elif justify == "full":
-            from .text import Text
-
             for line_index, line in enumerate(self._lines):
                 if line_index == len(self._lines) - 1:
                     break
                 line.rstrip()
                 plain = line.plain
-                tokens: list[Text] = []
-                words: list[Text] | None = None
+                tokens: "list[Text]" = []
+                words: "list[Text] | None" = None
                 words_size = 0
                 if " " in plain:
                     if plain.isascii():
@@ -150,13 +254,23 @@ class Lines:
                             else:
                                 body = line
                             words = list(body.split(" "))
-                            words_size = leading_len + (
-                                sum(len(word.plain) for word in words)
-                                if plain.isprintable()
-                                else sum(cell_len(word.plain) for word in words)
-                            )
+                            if plain.isprintable():
+                                words_size = leading_len + sum(
+                                    len(word.plain) for word in words
+                                )
+                            else:
+                                if resolved_version is None:
+                                    resolved_version = _resolve_unicode_version("auto")
+                                words_size = leading_len + sum(
+                                    cell_len(word.plain, resolved_version)
+                                    for word in words
+                                )
                     else:
-                        grapheme_spans, total_width = split_graphemes(plain)
+                        if resolved_version is None:
+                            resolved_version = _resolve_unicode_version("auto")
+                        grapheme_spans, total_width = split_graphemes(
+                            plain, resolved_version
+                        )
                         leading_len = 0
                         for start, end, _ in grapheme_spans:
                             if plain[start] == " ":
@@ -205,11 +319,12 @@ class Lines:
                                 console, 0
                             )
                             space_style = style if style == next_style else line.style
-                            tokens.append(Text(" " * spaces[index], style=space_style))
-                self[line_index] = Text(
+                            tokens.append(_Text(" " * spaces[index], style=space_style))
+                self[line_index] = _Text(
                     justify=line.justify,
                     overflow=line.overflow,
                     no_wrap=line.no_wrap,
                     end=line.end,
                     tab_size=line.tab_size,
                 ).join(tokens)
+        return resolved_version

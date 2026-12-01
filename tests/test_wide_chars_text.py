@@ -9,7 +9,9 @@ from typing import cast
 
 import pytest
 
+import rich._wrap as rich_wrap
 import rich.cells as rich_cells
+import rich.containers as rich_containers
 import rich.control as rich_control
 import rich.text as rich_text
 from rich import box
@@ -2813,17 +2815,17 @@ def test_text_render_direct_parity_disjoint_overlapping_and_links() -> None:
 def test_text_fast_paths_bypass_wrap_join_and_default_justify(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Single-line styled/span Text bypasses wrap & join; 1-line wrapped bypasses join; default justify skips Lines.justify."""
+    """Single-line styled/span Text bypasses wrap & join; 1-line wrapped bypasses join; default justify skips Lines._justify_resolved."""
     console = _make_themed_console(width=20)
     wrap_calls = 0
     join_calls = 0
     justify_calls = 0
 
-    real_wrap = Text.wrap
+    real_wrap_resolved = Text._wrap_resolved
     real_join = Text.join
-    real_justify = Lines.justify
+    real_justify_resolved = Lines._justify_resolved
 
-    def _counting_wrap(
+    def _counting_wrap_resolved(
         self: Text,
         console: Console,
         width: int,
@@ -2832,10 +2834,11 @@ def test_text_fast_paths_bypass_wrap_join_and_default_justify(
         overflow: OverflowMethod | None = None,
         tab_size: int = 8,
         no_wrap: bool | None = None,
-    ) -> Lines:
+        resolved_version: str | None = None,
+    ) -> tuple[Lines, str | None]:
         nonlocal wrap_calls
         wrap_calls += 1
-        return real_wrap(
+        return real_wrap_resolved(
             self,
             console,
             width,
@@ -2843,6 +2846,7 @@ def test_text_fast_paths_bypass_wrap_join_and_default_justify(
             overflow=overflow,
             tab_size=tab_size,
             no_wrap=no_wrap,
+            resolved_version=resolved_version,
         )
 
     def _counting_join(self: Text, lines: list[Text] | Lines) -> Text:
@@ -2850,20 +2854,23 @@ def test_text_fast_paths_bypass_wrap_join_and_default_justify(
         join_calls += 1
         return real_join(self, lines)
 
-    def _counting_justify(
+    def _counting_justify_resolved(
         self: Lines,
         console: Console,
         width: int,
         justify: JustifyMethod = "left",
         overflow: OverflowMethod = "fold",
-    ) -> None:
+        resolved_version: str | None = None,
+    ) -> str | None:
         nonlocal justify_calls
         justify_calls += 1
-        real_justify(self, console, width, justify=justify, overflow=overflow)
+        return real_justify_resolved(
+            self, console, width, justify, overflow, resolved_version
+        )
 
-    monkeypatch.setattr(Text, "wrap", _counting_wrap)
+    monkeypatch.setattr(Text, "_wrap_resolved", _counting_wrap_resolved)
     monkeypatch.setattr(Text, "join", _counting_join)
-    monkeypatch.setattr(Lines, "justify", _counting_justify)
+    monkeypatch.setattr(Lines, "_justify_resolved", _counting_justify_resolved)
 
     # 1. Pre-wrap fast path handles styled ASCII, CJK/emoji, disjoint & overlapping spans without wrap/join
     for sample_text in (
@@ -2881,7 +2888,7 @@ def test_text_fast_paths_bypass_wrap_join_and_default_justify(
     assert wrap_calls == 0
     assert join_calls == 0
 
-    # 2. Post-wrap 1-line join bypass: 1-line text forced through wrap() skips Text("\n").join(lines)
+    # 2. Post-wrap 1-line join bypass: 1-line text forced through _wrap_resolved() skips Text("\n").join(lines)
     cropped_text = Text(
         "hello world",
         style="red",
@@ -2896,7 +2903,7 @@ def test_text_fast_paths_bypass_wrap_join_and_default_justify(
     assert join_calls == 0
     assert justify_calls == 0
 
-    # Multi-line wrapped text still joins lines (sanity check on instrumentation)
+    # Multi-line wrapped styled text still joins lines (sanity check on instrumentation)
     multiline_text = Text("hello world", style="red", overflow="fold")
     list(
         console.render(
@@ -2907,7 +2914,7 @@ def test_text_fast_paths_bypass_wrap_join_and_default_justify(
     assert join_calls == 1
     assert justify_calls == 0
 
-    # 3. Text.wrap with justify="default" skips Lines.justify, while justify="left" calls it
+    # 3. Text.wrap with justify="default" skips Lines._justify_resolved, while justify="left" calls it
     justify_calls = 0
     Text("line1\nline2", style="cyan").wrap(console, 20, justify="default")
     assert justify_calls == 0
@@ -3103,18 +3110,19 @@ def test_text_wrap_skips_redundant_truncate_for_left_center_right_justify(
         truncate_calls = 0
         resolved_calls = 0
         Text("第一行\n第二行", style="cyan").wrap(console, 10, justify=justify)
-        # Exactly 1 truncate per line (never 2!)
-        assert resolved_calls == 2
-        if justify in ("left", "center", "right"):
-            assert truncate_calls == 2
+        # Never calls public truncate() on exact Text; skips redundant second truncate!
+        assert truncate_calls == 0
+        if justify in ("left", "full"):
+            assert resolved_calls == 2
         else:
-            assert truncate_calls == 0
+            # center/right inline single-measure justify; default skips via already_fits
+            assert resolved_calls == 0
 
-    # Text subclass still runs the trailing truncate loop in Text.wrap (4 calls for 2 lines)
+    # Text subclass still runs the trailing truncate loop in Text.wrap (2 in justify + 2 trailing)
     truncate_calls = 0
     resolved_calls = 0
     _ForcedSlowText("line1\nline2").wrap(console, 10, justify="left")
-    assert truncate_calls == 4
+    assert truncate_calls == 2
     assert resolved_calls == 4
 
     # Parity across edge inputs, widths, justifies, and overflows
@@ -3718,3 +3726,305 @@ def test_text_truncate_and_wrap_fast_paths_and_unicode_versions_parity(
     assert len(wrapped) == 1
     assert wrapped[0].spans == [Span(0, 2, "bold")]
     assert src.spans == orig_spans
+
+
+def test_wrap_and_render_wrapped_console_differential_parity_full_matrix() -> None:
+    """Text.wrap and __rich_console__ match _ForcedSlowText across all justify/overflow/width/grapheme combinations."""
+    console = _make_themed_console(width=20)
+    justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+    overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+    widths = (0, 1, 2, 3, 5, 8, 12, 20)
+    samples = (
+        "",
+        "hello world foo bar",
+        "supercalifragilistic",
+        "中",
+        "中文  ",
+        "一二三四五六七八九十",
+        "中文 测试\n日本語 テスト\n第三行 🚀",
+        "👨\u200d👩\u200d👧\u200d👦 ❤\ufe0f ⚠\ufe0f ☝\U0001f3fd 🇨🇳🇺🇸 e\u0301",
+        "\u3000" * 5,
+        "\u200dA",
+        "\u0301\u200dA",
+        "  \u200dA  ",
+        "a b c\nd e f\ng h",
+    )
+
+    for sample in samples:
+        for style, spans in (
+            ("", []),
+            ("cyan", []),
+            ("", [Span(0, len(sample), "bold")] if sample else []),
+        ):
+            for end in ("\n", ""):
+                for width in widths:
+                    options = console.options.update(width=max(width, 1))
+                    if width == 0:
+                        options = options.update(max_width=0)
+                    for justify in justifies:
+                        for overflow in overflows:
+                            for no_wrap in (False, True):
+                                fast = Text(
+                                    sample,
+                                    style=style,
+                                    spans=list(spans),
+                                    end=end,
+                                )
+                                slow = _ForcedSlowText(
+                                    sample,
+                                    style=style,
+                                    spans=list(spans),
+                                    end=end,
+                                )
+                                fast_lines = fast.wrap(
+                                    console,
+                                    width,
+                                    justify=justify,
+                                    overflow=overflow,
+                                    no_wrap=no_wrap,
+                                )
+                                slow_lines = slow.wrap(
+                                    console,
+                                    width,
+                                    justify=justify,
+                                    overflow=overflow,
+                                    no_wrap=no_wrap,
+                                )
+                                assert _snapshot_lines(fast_lines) == _snapshot_lines(
+                                    slow_lines
+                                )
+
+                                render_opts = options.update(
+                                    justify=justify,
+                                    overflow=overflow,
+                                    no_wrap=no_wrap,
+                                )
+                                fast_segs = list(
+                                    fast.__rich_console__(console, render_opts)
+                                )
+                                slow_segs = list(
+                                    slow.__rich_console__(console, render_opts)
+                                )
+                                assert fast_segs == slow_segs
+
+
+def test_wrap_already_fits_guard_single_long_word_and_width_one_cjk() -> None:
+    """Single long words with fold=False and width=1 wide CJK still truncate when divide_line returns []."""
+    console = _make_console(width=10)
+
+    # Single long ASCII word with overflow=crop / ellipsis (divide_line returns [])
+    assert divide_line("supercalifragilistic", 5, fold=False) == []
+    ascii_long_cases: tuple[tuple[OverflowMethod, str], ...] = (
+        ("crop", "super"),
+        ("ellipsis", "supe…"),
+    )
+    for overflow, expected in ascii_long_cases:
+        wrapped = Text("supercalifragilistic").wrap(console, 5, overflow=overflow)
+        assert [line.plain for line in wrapped] == [expected]
+
+    # Single long wide-emoji word with overflow=crop / ellipsis (divide_line returns [])
+    assert divide_line("🚀🚀🚀🚀🚀", 5, fold=False) == []
+    emoji_long_cases: tuple[tuple[OverflowMethod, str], ...] = (
+        ("crop", "🚀🚀 "),
+        ("ellipsis", "🚀🚀…"),
+    )
+    for overflow, expected in emoji_long_cases:
+        wrapped = Text("🚀🚀🚀🚀🚀").wrap(console, 5, overflow=overflow)
+        assert [line.plain for line in wrapped] == [expected]
+
+    # width=1 wide CJK "中" with fold/crop/ellipsis (divide_line returns [])
+    assert divide_line("中", 1, fold=True) == []
+    width_one_cases: tuple[tuple[OverflowMethod, str], ...] = (
+        ("fold", " "),
+        ("crop", " "),
+        ("ellipsis", "…"),
+    )
+    for overflow, expected in width_one_cases:
+        wrapped = Text("中").wrap(console, 1, overflow=overflow)
+        assert [line.plain for line in wrapped] == [expected]
+
+    # CJK with trailing spaces where codepoint len <= width but cell_len > width
+    assert divide_line("中文  ", 5, fold=False) == []
+    trailing_cjk_cases: tuple[tuple[OverflowMethod, str], ...] = (
+        ("crop", "中文 "),
+        ("ellipsis", "中文…"),
+    )
+    for overflow, expected in trailing_cjk_cases:
+        wrapped = Text("中文  ").wrap(console, 5, overflow=overflow)
+        assert [line.plain for line in wrapped] == [expected]
+
+
+def test_wrap_and_console_render_subclass_override_hooks() -> None:
+    """Text subclasses overriding wrap/truncate/rstrip/pad_left/pad_right keep exact dispatch."""
+    console = _make_console(width=8)
+    wrap_calls = 0
+
+    class _CustomWrapText(Text):
+        def wrap(
+            self,
+            console: Console,
+            width: int,
+            *,
+            justify: JustifyMethod | None = None,
+            overflow: OverflowMethod | None = None,
+            tab_size: int = 8,
+            no_wrap: bool | None = None,
+        ) -> Lines:
+            nonlocal wrap_calls
+            wrap_calls += 1
+            return super().wrap(
+                console,
+                width,
+                justify=justify,
+                overflow=overflow,
+                tab_size=tab_size,
+                no_wrap=no_wrap,
+            )
+
+    sub = _CustomWrapText("first line\nsecond line\nthird line")
+    segs = list(sub.__rich_console__(console, console.options))
+    assert wrap_calls == 1
+    assert segs == [
+        Segment("first \nline\nsecond \nline\nthird \nline"),
+        Segment("\n"),
+    ]
+
+
+def test_wrap_live_unicode_version_flips_all_21_versions_all_justifies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text.wrap and __rich_console__ match _ForcedSlowText across all 21 live UNICODE_VERSION env flips."""
+    console = _make_themed_console(width=12)
+    justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+    overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+    sample = "☝\U0001f3fd ❤\ufe0f ⚠\ufe0f 🇨🇳🇺🇸\n\u200d🔥 简体中文 测试"
+
+    for version in UNICODE_VERSIONS:
+        monkeypatch.setenv("UNICODE_VERSION", version)
+        for width in (1, 4, 8):
+            for justify in justifies:
+                for overflow in overflows:
+                    fast = Text(sample)
+                    slow = _ForcedSlowText(sample)
+                    assert _snapshot_lines(
+                        fast.wrap(console, width, justify=justify, overflow=overflow)
+                    ) == _snapshot_lines(
+                        slow.wrap(console, width, justify=justify, overflow=overflow)
+                    )
+                    opts = console.options.update(
+                        width=width, justify=justify, overflow=overflow
+                    )
+                    assert list(fast.__rich_console__(console, opts)) == list(
+                        slow.__rich_console__(console, opts)
+                    )
+
+
+def test_wrap_resolves_unicode_version_at_most_once_across_divide_line_and_justify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text.wrap resolves UNICODE_VERSION at most once across multi-line CJK, divide_line, and Lines._justify_resolved."""
+    monkeypatch.delenv("UNICODE_VERSION", raising=False)
+    console = _make_console(width=12)
+    resolve_calls = 0
+    real_resolve = _resolve_unicode_version
+
+    def _counting_resolve(version: str = "auto") -> str:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return real_resolve(version)
+
+    monkeypatch.setattr(rich_text, "_resolve_unicode_version", _counting_resolve)
+    monkeypatch.setattr(rich_wrap, "_resolve_version", _counting_resolve)
+    monkeypatch.setattr(rich_cells, "_resolve_unicode_version", _counting_resolve)
+    monkeypatch.setattr(
+        rich_containers, "_resolve_unicode_version", _counting_resolve, raising=False
+    )
+
+    cjk_doc = (
+        "第一行 简体中文 很长需要自动换行测试 🚀\n"
+        "第二行 日本語 テスト 文字列 换行 🇨🇳\n"
+        "第三行 한국어 테스트 문장 ❤\ufe0f\n"
+        "末行"
+    )
+    justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+    for justify in justifies:
+        for overflow in ("fold", "crop", "ellipsis"):
+            resolve_calls = 0
+            wrapped = Text(cjk_doc).wrap(
+                console, 10, justify=justify, overflow=overflow
+            )
+            assert len(wrapped) >= 4
+            assert (
+                resolve_calls <= 1
+            ), f"expected <=1 _resolve_version call for justify={justify} overflow={overflow}, got {resolve_calls}"
+
+    # Pure printable ASCII across all justify modes resolves UNICODE_VERSION 0 times
+    ascii_doc = "the quick brown fox jumps over the lazy dog\nsecond line of ascii text"
+    for justify in justifies:
+        resolve_calls = 0
+        Text(ascii_doc).wrap(console, 12, justify=justify, overflow="fold")
+        assert (
+            resolve_calls == 0
+        ), f"expected 0 _resolve_version calls for ASCII justify={justify}, got {resolve_calls}"
+
+
+def test_render_wrapped_console_spanless_multiline_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spanless unstyled multi-line Text skips Text.join for non-full justify while styled/spanned/full still join."""
+    console = _make_console(width=10)
+    join_calls = 0
+    real_join = Text.join
+
+    def _counting_join(self: Text, lines: Iterable[Text]) -> Text:
+        nonlocal join_calls
+        join_calls += 1
+        return real_join(self, lines)
+
+    monkeypatch.setattr(Text, "join", _counting_join)
+
+    doc = "hello world this wraps across lines"
+    for justify in ("default", "left", "center", "right"):
+        for end in ("\n", ""):
+            join_calls = 0
+            opts = console.options.update(width=10, justify=justify)
+            fast_segs = list(Text(doc, end=end).__rich_console__(console, opts))
+            assert join_calls == 0, f"expected 0 Text.join calls for justify={justify}"
+            slow_segs = list(
+                _ForcedSlowText(doc, end=end).__rich_console__(console, opts)
+            )
+            assert fast_segs == slow_segs
+
+    # Styled, spanned, or full-justified multi-line Text still uses Text.join path and matches _ForcedSlowText
+    fallback_cases: tuple[tuple[Text, JustifyMethod], ...] = (
+        (Text(doc, style="cyan"), "left"),
+        (Text(doc, spans=[Span(0, 5, "bold")]), "left"),
+        (Text(doc), "full"),
+    )
+    for case_text, justify in fallback_cases:
+        join_calls = 0
+        opts = console.options.update(width=10, justify=justify)
+        fast_segs = list(case_text.__rich_console__(console, opts))
+        assert join_calls >= 1
+        slow_text = _ForcedSlowText(
+            case_text.plain, style=case_text.style, spans=list(case_text.spans)
+        )
+        assert fast_segs == list(slow_text.__rich_console__(console, opts))

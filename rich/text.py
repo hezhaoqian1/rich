@@ -1271,42 +1271,63 @@ class Text(JupyterMixin):
         no_wrap: bool,
     ) -> Iterable[Segment]:
         tab_size: int = console.tab_size if self.tab_size is None else self.tab_size
-        lines = self.wrap(
-            console,
-            options.max_width,
-            justify=justify,
-            overflow=overflow,
-            tab_size=tab_size,
-            no_wrap=no_wrap,
-        )
-        if type(self) is Text and len(lines) == 1:
-            line = lines[0]
-            line_spans = line._spans
-            theme_get = _get_console_theme_get(console)
-            if not line_spans:
-                segments: list[Segment] = []
-                if not line.style:
-                    segments.append(Segment(line.plain))
-                elif line.plain:
-                    segments.append(
-                        Segment(
-                            line.plain,
-                            _resolve_joined_base_style(console, line.style, theme_get),
-                        )
-                    )
-                if self.end:
-                    segments.append(Segment(self.end))
-                return iter(segments)
-            return iter(
-                _render_spans(
-                    console,
-                    line.plain,
-                    line_spans,
-                    _resolve_joined_base_style(console, line.style, theme_get),
-                    self.end,
-                    theme_get=theme_get,
-                )
+        is_exact_text = type(self) is Text
+        if is_exact_text:
+            lines, _ = self._wrap_resolved(
+                console,
+                options.max_width,
+                justify=justify,
+                overflow=overflow,
+                tab_size=tab_size,
+                no_wrap=no_wrap,
             )
+        else:
+            lines = self.wrap(
+                console,
+                options.max_width,
+                justify=justify,
+                overflow=overflow,
+                tab_size=tab_size,
+                no_wrap=no_wrap,
+            )
+        if is_exact_text:
+            if len(lines) == 1:
+                line = lines[0]
+                line_spans = line._spans
+                theme_get = _get_console_theme_get(console)
+                if not line_spans:
+                    segments: list[Segment] = []
+                    if not line.style:
+                        segments.append(Segment(line.plain))
+                    elif line.plain:
+                        segments.append(
+                            Segment(
+                                line.plain,
+                                _resolve_joined_base_style(
+                                    console, line.style, theme_get
+                                ),
+                            )
+                        )
+                    if self.end:
+                        segments.append(Segment(self.end))
+                    return iter(segments)
+                return iter(
+                    _render_spans(
+                        console,
+                        line.plain,
+                        line_spans,
+                        _resolve_joined_base_style(console, line.style, theme_get),
+                        self.end,
+                        theme_get=theme_get,
+                    )
+                )
+            if not self._spans and not self.style and justify != "full":
+                joined = "\n".join(line.plain for line in lines._lines)
+                return iter(
+                    (Segment(joined), Segment(self.end))
+                    if self.end
+                    else (Segment(joined),)
+                )
         all_lines = Text("\n").join(lines)
         return all_lines.render(console, end=self.end)
 
@@ -2060,6 +2081,124 @@ class Text(JupyterMixin):
         self._text = [self.plain[:max_offset]]
         self._length = max_offset
 
+    def _wrap_resolved(
+        self,
+        console: "Console",
+        width: int,
+        *,
+        justify: "JustifyMethod | None" = None,
+        overflow: "OverflowMethod | None" = None,
+        tab_size: int = 8,
+        no_wrap: bool | None = None,
+        resolved_version: str | None = None,
+    ) -> tuple[Lines, str | None]:
+        wrap_justify = justify or self.justify or DEFAULT_JUSTIFY
+        wrap_overflow = overflow or self.overflow or DEFAULT_OVERFLOW
+
+        no_wrap = pick_bool(no_wrap, self.no_wrap, False) or wrap_overflow == "ignore"
+
+        is_exact_text = type(self) is Text
+        fold = wrap_overflow == "fold"
+        lines = Lines()
+        for line in self.split(allow_blank=True):
+            line_plain = line.plain
+            if "\t" in line_plain:
+                line.expand_tabs(tab_size)
+                line_plain = line.plain
+            if no_wrap:
+                if wrap_overflow == "ignore":
+                    lines.append(line)
+                    continue
+                if is_exact_text and wrap_justify == "default":
+                    resolved_version = line._truncate_resolved(
+                        width, wrap_overflow, False, resolved_version
+                    )
+                    lines.append(line)
+                    continue
+                new_lines = Lines([line])
+            else:
+                already_fits = False
+                if width <= 0:
+                    offsets: list[int] = []
+                elif len(line_plain) * 2 <= width:
+                    offsets = []
+                    already_fits = True
+                elif line_plain.isascii() and line_plain.isprintable():
+                    if len(line_plain) <= width:
+                        offsets = []
+                        already_fits = True
+                    else:
+                        offsets = divide_line(line_plain, width, fold=fold)
+                else:
+                    if resolved_version is None:
+                        resolved_version = _resolve_unicode_version("auto")
+                    if cell_len(line_plain, resolved_version) <= width:
+                        offsets = []
+                        already_fits = True
+                    else:
+                        offsets = divide_line(
+                            line_plain,
+                            width,
+                            fold=fold,
+                            unicode_version=resolved_version,
+                        )
+                if is_exact_text and not offsets:
+                    if line._spans:
+                        text_length = line._length
+                        for start, end, _ in line._spans:
+                            if start < 0 or end > text_length or start >= end:
+                                _Span = Span
+                                clamped_spans: list[Span] = []
+                                append_span = clamped_spans.append
+                                for span_start, span_end, span_style in line._spans:
+                                    if span_start < 0:
+                                        span_start = 0
+                                    if span_end > text_length:
+                                        span_end = text_length
+                                    if span_start < span_end:
+                                        append_span(
+                                            _Span(span_start, span_end, span_style)
+                                        )
+                                line._spans = clamped_spans
+                                break
+                    line.rstrip_end(width)
+                    if wrap_justify == "default":
+                        if not already_fits:
+                            resolved_version = line._truncate_resolved(
+                                width, wrap_overflow, False, resolved_version
+                            )
+                        lines.append(line)
+                        continue
+                    new_lines = Lines([line])
+                else:
+                    new_lines = line.divide(offsets)
+                    for wrapped_line in new_lines:
+                        wrapped_line.rstrip_end(width)
+            if wrap_justify != "default":
+                if is_exact_text:
+                    resolved_version = new_lines._justify_resolved(
+                        console,
+                        width,
+                        justify=wrap_justify,
+                        overflow=wrap_overflow,
+                        resolved_version=resolved_version,
+                    )
+                else:
+                    new_lines.justify(
+                        console, width, justify=wrap_justify, overflow=wrap_overflow
+                    )
+            if not (is_exact_text and wrap_justify in ("left", "center", "right")):
+                if is_exact_text:
+                    for wrapped_line in new_lines:
+                        resolved_version = wrapped_line._truncate_resolved(
+                            width, wrap_overflow, False, resolved_version
+                        )
+                else:
+                    for wrapped_line in new_lines:
+                        wrapped_line.truncate(width, overflow=wrap_overflow)
+            lines.extend(new_lines)
+        return lines, resolved_version
+
     def wrap(
         self,
         console: "Console",
@@ -2083,94 +2222,14 @@ class Text(JupyterMixin):
         Returns:
             Lines: Number of lines.
         """
-        wrap_justify = justify or self.justify or DEFAULT_JUSTIFY
-        wrap_overflow = overflow or self.overflow or DEFAULT_OVERFLOW
-
-        no_wrap = pick_bool(no_wrap, self.no_wrap, False) or wrap_overflow == "ignore"
-
-        is_exact_text = type(self) is Text
-        resolved_version: str | None = None
-        fold = wrap_overflow == "fold"
-        lines = Lines()
-        for line in self.split(allow_blank=True):
-            line_plain = line.plain
-            if "\t" in line_plain:
-                line.expand_tabs(tab_size)
-                line_plain = line.plain
-            if no_wrap:
-                if wrap_overflow == "ignore":
-                    lines.append(line)
-                    continue
-                if is_exact_text and wrap_justify == "default":
-                    resolved_version = line._truncate_resolved(
-                        width, wrap_overflow, False, resolved_version
-                    )
-                    lines.append(line)
-                    continue
-                new_lines = Lines([line])
-            else:
-                if width <= 0 or len(line_plain) * 2 <= width:
-                    offsets: list[int] = []
-                elif line_plain.isascii() and line_plain.isprintable():
-                    offsets = (
-                        []
-                        if len(line_plain) <= width
-                        else divide_line(line_plain, width, fold=fold)
-                    )
-                else:
-                    if resolved_version is None:
-                        resolved_version = _resolve_unicode_version("auto")
-                    offsets = (
-                        []
-                        if cell_len(line_plain, resolved_version) <= width
-                        else divide_line(line_plain, width, fold=fold)
-                    )
-                if is_exact_text and not offsets:
-                    if line._spans:
-                        text_length = line._length
-                        for start, end, _ in line._spans:
-                            if start < 0 or end > text_length or start >= end:
-                                _Span = Span
-                                clamped_spans: list[Span] = []
-                                append_span = clamped_spans.append
-                                for span_start, span_end, span_style in line._spans:
-                                    if span_start < 0:
-                                        span_start = 0
-                                    if span_end > text_length:
-                                        span_end = text_length
-                                    if span_start < span_end:
-                                        append_span(
-                                            _Span(span_start, span_end, span_style)
-                                        )
-                                line._spans = clamped_spans
-                                break
-                    line.rstrip_end(width)
-                    if wrap_justify == "default":
-                        resolved_version = line._truncate_resolved(
-                            width, wrap_overflow, False, resolved_version
-                        )
-                        lines.append(line)
-                        continue
-                    new_lines = Lines([line])
-                else:
-                    new_lines = line.divide(offsets)
-                    for wrapped_line in new_lines:
-                        wrapped_line.rstrip_end(width)
-            if wrap_justify != "default":
-                new_lines.justify(
-                    console, width, justify=wrap_justify, overflow=wrap_overflow
-                )
-            if not (is_exact_text and wrap_justify in ("left", "center", "right")):
-                if is_exact_text:
-                    for wrapped_line in new_lines:
-                        resolved_version = wrapped_line._truncate_resolved(
-                            width, wrap_overflow, False, resolved_version
-                        )
-                else:
-                    for wrapped_line in new_lines:
-                        wrapped_line.truncate(width, overflow=wrap_overflow)
-            lines.extend(new_lines)
-        return lines
+        return self._wrap_resolved(
+            console,
+            width,
+            justify=justify,
+            overflow=overflow,
+            tab_size=tab_size,
+            no_wrap=no_wrap,
+        )[0]
 
     def fit(self, width: int) -> Lines:
         """Fit the text in to given width by chopping in to lines.
