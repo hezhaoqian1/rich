@@ -1,7 +1,7 @@
 import re
 import sys
 from contextlib import suppress
-from typing import Iterable, NamedTuple
+from typing import Iterable, Iterator, NamedTuple
 
 from .color import Color
 from .style import Style
@@ -48,7 +48,9 @@ def _ansi_tokenize(ansi_text: str) -> Iterable[_AnsiToken]:
                 position = end + 1
                 continue
             if sgr.endswith("m"):
-                yield _AnsiToken("", sgr[1:-1], osc)
+                params = sgr[1:-1]
+                if not params.strip("0123456789;:"):
+                    yield _AnsiToken("", params, osc)
         else:
             yield _AnsiToken("", sgr, osc)
         position = end
@@ -117,6 +119,56 @@ SGR_STYLE_MAP = {
 }
 
 
+def _next_sgr_code(iter_tokens: Iterator[str]) -> int:
+    """Read the next numeric SGR parameter from a token iterator."""
+    token = next(iter_tokens)
+    if not token:
+        return 0
+    if token.isdigit():
+        return min(255, int(token))
+    raise ValueError
+
+
+def _parse_colon_sgr(token: str) -> Style | None:
+    """Parse an ITU T.416 colon-separated SGR token into a Style, if supported."""
+    parts = token.split(":")
+    if not all(part.isdigit() or not part for part in parts):
+        return None
+    head = min(255, int(parts[0]) if parts[0] else 0)
+    if head in (38, 48):
+        if len(parts) < 2:
+            return None
+        color_type = int(parts[1]) if parts[1] else 0
+        color: Color | None = None
+        if color_type == 5 and len(parts) >= 3 and parts[2]:
+            color = Color.from_ansi(min(255, int(parts[2])))
+        elif color_type == 2:
+            if len(parts) >= 6:
+                rgb_parts = parts[3:6]
+            elif len(parts) == 5 and parts[2]:
+                rgb_parts = parts[2:5]
+            else:
+                return None
+            color = Color.from_rgb(
+                min(255, int(rgb_parts[0]) if rgb_parts[0] else 0),
+                min(255, int(rgb_parts[1]) if rgb_parts[1] else 0),
+                min(255, int(rgb_parts[2]) if rgb_parts[2] else 0),
+            )
+        if color is not None:
+            return (
+                Style.from_color(color) if head == 38 else Style.from_color(None, color)
+            )
+    elif head == 4:
+        sub = int(parts[1]) if len(parts) >= 2 and parts[1] else 1
+        if sub == 0:
+            return Style.parse("not underline not underline2")
+        if sub == 2:
+            return Style.parse("underline2")
+        if sub in (1, 3, 4, 5):
+            return Style.parse("underline")
+    return None
+
+
 class AnsiDecoder:
     """Translate ANSI code in to styled Text."""
 
@@ -167,58 +219,70 @@ class AnsiDecoder:
                     if semicolon:
                         self.style = self.style.update_link(link or None)
             elif sgr is not None:
-                # Translate in to semi-colon separated codes
+                # Translate semi-colon and colon separated SGR codes
                 # Ignore invalid codes, because we want to be lenient
-                codes = [
-                    min(255, int(_code) if _code else 0)
-                    for _code in sgr.split(";")
-                    if _code.isdigit() or _code == ""
-                ]
-                iter_codes = iter(codes)
-                for code in iter_codes:
-                    if code == 0:
-                        # reset
-                        self.style = (
-                            _Style(link=self.style._link)
-                            if self.style._link
-                            else _Style.null()
-                        )
-                    elif code in SGR_STYLE_MAP:
-                        # styles
-                        self.style += _Style.parse(SGR_STYLE_MAP[code])
-                    elif code == 38:
-                        #  Foreground
-                        with suppress(StopIteration):
-                            color_type = next(iter_codes)
-                            if color_type == 5:
-                                self.style += _Style.from_color(
-                                    from_ansi(next(iter_codes))
-                                )
-                            elif color_type == 2:
-                                self.style += _Style.from_color(
-                                    from_rgb(
-                                        next(iter_codes),
-                                        next(iter_codes),
-                                        next(iter_codes),
+                iter_tokens = iter(sgr.split(";"))
+                for token in iter_tokens:
+                    if ":" in token:
+                        colon_style = _parse_colon_sgr(token)
+                        if colon_style is not None:
+                            self.style += colon_style
+                    elif token.isdigit() or token == "":
+                        code = min(255, int(token) if token else 0)
+                        if code == 0:
+                            # reset
+                            self.style = (
+                                _Style(link=self.style._link)
+                                if self.style._link
+                                else _Style.null()
+                            )
+                        elif code in SGR_STYLE_MAP:
+                            # styles
+                            self.style += _Style.parse(SGR_STYLE_MAP[code])
+                        elif code == 38:
+                            # Foreground
+                            with suppress(StopIteration, ValueError):
+                                color_type = _next_sgr_code(iter_tokens)
+                                if color_type == 5:
+                                    self.style += _Style.from_color(
+                                        from_ansi(_next_sgr_code(iter_tokens))
                                     )
-                                )
-                    elif code == 48:
-                        # Background
-                        with suppress(StopIteration):
-                            color_type = next(iter_codes)
-                            if color_type == 5:
-                                self.style += _Style.from_color(
-                                    None, from_ansi(next(iter_codes))
-                                )
-                            elif color_type == 2:
-                                self.style += _Style.from_color(
-                                    None,
-                                    from_rgb(
-                                        next(iter_codes),
-                                        next(iter_codes),
-                                        next(iter_codes),
-                                    ),
-                                )
+                                elif color_type == 2:
+                                    self.style += _Style.from_color(
+                                        from_rgb(
+                                            _next_sgr_code(iter_tokens),
+                                            _next_sgr_code(iter_tokens),
+                                            _next_sgr_code(iter_tokens),
+                                        )
+                                    )
+                        elif code == 48:
+                            # Background
+                            with suppress(StopIteration, ValueError):
+                                color_type = _next_sgr_code(iter_tokens)
+                                if color_type == 5:
+                                    self.style += _Style.from_color(
+                                        None,
+                                        from_ansi(_next_sgr_code(iter_tokens)),
+                                    )
+                                elif color_type == 2:
+                                    self.style += _Style.from_color(
+                                        None,
+                                        from_rgb(
+                                            _next_sgr_code(iter_tokens),
+                                            _next_sgr_code(iter_tokens),
+                                            _next_sgr_code(iter_tokens),
+                                        ),
+                                    )
+                        elif code == 58:
+                            # Underline color (consume parameters without leaking)
+                            with suppress(StopIteration, ValueError):
+                                color_type = _next_sgr_code(iter_tokens)
+                                if color_type == 5:
+                                    _next_sgr_code(iter_tokens)
+                                elif color_type == 2:
+                                    _next_sgr_code(iter_tokens)
+                                    _next_sgr_code(iter_tokens)
+                                    _next_sgr_code(iter_tokens)
 
         return text
 

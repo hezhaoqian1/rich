@@ -342,3 +342,215 @@ def test_from_ansi_sgr_reset_inside_osc8_renders_valid_console_and_html() -> Non
     html = console.export_html()
     assert 'href="https://example.com/文档">中文报告</a>' in html
     assert 'href="https://example.com/文档"> 🚀</a>' in html
+
+
+def test_from_ansi_sgr_58_semicolon_does_not_leak_parameters() -> None:
+    indexed = Text.from_ansi("\x1b[58;5;8m中文警告\x1b[0m")
+    assert indexed.plain == "中文警告"
+    assert indexed.spans == []
+
+    rgb = Text.from_ansi("\x1b[58;2;255;31;42m中文警告\x1b[0m")
+    assert rgb.plain == "中文警告"
+    assert rgb.spans == []
+
+    combined_indexed = Text.from_ansi("\x1b[4;58;5;8;31m波浪警告🚀\x1b[59;24;39m正常")
+    assert combined_indexed.plain == "波浪警告🚀正常"
+    assert combined_indexed.spans[0] == Span(0, 5, Style.parse("underline color(1)"))
+    trailing_style = combined_indexed.spans[1].style
+    assert isinstance(trailing_style, Style)
+    assert trailing_style.underline is False
+    assert trailing_style.blink is None
+    assert trailing_style.conceal is None
+
+    combined_rgb = Text.from_ansi("\x1b[58;2;255;31;42;1;32m重要通知\x1b[0m")
+    assert combined_rgb.plain == "重要通知"
+    assert combined_rgb.spans == [Span(0, 4, Style.parse("bold color(2)"))]
+
+
+@pytest.mark.parametrize(
+    "ansi_text",
+    [
+        "\x1b[58m中文",
+        "\x1b[58;5m中文",
+        "\x1b[58;2;255m中文",
+        "\x1b[58;2;255;31m中文",
+        "\x1b[38;5m中文",
+        "\x1b[38;2;1;2m中文",
+        "\x1b[48;2;1m中文",
+        "\x1b[38:2::10:20m中文",
+        "\x1b[38:2:10:20m中文",
+        "\x1b[38:5:m中文",
+        "\x1b[58;2;255;4:3m中文",
+    ],
+)
+def test_from_ansi_truncated_extended_color_sequences_are_safe(
+    ansi_text: str,
+) -> None:
+    text = Text.from_ansi(ansi_text)
+    assert text.plain == "中文"
+    assert text.spans == []
+
+
+def test_from_ansi_itu_t416_colon_colors() -> None:
+    standard = Text.from_ansi("\x1b[38:2::255:128:0;48:5:236m中文🚀\x1b[0m")
+    assert standard.plain == "中文🚀"
+    assert standard.spans == [
+        Span(
+            0,
+            3,
+            Style(
+                color=Color.from_rgb(255, 128, 0),
+                bgcolor=Color.from_ansi(236),
+            ),
+        )
+    ]
+
+    with_colorspace = Text.from_ansi("\x1b[38:2:0:12:34:56;48:2::78:90:123m配色\x1b[0m")
+    assert with_colorspace.plain == "配色"
+    assert with_colorspace.spans == [
+        Span(
+            0,
+            2,
+            Style(
+                color=Color.from_rgb(12, 34, 56),
+                bgcolor=Color.from_rgb(78, 90, 123),
+            ),
+        )
+    ]
+
+    shorthand = Text.from_ansi("\x1b[38:2:10:20:30m测试\x1b[0m")
+    assert shorthand.plain == "测试"
+    assert shorthand.spans == [Span(0, 2, Style(color=Color.from_rgb(10, 20, 30)))]
+
+    shorthand_bg = Text.from_ansi("\x1b[48:2:0:20:30m背景\x1b[0m")
+    assert shorthand_bg.plain == "背景"
+    assert shorthand_bg.spans == [Span(0, 2, Style(bgcolor=Color.from_rgb(0, 20, 30)))]
+
+    indexed_fg = Text.from_ansi("\x1b[38:5:196;48:5:236m标签\x1b[0m")
+    assert indexed_fg.plain == "标签"
+    assert indexed_fg.spans == [Span(0, 2, Style.parse("color(196) on color(236)"))]
+
+    clamped_and_default_zero = Text.from_ansi("\x1b[38:2::300::m红\x1b[0m")
+    assert clamped_and_default_zero.plain == "红"
+    assert clamped_and_default_zero.spans == [
+        Span(0, 1, Style(color=Color.from_rgb(255, 0, 0)))
+    ]
+
+    colon_underline_color = Text.from_ansi(
+        "\x1b[4:3;58:2::255:31:42m波浪\x1b[0m\x1b[58:5:8m普通\x1b[0m"
+    )
+    assert colon_underline_color.plain == "波浪普通"
+    assert colon_underline_color.spans == [Span(0, 2, Style.parse("underline"))]
+
+
+def test_from_ansi_colon_rgb_does_not_pollute_style_parse_cache() -> None:
+    before = Style.parse.cache_info().currsize
+    text = Text.from_ansi(
+        "\x1b[38:2::11:22:33;48:2::44:55:66m甲\x1b[38:2:77:88:99m乙\x1b[0m"
+    )
+    after = Style.parse.cache_info().currsize
+    assert text.plain == "甲乙"
+    assert text.spans == [
+        Span(
+            0,
+            1,
+            Style(
+                color=Color.from_rgb(11, 22, 33),
+                bgcolor=Color.from_rgb(44, 55, 66),
+            ),
+        ),
+        Span(
+            1,
+            2,
+            Style(
+                color=Color.from_rgb(77, 88, 99),
+                bgcolor=Color.from_rgb(44, 55, 66),
+            ),
+        ),
+    ]
+    assert after == before
+
+
+@pytest.mark.parametrize("code", ["4:", "4:1", "4:3", "4:4", "4:5"])
+def test_from_ansi_colon_underline_variants(code: str) -> None:
+    text = Text.from_ansi(f"\x1b[{code}m下划线\x1b[0m")
+    assert text.plain == "下划线"
+    assert text.spans == [Span(0, 3, Style.parse("underline"))]
+
+
+def test_from_ansi_colon_underline_transitions_and_reset() -> None:
+    text = Text.from_ansi("\x1b[4:3m波浪线\x1b[4:2m双线\x1b[4:0m正常")
+    assert text.plain == "波浪线双线正常"
+    console = Console()
+
+    curly_style = text.get_style_at_offset(console, 0)
+    assert curly_style.underline is True
+    assert curly_style.underline2 is None
+
+    double_style = text.get_style_at_offset(console, 3)
+    assert double_style.underline2 is True
+
+    normal_style = text.get_style_at_offset(console, 5)
+    assert normal_style.underline is False
+    assert normal_style.underline2 is False
+
+    standalone_double = Text.from_ansi("\x1b[4:2m双线\x1b[4:0m正常")
+    assert standalone_double.spans == [
+        Span(0, 2, Style.parse("underline2")),
+        Span(2, 4, Style.parse("not underline not underline2")),
+    ]
+
+
+def test_from_ansi_mixed_semicolon_colon_and_osc8_hyperlink() -> None:
+    text = Text.from_ansi(
+        "\x1b]8;;https://example.com/文档\x1b\\"
+        "\x1b[1;38:2::255:128:0;4:3;48:5:236m中文🚀"
+        "\x1b[0;38:5:42m续"
+        "\x1b]8;;\x1b\\\x1b[0m普通"
+    )
+    assert text.plain == "中文🚀续普通"
+    assert text.spans == [
+        Span(
+            0,
+            3,
+            Style(
+                bold=True,
+                underline=True,
+                color=Color.from_rgb(255, 128, 0),
+                bgcolor=Color.from_ansi(236),
+                link="https://example.com/文档",
+            ),
+        ),
+        Span(
+            3,
+            4,
+            Style(
+                color=Color.from_ansi(42),
+                link="https://example.com/文档",
+            ),
+        ),
+    ]
+
+
+def test_from_ansi_ignores_private_and_intermediate_csi_m_sequences() -> None:
+    modify_other_keys = Text.from_ansi("\x1b[32m\x1b[>4;2m中文\x1b[>4;0m继续\x1b[0m")
+    assert modify_other_keys.plain == "中文继续"
+    assert modify_other_keys.spans == [
+        Span(0, 2, Style.parse("color(2)")),
+        Span(2, 4, Style.parse("color(2)")),
+    ]
+
+    private_prefixes = Text.from_ansi("\x1b[31m\x1b[?4m甲\x1b[=1;2m乙\x1b[<0m丙\x1b[0m")
+    assert private_prefixes.plain == "甲乙丙"
+    assert private_prefixes.spans == [
+        Span(0, 1, Style.parse("color(1)")),
+        Span(1, 2, Style.parse("color(1)")),
+        Span(2, 3, Style.parse("color(1)")),
+    ]
+
+    intermediate_bytes = Text.from_ansi("\x1b[34m\x1b[1 m中文\x1b[0!m继续\x1b[0m")
+    assert intermediate_bytes.plain == "中文继续"
+    assert intermediate_bytes.spans == [
+        Span(0, 2, Style.parse("color(4)")),
+        Span(2, 4, Style.parse("color(4)")),
+    ]
