@@ -145,19 +145,19 @@ def test_full_justify_indented_single_word_cjk_not_shoved_right() -> None:
     lines.justify(console, 20, justify="full")
     assert [line.plain for line in lines] == ["   单个缩进词", "下一行比较长的内容"]
 
-    console.print(Text("   单个缩进词 下一行比较长的内容"), justify="full")
-    assert console.export_text(styles=False) == "   单个缩进词\n下一行比较长的内容\n"
+    console.print(Text("   单个缩进词 NextLineLongEnglish"), justify="full")
+    assert console.export_text(styles=False) == "   单个缩进词\nNextLineLongEnglish\n"
 
     table_console = _make_console(width=30)
     table = Table(box=box.SQUARE, show_header=False)
     table.add_column(justify="full", width=20)
-    table.add_row("   单个缩进词 下一行比较长的内容")
+    table.add_row("   单个缩进词 NextLineLongEnglish")
     table_console.print(table)
     rendered_lines = table_console.export_text(styles=False).splitlines()
     assert rendered_lines == [
         "┌──────────────────────┐",
         "│    单个缩进词        │",
-        "│ 下一行比较长的内容   │",
+        "│ NextLineLongEnglish  │",
         "└──────────────────────┘",
     ]
     assert {cell_len(row) for row in rendered_lines} == {24}

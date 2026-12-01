@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import time
 from typing import Literal
 
 import pytest
@@ -12,6 +13,7 @@ from rich._unicode_data._versions import VERSIONS
 from rich._wrap import divide_line
 from rich.cells import cell_len
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.progress import (
     BarColumn,
@@ -23,6 +25,7 @@ from rich.progress import (
     TimeElapsedColumn,
     TimeRemainingColumn,
 )
+from rich.syntax import Syntax
 from rich.table import Column, Table
 from rich.text import Text
 
@@ -1365,3 +1368,734 @@ def test_table_single_column_ellipsis_no_orphan_opening_bracket() -> None:
     assert ["".join(lines) for lines in actual_rows] == [
         text for text, _expected_lines in expected_rows
     ]
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_space_preceded_non_hangul_cjk_packs_without_large_gaps(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Space-preceded non-Hangul CJK words pack into remaining_space >= 4 without huge gaps."""
+    console = _make_console(width=80)
+
+    # 80-col Chinese prose with pangu spacing around English word ("Rich").
+    prose = "通过 Rich 可以在命令行终端中快速构建精美的表格、面板、进度条、树形结构和语法高亮输出。"
+    prose_lines = [
+        line.plain for line in Text(prose).wrap(console, 80, overflow=overflow)
+    ]
+    assert prose_lines == [
+        "通过 Rich 可以在命令行终端中快速构建精美的表格、面板、进度条、树形结构和语法高亮",
+        "输出。",
+    ]
+    assert all(cell_len(line) <= 80 for line in prose_lines)
+    for line in prose_lines:
+        assert line[0] not in _FORBIDDEN_LINE_START
+        assert line[-1] not in _FORBIDDEN_LINE_END
+
+    # Same 80-col prose rendered via Markdown fills line 0 instead of leaving a 70-col gap.
+    md_console = _make_console(width=80)
+    md_console.print(Markdown(prose))
+    md_lines = [
+        line.rstrip() for line in md_console.export_text(styles=False).splitlines()
+    ]
+    assert md_lines == prose_lines
+
+    # Mixed English + space + Chinese (word_length=24 <= width=26).
+    mixed = "OrderService 已切换至备节点，请核查！"
+    mixed_lines = [
+        line.plain for line in Text(mixed).wrap(console, 26, overflow=overflow)
+    ]
+    assert mixed_lines == [
+        "OrderService 已切换至备节",
+        "点，请核查！",
+    ]
+    assert all(cell_len(line) <= 26 for line in mixed_lines)
+
+    # When unit 0 of a mixed CJK token still does not fit remaining_space, break cleanly at space.
+    ascii_led = "OrderService PostgreSQL中文"
+    assert [
+        line.plain for line in Text(ascii_led).wrap(console, 22, overflow=overflow)
+    ] == ["OrderService ", "PostgreSQL中文"]
+
+    # Numbered and labeled prefixes keep Chinese content attached on line 0.
+    numbered = "1. 订单中心已切换至备节点，请核查！"
+    assert [
+        line.plain for line in Text(numbered).wrap(console, 32, overflow=overflow)
+    ] == ["1. 订单中心已切换至备节点，请核", "查！"]
+
+    labeled = "状态: 已切换至备节点（主库），延迟正常"
+    assert [
+        line.plain for line in Text(labeled).wrap(console, 34, overflow=overflow)
+    ] == ["状态: 已切换至备节点（主库），延迟", "正常"]
+
+
+def test_syntax_word_wrap_cjk_comments_and_straight_quote_attachment() -> None:
+    """Syntax(word_wrap=True) packs Chinese comments/strings without orphaned prefixes or lone quotes."""
+    comment = "# 很长的中文注释：OrderService 已切换至备节点（PostgreSQL），请及时核查！👨‍👩‍👧‍👦"
+    for width in (36, 48):
+        for line_numbers in (False, True):
+            console = _make_console(width=width)
+            console.print(
+                Syntax(
+                    comment,
+                    "python",
+                    word_wrap=True,
+                    line_numbers=line_numbers,
+                    theme="ansi_light",
+                )
+            )
+            rendered = console.export_text(styles=False).splitlines()
+            assert all(cell_len(line) <= width for line in rendered)
+            code_lines = [
+                (line[4:] if line_numbers else line).rstrip() for line in rendered
+            ]
+            assert "…" not in "\n".join(code_lines)
+            assert "".join(code_lines).replace(" ", "") == comment.replace(" ", "")
+            assert any("👨‍👩‍👧‍👦" in part for part in code_lines)
+            if width == 48:
+                # Line 0 continues Chinese text right after "OrderService " instead of leaving a gap.
+                assert "OrderService 已切换" in code_lines[0]
+
+    # Quoted string assignment: never orphans "状态 =" and never strands a lone closing/opening quote.
+    assign = '状态 = "正常✅，延迟=12ms，地区=🇨🇳🇺🇸"'
+    for width in (36, 48):
+        for line_numbers in (False, True):
+            console = _make_console(width=width)
+            console.print(
+                Syntax(
+                    assign,
+                    "python",
+                    word_wrap=True,
+                    line_numbers=line_numbers,
+                    theme="ansi_light",
+                )
+            )
+            rendered = console.export_text(styles=False).splitlines()
+            assert all(cell_len(line) <= width for line in rendered)
+            code_lines = [
+                (line[4:] if line_numbers else line).rstrip() for line in rendered
+            ]
+            assert "".join(code_lines) == assign
+            assert code_lines[0].strip() != "状态 ="
+            assert all(
+                part.strip() not in {'"', "'", '"""', "'''"} for part in code_lines
+            )
+            assert not code_lines[0].endswith('"') or len(code_lines) == 1
+
+    # Indented string assignment at w=48 (code_width=44, total cell width 45 -> exact 1-cell boundary).
+    indented_assign = '        状态 = "正常✅，延迟=12ms，地区=🇨🇳🇺🇸"'
+    console_48 = _make_console(width=48)
+    console_48.print(
+        Syntax(
+            indented_assign,
+            "python",
+            word_wrap=True,
+            line_numbers=True,
+            theme="ansi_light",
+        )
+    )
+    rendered_48 = console_48.export_text(styles=False).splitlines()
+    code_48 = [line[4:].rstrip() for line in rendered_48]
+    assert code_48 == [
+        '        状态 = "正常✅，延迟=12ms，地区=🇨🇳',
+        '🇺🇸"',
+    ]
+
+    # Direct Text.wrap straight-quote attachment (single, double, triple quotes + mid-word control).
+    wrap_console = _make_console(width=48)
+    assert [
+        line.plain for line in Text(assign).wrap(wrap_console, 36, overflow="fold")
+    ] == ['状态 = "正常✅，延迟=12ms，地区=🇨🇳', '🇺🇸"']
+    assert [
+        line.plain for line in Text(assign).wrap(wrap_console, 36, overflow="ellipsis")
+    ] == ['状态 = "正常✅，延迟=12ms，地区=🇨🇳', '🇺🇸"']
+
+    # Opening quote stays attached to first CJK char instead of stranding '"' at end of line 0.
+    assert [
+        line.plain
+        for line in Text('状态 = "正常测试"').wrap(wrap_console, 9, overflow="fold")
+    ] == ["状态 = ", '"正常测', '试"']
+    assert [
+        line.plain
+        for line in Text('状态 = "正常测试"').wrap(wrap_console, 11, overflow="fold")
+    ] == ['状态 = "正', '常测试"']
+    for w in range(8, 17):
+        wrapped = [
+            line.plain for line in Text('状态 = "正常测试"').wrap(wrap_console, w)
+        ]
+        assert all(
+            not part.rstrip().endswith('"') or part.count('"') >= 2
+            for part in wrapped[:-1]
+        )
+        assert all(part.strip() != '"' for part in wrapped)
+
+    # Triple-quoted string assignment never strands lone '"""' or '"' at start or end.
+    triple_assign = '状态 = """正常✅，延迟=12ms，地区=🇨🇳🇺🇸"""'
+    for w in (11, 12, 36, 38, 39, 40, 41):
+        wrapped_triple = [
+            line.plain for line in Text(triple_assign).wrap(wrap_console, w)
+        ]
+        assert "".join(wrapped_triple) == triple_assign
+        assert all(cell_len(part) <= w for part in wrapped_triple)
+        assert all(part.strip() not in {'"', '""', '"""'} for part in wrapped_triple)
+        if len(wrapped_triple) > 1:
+            assert not wrapped_triple[0].rstrip().endswith('"""')
+
+    # Mid-word straight quote before ASCII identifier still breaks cleanly before '"PostgreSQL"'.
+    for ov in ("fold", "ellipsis"):
+        assert [
+            line.plain
+            for line in Text('用"PostgreSQL"').wrap(
+                wrap_console, 12, overflow="fold" if ov == "fold" else "ellipsis"
+            )
+        ] == ["用", '"PostgreSQL"']
+        assert [
+            line.plain
+            for line in Text('使用"""PostgreSQL"""').wrap(
+                wrap_console, 16, overflow="fold" if ov == "fold" else "ellipsis"
+            )
+        ] == ["使用", '"""PostgreSQL"""']
+
+    # Narrow widths and adversarial straight-quote runs stay monotonic with zero hangs.
+    for sample in ('"正常"', '"""正常"""', '正常",测试', "状态 = '正常'"):
+        for w in (2, 3, 4):
+            for fold in (False, True):
+                breaks = divide_line(sample, w, fold=fold)
+                _assert_strictly_monotonic(breaks, len(sample))
+                slices = _slice_by_breaks(sample, breaks)
+                assert "".join(slices) == sample
+                assert all(len(part) > 0 for part in slices)
+
+    for adv in ("中文" + '"' * 500, "中文" + '"' * 500 + "abc"):
+        adv_breaks = divide_line(adv, 10, fold=True)
+        _assert_strictly_monotonic(adv_breaks, len(adv))
+        assert "".join(_slice_by_breaks(adv, adv_breaks)) == adv
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_short_two_char_cjk_words_preserved_intact(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Short 2-char CJK words are never split because remaining_space < 4 triggers a clean break."""
+    console = _make_console(width=20)
+
+    for w in (6, 7, 8):
+        assert [
+            line.plain for line in Text("北京 上海").wrap(console, w, overflow=overflow)
+        ] == ["北京 ", "上海"]
+
+    for w in (10, 11):
+        assert [
+            line.plain
+            for line in Text("Status: 正常").wrap(console, w, overflow=overflow)
+        ] == ["Status: ", "正常"]
+
+    assert [
+        line.plain for line in Text("确认 取消").wrap(console, 7, overflow=overflow)
+    ] == ["确认 ", "取消"]
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_korean_eojeol_preserved_while_oversized_korean_still_wraps(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Space-delimited Korean eojeols never split mid-word, while oversized spaceless Korean wraps."""
+    console = _make_console(width=30)
+
+    # Pure Korean sentence at w=24 preserves eojeol word boundaries.
+    korean_sentence = "안녕하세요 서울 날씨 맑음 테스트 문장입니다"
+    assert [
+        line.plain
+        for line in Text(korean_sentence).wrap(console, 24, overflow=overflow)
+    ] == ["안녕하세요 서울 날씨 ", "맑음 테스트 문장입니다"]
+
+    # Pure Hangul token with remaining_space >= 4 (w=18, remaining=7) stays unbroken.
+    assert [
+        line.plain
+        for line in Text("안녕하세요 문장입니다").wrap(console, 18, overflow=overflow)
+    ] == ["안녕하세요 ", "문장입니다"]
+
+    # Mixed Hangul + fullwidth comma never splits Hangul mid-word at any width.
+    mixed_korean = "안녕하세요 한국어，테스트"
+    for w in (19, 20):
+        assert [
+            line.plain
+            for line in Text(mixed_korean).wrap(console, w, overflow=overflow)
+        ] == ["안녕하세요 한국어，", "테스트"]
+    for w in (16, 17, 18):
+        lines = [
+            line.plain
+            for line in Text(mixed_korean).wrap(console, w, overflow=overflow)
+        ]
+        assert lines == ["안녕하세요 ", "한국어，테스트"]
+
+    # Hangul Compatibility Jamo (0x3130..0x318F) stays unbroken both alone and with fullwidth comma.
+    assert [
+        line.plain
+        for line in Text("테스트 ㄱㄴㄷㄹㅁ").wrap(console, 14, overflow=overflow)
+    ] == ["테스트 ", "ㄱㄴㄷㄹㅁ"]
+    jamo_mixed = "테스트 ㄱㄴㄷㄹㅁ，ㅂㅅ"
+    assert [
+        line.plain for line in Text(jamo_mixed).wrap(console, 16, overflow=overflow)
+    ] == ["테스트 ", "ㄱㄴㄷㄹㅁ，ㅂㅅ"]
+    assert [
+        line.plain for line in Text(jamo_mixed).wrap(console, 19, overflow=overflow)
+    ] == ["테스트 ㄱㄴㄷㄹㅁ，", "ㅂㅅ"]
+
+    # Oversized spaceless Korean (word_length > width) STILL wraps cleanly without truncation.
+    oversized_korean = "한국어텍스트줄바꿈테스트입니다"
+    oversized_lines = [
+        line.plain
+        for line in Text(oversized_korean).wrap(console, 10, overflow=overflow)
+    ]
+    assert "".join(oversized_lines) == oversized_korean
+    assert len(oversized_lines) == 3
+    assert all(cell_len(line) <= 10 for line in oversized_lines)
+    assert all("…" not in line for line in oversized_lines)
+
+
+def test_smooth_monotonic_wrapping_across_word_length_boundary() -> None:
+    """Widening width across word_length == width has no wrap cliff and stays strictly monotonic."""
+    samples = [
+        ("OrderService 已切换至备节点，请核查！", range(18, 38)),
+        (
+            "通过 Rich 可以在命令行终端中快速构建精美的表格、面板、进度条、树形结构和语法高亮输出。",
+            range(68, 88),
+        ),
+    ]
+    for sample, widths in samples:
+        for fold in (False, True):
+            prev_first_line_width = 0
+            for width in widths:
+                breaks = divide_line(sample, width, fold=fold)
+                _assert_strictly_monotonic(breaks, len(sample))
+                slices = _slice_by_breaks(sample, breaks)
+                assert "".join(slices) == sample
+                assert all(len(part) > 0 for part in slices)
+                first_width = cell_len(slices[0].rstrip())
+                assert first_width <= width
+                # First-line fill progresses smoothly without dropping at word_length == width.
+                assert first_width >= prev_first_line_width
+                prev_first_line_width = first_width
+                for part in slices:
+                    stripped = part.strip()
+                    if stripped:
+                        assert stripped[0] not in _FORBIDDEN_LINE_START
+                        assert stripped[-1] not in _FORBIDDEN_LINE_END
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_mid_word_straight_quote_pairing_and_closing_attachment(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Mid-word straight quotes pair cleanly and attach closing quotes to the quoted CJK text."""
+    console = _make_console(width=40)
+
+    # Defect 1 reproducers 1-7: closing quotes stay glued to the quoted word, never following text.
+    assert [
+        line.plain
+        for line in Text('节点"北京"超时了').wrap(console, 10, overflow=overflow)
+    ] == ['节点"北京"', "超时了"]
+
+    assert [
+        line.plain
+        for line in Text('错误："文件未找到"请检查路径').wrap(
+            console, 18, overflow=overflow
+        )
+    ] == ['错误："文件未找到"', "请检查路径"]
+
+    assert [
+        line.plain
+        for line in Text("请点击'确定'按钮继续").wrap(console, 12, overflow=overflow)
+    ] == ["请点击'确定'", "按钮继续"]
+
+    assert [
+        line.plain
+        for line in Text('参数"超时时间"（单位秒）无效').wrap(
+            console, 14, overflow=overflow
+        )
+    ] == ['参数"超时时间"', "（单位秒）无效"]
+
+    assert [
+        line.plain
+        for line in Text('状态 = "正常"和"异常"').wrap(console, 13, overflow=overflow)
+    ] == ['状态 = "正常"', '和"异常"']
+
+    assert [
+        line.plain
+        for line in Text('节点"北京""上海"超时').wrap(console, 12, overflow=overflow)
+    ] == ['节点"北京"', '"上海"超时']
+
+    assert [
+        line.plain
+        for line in Text('节点"北京"OrderService超时').wrap(
+            console, 12, overflow=overflow
+        )
+    ] == ['节点"北京"', "OrderService", "超时"]
+
+    # Syntax comment with multiple quoted Chinese strings wraps cleanly after first closing quote.
+    syntax_console = _make_console(width=15)
+    syntax_console.print(
+        Syntax(
+            '# 状态 = "正常"和"异常"',
+            "python",
+            word_wrap=True,
+            theme="ansi_light",
+        )
+    )
+    assert [
+        line.rstrip() for line in syntax_console.export_text(styles=False).splitlines()
+    ] == ['# 状态 = "正常"', '和"异常"']
+
+    # Quoted ASCII followed by quoted CJK keeps quote balance accurate across ASCII spans.
+    assert [
+        line.plain
+        for line in Text('用"PostgreSQL"中文"测试"').wrap(
+            console, 19, overflow=overflow
+        )
+    ] == ['用"PostgreSQL"中文', '"测试"']
+    assert [
+        line.plain
+        for line in Text('用"PostgreSQL"中文"测试"完成').wrap(
+            console, 24, overflow=overflow
+        )
+    ] == ['用"PostgreSQL"中文"测试"', "完成"]
+
+    # Opening quote after non-breakable ASCII punctuation still closes accurately on CJK end.
+    assert [
+        line.plain
+        for line in Text('key="中文"测试').wrap(console, 10, overflow=overflow)
+    ] == ['key="中文"', "测试"]
+
+    # ASCII-internal apostrophes (e.g. don't) never flip single-quote open state.
+    assert [
+        line.plain for line in Text("don't中文").wrap(console, 6, overflow=overflow)
+    ] == ["don't", "中文"]
+    assert [
+        line.plain
+        for line in Text("don't中文'测试'结束").wrap(console, 10, overflow=overflow)
+    ] == ["don't中文", "'测试'结束"]
+    assert [
+        line.plain
+        for line in Text("don't中文'测试'结束").wrap(console, 15, overflow=overflow)
+    ] == ["don't中文'测试'", "结束"]
+
+    # Even empty quote pairs do not swallow following CJK characters.
+    assert [
+        line.plain for line in Text('""中文').wrap(console, 3, overflow=overflow)
+    ] == ['""', "中", "文"]
+    assert [
+        line.plain for line in Text('前""中文').wrap(console, 4, overflow=overflow)
+    ] == ['前""', "中文"]
+
+    # Nested single/double quotes and closing punctuation before closing quote stay grouped.
+    assert [
+        line.plain
+        for line in Text("节点\"北京'朝阳'\"超时").wrap(console, 16, overflow=overflow)
+    ] == ["节点\"北京'朝阳'\"", "超时"]
+    assert [
+        line.plain
+        for line in Text('他说："你好！"然后走了').wrap(console, 14, overflow=overflow)
+    ] == ['他说："你好！"', "然后走了"]
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_opening_bracket_straight_quote_before_cjk_and_linear_complexity(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Opening bracket + straight quote before CJK breaks cleanly before the bracket in O(N)."""
+    console = _make_console(width=40)
+
+    # Defect 2 reproducer 1: parity with smart quotes for ASCII call + ("中文说明").
+    assert [
+        line.plain
+        for line in Text('调用OrderService("中文说明")').wrap(
+            console, 14, overflow=overflow
+        )
+    ] == ["调用", "OrderService", '("中文说明")']
+    assert [
+        line.plain
+        for line in Text("调用OrderService(“中文说明”)").wrap(
+            console, 14, overflow=overflow
+        )
+    ] == ["调用", "OrderService", "(“中文说明”)"]
+
+    # Opening straight quote followed by opening bracket keeps both attached to following CJK.
+    assert [
+        line.plain for line in Text('"(中文)"').wrap(console, 5, overflow=overflow)
+    ] == ['"(中', '文)"']
+
+    # Defect 2 reproducer 2: Syntax call with indented logger.info("正常测试") never strands '('.
+    syntax_console = _make_console(width=18)
+    syntax_console.print(
+        Syntax(
+            '    logger.info("正常测试")',
+            "python",
+            word_wrap=True,
+            theme="ansi_light",
+        )
+    )
+    rendered_lines = [
+        line.rstrip() for line in syntax_console.export_text(styles=False).splitlines()
+    ]
+    assert rendered_lines == ["    logger.info", '("正常测试")']
+    assert not rendered_lines[0].endswith('("')
+
+    # Defect 2 control: pure ASCII foo("bar") and mixed CJK+ASCII foo("bar") stay untouched.
+    assert divide_line('foo("bar")', 6, fold=False) == []
+    assert divide_line('foo("bar")', 6, fold=True) == [6]
+    assert [
+        line.plain for line in Text('foo("bar")').wrap(console, 10, overflow=overflow)
+    ] == ['foo("bar")']
+    assert [
+        line.plain
+        for line in Text('中文foo("bar")').wrap(console, 12, overflow=overflow)
+    ] == ["中文", 'foo("bar")']
+
+    # Adversarial O(N) quote/bracket sequences complete in linear time without hangs.
+    adversarial_cases = (
+        '("' * 5000 + "abc中文",
+        '("' * 5000 + "中文",
+        '="' * 5000 + "abc中文",
+        '="' * 5000 + "中文",
+        "中文" + '"' * 5000 + "abc",
+        '"' * 5000 + "abc",
+        "中文" + "\"'" * 2500 + "，",
+        'a "' * 5000 + "中文",
+    )
+    for sample in adversarial_cases:
+        start = time.perf_counter()
+        breaks = divide_line(sample, 20, fold=(overflow == "fold"))
+        elapsed = time.perf_counter() - start
+        _assert_strictly_monotonic(breaks, len(sample))
+        assert "".join(_slice_by_breaks(sample, breaks)) == sample
+        assert (
+            elapsed < 0.5
+        ), f"Non-linear wrap time {elapsed:.3f}s for len={len(sample)}"
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_multiword_straight_quote_parity_across_whitespace(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Line-level straight-quote parity persists across whitespace without stranding quotes or ellipsizing."""
+    console = _make_console(width=40)
+
+    # Multi-word / pangu-spaced double-quoted Chinese strings keep closing quote attached.
+    assert [
+        line.plain
+        for line in Text('提示："请使用 Rich 工具"进行开发').wrap(
+            console, 24, overflow=overflow
+        )
+    ] == ['提示："请使用 Rich 工具"', "进行开发"]
+
+    assert [
+        line.plain
+        for line in Text('错误："OrderService 超时"请检查日志').wrap(
+            console, 25, overflow=overflow
+        )
+    ] == ['错误："OrderService 超时"', "请检查日志"]
+
+    # At width=24 (1 cell narrower), closing '"' stays attached to '时' of '超时"', never '"请检查日志'.
+    assert [
+        line.plain
+        for line in Text('错误："OrderService 超时"请检查日志').wrap(
+            console, 24, overflow=overflow
+        )
+    ] == ['错误："OrderService 超', '时"请检查日志']
+
+    # Multi-word quoted Chinese followed immediately by ASCII identifier causes zero ellipsis loss.
+    assert [
+        line.plain
+        for line in Text('节点"北京 机房"OrderService超时').wrap(
+            console, 12, overflow=overflow
+        )
+    ] == ['节点"北京 机', '房"', "OrderService", "超时"]
+
+    # Single-quote and triple-quote multi-word analogs.
+    assert [
+        line.plain
+        for line in Text("提示：'请使用 Rich 工具'进行开发").wrap(
+            console, 24, overflow=overflow
+        )
+    ] == ["提示：'请使用 Rich 工具'", "进行开发"]
+    assert [
+        line.plain
+        for line in Text('提示："""请使用 Rich 工具"""进行开发').wrap(
+            console, 28, overflow=overflow
+        )
+    ] == ['提示："""请使用 Rich 工具"""', "进行开发"]
+
+    # ASCII contraction before CJK across space never flips open_single state.
+    assert [
+        line.plain
+        for line in Text("It's 中文'测试'结束").wrap(console, 14, overflow=overflow)
+    ] == ["It's 中文'测", "试'结束"]
+    assert [
+        line.plain
+        for line in Text("It's 中文'测试'结束").wrap(console, 15, overflow=overflow)
+    ] == ["It's 中文'测试'", "结束"]
+
+    # Zero-width characters adjacent to ASCII contractions also preserve quote parity.
+    assert [
+        line.plain
+        for line in Text("It\u200b's 中文'测试'结束").wrap(
+            console, 15, overflow=overflow
+        )
+    ] == ["It\u200b's 中文'测试'", "结束"]
+
+    # Multiple CJK words separated by quoted ASCII words keep line-level parity across resumes:
+    # word 1 packs (1->0), word 2 fits and re-opens (0->1), word 3 packs and closes (1->0).
+    assert [
+        line.plain
+        for line in Text('节点"北京 机房状态" "Rich 工具"进行开发').wrap(
+            console, 16, overflow=overflow
+        )
+    ] == ['节点"北京 机房状', '态" "Rich 工具"', "进行开发"]
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_opening_straight_quote_after_ascii_punctuation_before_cjk(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Opening straight quotes after '=', ':', ',' before CJK break before the quote while controls stay intact."""
+    console = _make_console(width=40)
+
+    # Compact JSON matches smart-quote parity at both w=12 and w=13.
+    for w in (12, 13):
+        assert [
+            line.plain
+            for line in Text('{"message":"正常测试"}').wrap(
+                console, w, overflow=overflow
+            )
+        ] == ['{"message":', '"正常测试"}']
+        assert [
+            line.plain
+            for line in Text('{"message":“正常测试”}').wrap(
+                console, w, overflow=overflow
+            )
+        ] == ['{"message":', "“正常测试”}"]
+
+    # Python kwargs and Syntax(word_wrap=True) never strand opening '"' after '='.
+    assert [
+        line.plain
+        for line in Text('logger.info(msg="正常测试")').wrap(
+            console, 18, overflow=overflow
+        )
+    ] == ["logger.info(msg=", '"正常测试")']
+
+    syntax_console = _make_console(width=10)
+    syntax_console.print(
+        Syntax(
+            '    msg="正常测试"',
+            "python",
+            word_wrap=True,
+            theme="ansi_light",
+        )
+    )
+    assert [
+        line.rstrip() for line in syntax_console.export_text(styles=False).splitlines()
+    ] == ["    msg=", '"正常测试"']
+
+    assert [
+        line.plain
+        for line in Text('key="中文"测试').wrap(console, 6, overflow=overflow)
+    ] == ["key=", '"中文"', "测试"]
+    assert [
+        line.plain
+        for line in Text("key='中文'测试").wrap(console, 6, overflow=overflow)
+    ] == ["key=", "'中文'", "测试"]
+    assert [
+        line.plain for line in Text("a=\"'中文'\"").wrap(console, 5, overflow=overflow)
+    ] == ["a=", "\"'中", "文'\""]
+    assert [
+        line.plain for line in Text("a=\"'中文'\"").wrap(console, 6, overflow=overflow)
+    ] == ["a=\"'中", "文'\""]
+
+    # 状态= (5 cells) + "正 (3 cells) = 8 > 7 -> breaks before '"', never stranding '状态="'.
+    assert [
+        line.plain
+        for line in Text('状态="正常测试"').wrap(console, 7, overflow=overflow)
+    ] == ["状态=", '"正常测', '试"']
+    assert [
+        line.plain for line in Text('状态="中文"').wrap(console, 7, overflow=overflow)
+    ] == ["状态=", '"中文"']
+
+    # Compact multi-arg call breaks cleanly before the Chinese string argument.
+    assert [
+        line.plain
+        for line in Text('foo("bar","中文说明")').wrap(console, 12, overflow=overflow)
+    ] == ['foo("bar",', '"中文说明")']
+
+    # Triple quotes after '=' break cleanly before '"""' when '"""正' doesn't fit, never stranding '"""'.
+    assert [
+        line.plain
+        for line in Text('msg="""正常测试"""').wrap(console, 8, overflow=overflow)
+    ] == ["msg=", '"""正常', '测试"""']
+    assert [
+        line.plain
+        for line in Text('msg="""正常测试"""').wrap(console, 10, overflow=overflow)
+    ] == ['msg="""正', '常测试"""']
+    assert [
+        line.plain
+        for line in Text('message="""正常测试"""').wrap(console, 10, overflow=overflow)
+    ] == ["message=", '"""正常测', '试"""']
+
+    # Controls: Python string prefixes stay attached to '"' and never split f | "中文 or strand f".
+    assert [
+        line.plain
+        for line in Text('前缀 f"中文测试"').wrap(console, 10, overflow=overflow)
+    ] == ['前缀 f"中', '文测试"']
+    assert [
+        line.plain
+        for line in Text('前缀 f"中文测试"').wrap(console, 8, overflow=overflow)
+    ] == ["前缀 ", 'f"中文测', '试"']
+    assert [
+        line.plain
+        for line in Text('前缀 r"中文测试"').wrap(console, 10, overflow=overflow)
+    ] == ['前缀 r"中', '文测试"']
+    assert [
+        line.plain
+        for line in Text('前缀 r"中文测试"').wrap(console, 8, overflow=overflow)
+    ] == ["前缀 ", 'r"中文测', '试"']
+    assert [
+        line.plain for line in Text('前缀 b"abc"').wrap(console, 10, overflow=overflow)
+    ] == ["前缀 ", 'b"abc"']
+    assert divide_line('b"abc"', 4, fold=False) == []
+
+    # Control: closing quote after ASCII stays attached to '"abc"', never splits '"abc' | '"中文'.
+    assert [
+        line.plain for line in Text('"abc"中文测试').wrap(console, 8, overflow=overflow)
+    ] == ['"abc"中', "文测试"]
+    assert [
+        line.plain for line in Text('"abc"中文测试').wrap(console, 5, overflow=overflow)
+    ] == ['"abc"', "中文", "测试"]
+
+    # Control: empty quotes 'key=""' stay unbroken, never splitting 'key=' | '""中文'.
+    assert [
+        line.plain
+        for line in Text('key=""中文测试').wrap(console, 8, overflow=overflow)
+    ] == ['key=""中', "文测试"]
+    assert [
+        line.plain
+        for line in Text('key=""中文测试').wrap(console, 6, overflow=overflow)
+    ] == ['key=""', "中文测", "试"]
+
+    # Control: pure ASCII key-value / JSON / calls stay 100% untouched.
+    assert divide_line('key="val"', 6, fold=False) == []
+    assert divide_line('key="val"', 6, fold=True) == [6]
+    assert divide_line('{"a":"b"}', 6, fold=False) == []
+    assert divide_line('{"a":"b"}', 6, fold=True) == [6]
+    assert divide_line('foo("bar")', 6, fold=False) == []
+    assert divide_line('foo("bar")', 6, fold=True) == [6]
+
+    # Control: quoted ASCII + CJK stays intact.
+    assert [
+        line.plain
+        for line in Text('用"PostgreSQL"中文"测试"').wrap(
+            console, 19, overflow=overflow
+        )
+    ] == ['用"PostgreSQL"中文', '"测试"']
+    assert [
+        line.plain
+        for line in Text('状态 = "正常"和"异常"').wrap(console, 13, overflow=overflow)
+    ] == ['状态 = "正常"', '和"异常"']
