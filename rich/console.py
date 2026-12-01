@@ -555,17 +555,10 @@ class RenderHook(ABC):
         """
 
 
-_windows_console_features: "WindowsConsoleFeatures | None" = None
-
-
 def get_windows_console_features() -> "WindowsConsoleFeatures":  # pragma: no cover
-    global _windows_console_features
-    if _windows_console_features is not None:
-        return _windows_console_features
-    from ._windows import get_windows_console_features
+    from ._windows import get_windows_console_features as _get_windows_console_features
 
-    _windows_console_features = get_windows_console_features()
-    return _windows_console_features
+    return _get_windows_console_features()
 
 
 def detect_legacy_windows() -> bool:
@@ -670,11 +663,20 @@ class Console:
         self._emoji = emoji
         self._emoji_variant: EmojiVariant | None = emoji_variant
         self._highlight = highlight
-        self.legacy_windows: bool = (
-            (detect_legacy_windows() and not self.is_jupyter)
-            if legacy_windows is None
-            else legacy_windows
-        )
+        self._file = file
+        self.quiet = quiet
+        self.stderr = stderr
+        self._legacy_windows_explicit = legacy_windows is not None
+        self.legacy_windows: bool
+        if legacy_windows is not None:
+            self.legacy_windows = legacy_windows
+        elif not WINDOWS or self.is_jupyter:
+            self.legacy_windows = False
+        elif self._get_windows_std_handle() is None:
+            self.legacy_windows = False
+        else:
+            windows_features, _is_console = self._get_windows_console_info()
+            self.legacy_windows = not windows_features.vt
 
         if width is None:
             columns = self._environ.get("COLUMNS")
@@ -694,10 +696,6 @@ class Console:
         self._force_terminal = None
         if force_terminal is not None:
             self._force_terminal = force_terminal
-
-        self._file = file
-        self.quiet = quiet
-        self.stderr = stderr
 
         if color_system is None:
             self._color_system = None
@@ -781,6 +779,33 @@ class Console:
         """Get the thread local theme stack."""
         return self._thread_locals.theme_stack
 
+    def _get_windows_std_handle(self) -> int | None:
+        """Get the Win32 standard handle ID for self.file, or None if not stdout/stderr."""
+        file = self.file
+        fileno = get_fileno(file)
+        if fileno == _STDERR_FILENO:
+            return -12
+        if fileno == _STDOUT_FILENO:
+            return -11
+        if file is sys.stderr and file is not sys.stdout:
+            return -12
+        if file is sys.stdout and file is not sys.stderr:
+            return -11
+        if self._file is None or file is sys.stdout:
+            return -12 if self.stderr else -11
+        return None
+
+    def _get_windows_console_info(self) -> tuple["WindowsConsoleFeatures", bool]:
+        """Get Windows console features and whether self.file targets a Windows console."""
+        from ._windows import WindowsConsoleFeatures, _get_windows_console_info
+
+        if not WINDOWS:
+            return (WindowsConsoleFeatures(), False)
+        std_handle = self._get_windows_std_handle()
+        if std_handle is None:
+            return (WindowsConsoleFeatures(), False)
+        return _get_windows_console_info(std_handle)
+
     def _detect_color_system(self) -> ColorSystem | None:
         """Detect color system from env vars."""
         if self.is_jupyter:
@@ -788,12 +813,27 @@ class Console:
         if not self.is_terminal or self.is_dumb_terminal:
             return None
         if WINDOWS:  # pragma: no cover
-            if self.legacy_windows:  # pragma: no cover
+            windows_console_features, is_console = self._get_windows_console_info()
+            if self.legacy_windows and (is_console or self._legacy_windows_explicit):
                 return ColorSystem.WINDOWS
-            windows_console_features = get_windows_console_features()
+            if is_console:
+                return (
+                    ColorSystem.TRUECOLOR
+                    if windows_console_features.truecolor
+                    else ColorSystem.EIGHT_BIT
+                )
+            color_term = self._environ.get("COLORTERM", "").strip().lower()
+            if color_term in ("truecolor", "24bit"):
+                return ColorSystem.TRUECOLOR
+            term = self._environ.get("TERM", "").strip().lower()
+            _term_name, _hyphen, colors = term.rpartition("-")
+            if colors in _TERM_COLORS:
+                return _TERM_COLORS[colors]
+            from ._windows import _windows_supports_truecolor
+
             return (
                 ColorSystem.TRUECOLOR
-                if windows_console_features.truecolor
+                if _windows_supports_truecolor()
                 else ColorSystem.EIGHT_BIT
             )
         else:
@@ -2135,20 +2175,34 @@ class Console:
                         use_legacy_windows_render = False
                         if self.legacy_windows:
                             fileno = get_fileno(self.file)
-                            if fileno is not None:
-                                use_legacy_windows_render = (
-                                    fileno in _STD_STREAMS_OUTPUT
-                                )
+                            if fileno is not None and fileno in _STD_STREAMS_OUTPUT:
+                                if self._legacy_windows_explicit:
+                                    use_legacy_windows_render = True
+                                else:
+                                    windows_features, is_console = (
+                                        self._get_windows_console_info()
+                                    )
+                                    use_legacy_windows_render = (
+                                        is_console and not windows_features.vt
+                                    )
 
                         if use_legacy_windows_render:
                             from rich._win32_console import LegacyWindowsTerm
                             from rich._windows_renderer import legacy_windows_render
 
                             buffer = self._buffer[:]
-                            if self.no_color and self._color_system:
+                            if self._color_system is None:
+                                buffer = list(Segment.strip_styles(buffer))
+                            elif self.no_color:
                                 buffer = list(Segment.remove_color(buffer))
 
-                            legacy_windows_render(buffer, LegacyWindowsTerm(self.file))
+                            try:
+                                legacy_windows_render(
+                                    buffer, LegacyWindowsTerm(self.file)
+                                )
+                            except UnicodeEncodeError as error:
+                                error.reason = f"{error.reason}\n*** You may need to add PYTHONIOENCODING=utf-8 to your environment ***"
+                                raise
                         else:
                             # Either a non-std stream on legacy Windows, or modern Windows.
                             text = self._render_buffer(self._buffer[:])

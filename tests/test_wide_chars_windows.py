@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ctypes
 import io
+import os
+import subprocess
 import sys
 from dataclasses import dataclass
 from typing import cast
@@ -13,16 +15,22 @@ if sys.platform != "win32":
 
 from ctypes import wintypes
 
-from rich import _win32_console
+from rich import _win32_console, _windows
 from rich._win32_console import (
     COORD,
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+    STDERR,
     STDOUT,
     FillConsoleOutputCharacter,
+    LegacyWindowsError,
     LegacyWindowsTerm,
     WindowsCoordinates,
 )
+from rich._windows import WindowsConsoleFeatures, get_windows_console_features
 from rich._windows_renderer import legacy_windows_render
+from rich.console import Console, detect_legacy_windows
 from rich.control import Control
+from rich.panel import Panel
 from rich.segment import ControlCode, ControlType, Segment
 from rich.style import Style
 
@@ -487,4 +495,407 @@ def test_legacy_windows_render_restores_attributes_on_encode_error(
         )
 
     assert len(state.attribute_calls) == 2
+    assert state.attribute_calls[1][1] == DEFAULT_ATTR
+
+
+# --- Windows per-stream handle probing, pipe ANSI output, color_system=None & hint ---
+
+
+class _FdTtyStringIO(io.StringIO):
+    def __init__(self, fd: int, *, tty: bool = True, encoding: str = "utf-8") -> None:
+        super().__init__()
+        self._fd = fd
+        self._tty = tty
+        self._encoding = encoding
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def isatty(self) -> bool:
+        return self._tty
+
+    @property
+    def encoding(self) -> str:
+        return self._encoding
+
+    @encoding.setter
+    def encoding(self, value: str) -> None:
+        self._encoding = value
+
+
+class _FdTextIOWrapper(io.TextIOWrapper):
+    def __init__(self, raw: io.BytesIO, fd: int, encoding: str = "gbk") -> None:
+        super().__init__(raw, encoding=encoding, errors="strict")
+        self._fd = fd
+
+    def fileno(self) -> int:
+        return self._fd
+
+
+def _install_fake_console_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    modes_by_std_handle: dict[int, int | None],
+) -> list[int]:
+    """Patch rich._windows GetStdHandle/GetConsoleMode by std_handle (-11/-12).
+
+    A value of None simulates a non-console handle (pipe/file -> LegacyWindowsError).
+    """
+    probed: list[int] = []
+    handle_to_std: dict[int, int] = {}
+
+    def fake_get_std_handle(std_handle: int = STDOUT) -> wintypes.HANDLE:
+        probed.append(std_handle)
+        raw_handle = 2000 - std_handle
+        handle_to_std[raw_handle] = std_handle
+        return wintypes.HANDLE(raw_handle)
+
+    def fake_get_console_mode(handle: wintypes.HANDLE) -> int:
+        raw = handle.value
+        assert raw is not None
+        std_handle = handle_to_std[raw]
+        mode = modes_by_std_handle.get(std_handle)
+        if mode is None:
+            raise LegacyWindowsError("Not a console")
+        return mode
+
+    monkeypatch.setattr(_windows, "GetStdHandle", fake_get_std_handle)
+    monkeypatch.setattr(_windows, "GetConsoleMode", fake_get_console_mode)
+    return probed
+
+
+def test_windows_console_features_public_api_and_repr_unchanged() -> None:
+    default_features = WindowsConsoleFeatures()
+    assert default_features.vt is False
+    assert default_features.truecolor is False
+    assert repr(default_features) == "WindowsConsoleFeatures(vt=False, truecolor=False)"
+
+    vt_features = WindowsConsoleFeatures(vt=True, truecolor=True)
+    assert repr(vt_features) == "WindowsConsoleFeatures(vt=True, truecolor=True)"
+
+    probed = get_windows_console_features()
+    assert isinstance(probed, WindowsConsoleFeatures)
+
+
+def test_get_windows_console_info_probes_requested_handle_and_distinguishes_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rich._windows import _get_windows_console_info, _windows_supports_truecolor
+
+    probed = _install_fake_console_modes(
+        monkeypatch,
+        {
+            STDOUT: None,  # redirected pipe/file
+            STDERR: ENABLE_VIRTUAL_TERMINAL_PROCESSING,  # real VT console
+        },
+    )
+
+    stdout_features, stdout_is_console = _get_windows_console_info(STDOUT)
+    assert stdout_is_console is False
+    assert stdout_features == WindowsConsoleFeatures(vt=False, truecolor=False)
+
+    stderr_features, stderr_is_console = _get_windows_console_info(STDERR)
+    assert stderr_is_console is True
+    assert stderr_features == WindowsConsoleFeatures(
+        vt=True, truecolor=_windows_supports_truecolor()
+    )
+
+    assert probed == [STDOUT, STDERR]
+    assert get_windows_console_features() == WindowsConsoleFeatures(
+        vt=False, truecolor=False
+    )
+
+
+def test_detect_legacy_windows_live_console_vs_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Live probe without stale module-level cache: VT-disabled pipe/legacy returns True,
+    # and enabling VT immediately returns False.
+    _install_fake_console_modes(monkeypatch, {STDOUT: None})
+    assert detect_legacy_windows() is True
+
+    _install_fake_console_modes(monkeypatch, {STDOUT: 0})
+    assert detect_legacy_windows() is True
+
+    _install_fake_console_modes(
+        monkeypatch, {STDOUT: ENABLE_VIRTUAL_TERMINAL_PROCESSING}
+    )
+    assert detect_legacy_windows() is False
+
+
+def test_subprocess_piped_stdout_force_color_emits_ansi_truecolor_for_cjk_emoji() -> (
+    None
+):
+    """Real Windows piped subprocess with FORCE_COLOR=1 emits truecolor ANSI, not raw legacy text."""
+    script = (
+        "from rich.console import Console\n"
+        "c = Console()\n"
+        "assert c.is_terminal is True, f'is_terminal={c.is_terminal}'\n"
+        "assert c.color_system == 'truecolor', f'color_system={c.color_system}'\n"
+        "c.print('[bold rgb(255,100,0)]你好🚀[/]')\n"
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("NO_COLOR", "TERM", "COLORTERM", "TTY_COMPATIBLE", "FORCE_COLOR")
+    }
+    env["FORCE_COLOR"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    output = proc.stdout.decode("utf-8")
+    assert "\x1b[" in output
+    assert "38;2;255;100;0" in output
+    assert "你好🚀" in output
+
+
+def test_redirected_stdout_with_vt_stderr_keeps_truecolor_and_rounded_panels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probed = _install_fake_console_modes(
+        monkeypatch,
+        {
+            STDOUT: None,
+            STDERR: ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        },
+    )
+    stdout_pipe = _FdTtyStringIO(1, tty=False)
+    stderr_tty = _FdTtyStringIO(2, tty=True)
+    monkeypatch.setattr(sys, "stdout", stdout_pipe)
+    monkeypatch.setattr(sys, "stderr", stderr_tty)
+
+    console = Console(stderr=True, width=30, _environ={})
+    assert console.legacy_windows is False
+    assert console.color_system == "truecolor"
+    assert STDERR in probed
+    assert STDOUT not in probed
+
+    console.print(Panel("你好世界", expand=False))
+    rendered = stderr_tty.getvalue()
+    assert "╭" in rendered
+    assert "╮" in rendered
+    assert "╰" in rendered
+    assert "╯" in rendered
+    assert "┌" not in rendered
+    assert "你好世界" in rendered
+
+
+def test_redirected_stdout_with_legacy_stderr_detects_legacy_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probed = _install_fake_console_modes(
+        monkeypatch,
+        {
+            STDOUT: None,
+            STDERR: 0,
+        },
+    )
+    monkeypatch.setattr(sys, "stdout", _FdTtyStringIO(1, tty=False))
+    monkeypatch.setattr(sys, "stderr", _FdTtyStringIO(2, tty=True))
+
+    console = Console(stderr=True, _environ={})
+    assert console.legacy_windows is True
+    assert console.color_system == "windows"
+    assert STDERR in probed
+    assert STDOUT not in probed
+
+
+def test_legacy_stdout_does_not_mark_stringio_or_non_std_fd_as_legacy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_console_modes(monkeypatch, {STDOUT: 0, STDERR: 0})
+
+    string_console = Console(file=io.StringIO(), _environ={})
+    assert string_console.legacy_windows is False
+
+    file_fd_console = Console(file=_FdStringIO(3), _environ={})
+    assert file_fd_console.legacy_windows is False
+
+    # Control: an actual stdout fd=1 stream on a legacy console IS legacy_windows=True.
+    stdout_console = Console(file=_FdTtyStringIO(1, tty=True), _environ={})
+    assert stdout_console.legacy_windows is True
+    assert stdout_console.color_system == "windows"
+
+
+@pytest.mark.parametrize("no_color", [False, True])
+def test_legacy_windows_color_system_none_strips_styles_without_win32_color_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    no_color: bool,
+) -> None:
+    state = _FakeConsoleState(default_attr=DEFAULT_ATTR)
+    _install_fake_console(monkeypatch, state)
+    _install_fake_console_modes(monkeypatch, {STDOUT: 0})
+
+    stream = _FdTtyStringIO(1, tty=True)
+    console = Console(
+        file=stream,
+        width=40,
+        legacy_windows=True,
+        force_terminal=True,
+        color_system=None,
+        no_color=no_color,
+        _environ={},
+    )
+    console.print("[bold red on blue]你好世界🚀[/]", end="")
+
+    assert stream.getvalue() == "你好世界🚀"
+    assert state.attribute_calls == []
+
+
+def test_legacy_windows_no_color_removes_fg_bg_colors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _FakeConsoleState(default_attr=DEFAULT_ATTR)
+    _install_fake_console(monkeypatch, state)
+    _install_fake_console_modes(monkeypatch, {STDOUT: 0})
+
+    stream = _FdTtyStringIO(1, tty=True)
+    console = Console(
+        file=stream,
+        width=40,
+        legacy_windows=True,
+        force_terminal=True,
+        color_system="windows",
+        no_color=True,
+        _environ={},
+    )
+    # no_color=True strips fg/bg color so Win32 attributes stay at DEFAULT_ATTR.
+    console.print("[red on blue]纯色中文[/][bold red on blue]加粗中文[/]", end="")
+    assert stream.getvalue() == "纯色中文加粗中文"
+    assert all(attr == DEFAULT_ATTR for _handle, attr in state.attribute_calls)
+
+    # Positive control: no_color=False applies red fg + blue bg Win32 attributes (12 | (1 << 4) = 28).
+    color_state = _FakeConsoleState(default_attr=DEFAULT_ATTR)
+    _install_fake_console(monkeypatch, color_state)
+    color_stream = _FdTtyStringIO(1, tty=True)
+    color_console = Console(
+        file=color_stream,
+        width=40,
+        legacy_windows=True,
+        force_terminal=True,
+        color_system="windows",
+        no_color=False,
+        _environ={},
+    )
+    color_console.print("[bold red on blue]彩色中文[/]", end="")
+    assert color_stream.getvalue() == "彩色中文"
+    assert color_state.attribute_calls[0][1] == (12 | (1 << 4))
+    assert color_state.attribute_calls[1][1] == DEFAULT_ATTR
+
+
+def test_legacy_windows_unicode_encode_error_adds_hint_and_restores_attributes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _FakeConsoleState(default_attr=DEFAULT_ATTR)
+    _install_fake_console(monkeypatch, state)
+    _install_fake_console_modes(monkeypatch, {STDOUT: 0})
+
+    gbk_fd1 = _FdTextIOWrapper(io.BytesIO(), fd=1, encoding="gbk")
+    console = Console(
+        file=gbk_fd1,
+        width=40,
+        legacy_windows=True,
+        force_terminal=True,
+        color_system="windows",
+        _environ={},
+    )
+
+    with pytest.raises(UnicodeEncodeError) as exc_info:
+        console.print("[bold red]你好🚀[/]", end="")
+
+    assert "PYTHONIOENCODING=utf-8" in exc_info.value.reason
+    assert len(state.attribute_calls) == 2
+    assert state.attribute_calls[1][1] == DEFAULT_ATTR
+
+
+def test_piped_stdout_skips_legacy_windows_render_and_emits_ansi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _FakeConsoleState(default_attr=DEFAULT_ATTR)
+    _install_fake_console(monkeypatch, state)
+    _install_fake_console_modes(monkeypatch, {STDOUT: None})
+
+    pipe_fd1 = _FdTtyStringIO(1, tty=False)
+    console = Console(
+        file=pipe_fd1,
+        width=40,
+        _environ={"FORCE_COLOR": "1"},
+    )
+    assert console.color_system == "truecolor"
+    console.print("[bold rgb(255,100,0)]你好🚀[/]", end="")
+
+    rendered = pipe_fd1.getvalue()
+    assert "\x1b[" in rendered
+    assert "38;2;255;100;0" in rendered
+    assert "你好🚀" in rendered
+    # LegacyWindowsTerm must NOT be called when stdout is a pipe.
+    assert state.handle_requests == []
+    assert state.attribute_calls == []
+
+
+def test_reassigned_vt_stderr_skips_legacy_windows_render_in_write_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reassigning console.file from piped stdout to a real VT stderr keeps truecolor ANSI."""
+    state = _FakeConsoleState(default_attr=DEFAULT_ATTR)
+    _install_fake_console(monkeypatch, state)
+    _install_fake_console_modes(
+        monkeypatch,
+        {
+            STDOUT: None,
+            STDERR: ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        },
+    )
+
+    pipe_fd1 = _FdTtyStringIO(1, tty=False)
+    vt_fd2 = _FdTtyStringIO(2, tty=True)
+    console = Console(file=pipe_fd1, width=40, _environ={"FORCE_COLOR": "1"})
+    assert console.color_system == "truecolor"
+
+    console.file = vt_fd2
+    console.print("[bold rgb(255,100,0)]切换至VT标准错误🚀[/]", end="")
+
+    rendered = vt_fd2.getvalue()
+    assert "\x1b[" in rendered
+    assert "38;2;255;100;0" in rendered
+    assert "切换至VT标准错误🚀" in rendered
+    assert state.handle_requests == []
+    assert state.attribute_calls == []
+
+
+def test_merged_stderr_to_stdout_legacy_conhost_renders_to_stdout_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When sys.stderr = sys.stdout on legacy conhost (2>err.log), LegacyWindowsTerm uses STDOUT (-11)."""
+    state = _FakeConsoleState(default_attr=DEFAULT_ATTR)
+    _install_fake_console(monkeypatch, state)
+    probed = _install_fake_console_modes(
+        monkeypatch,
+        {
+            STDOUT: 0,  # real legacy conhost on fd 1
+            STDERR: None,  # redirected err.log on fd 2
+        },
+    )
+
+    merged_stdout = _FdTtyStringIO(1, tty=True)
+    monkeypatch.setattr(sys, "stdout", merged_stdout)
+    monkeypatch.setattr(sys, "stderr", merged_stdout)
+
+    console = Console(width=40, _environ={})
+    assert console.legacy_windows is True
+    assert console.color_system == "windows"
+
+    console.print("[bold red]合并标准错误输出🚀[/]", end="")
+
+    assert merged_stdout.getvalue() == "合并标准错误输出🚀"
+    assert probed == [STDOUT, STDOUT, STDOUT]
+    assert state.handle_requests == [STDOUT]
+    assert len(state.attribute_calls) == 2
+    assert state.attribute_calls[0][0].value == 1000 - STDOUT
+    assert state.attribute_calls[0][1] == 12
     assert state.attribute_calls[1][1] == DEFAULT_ATTR

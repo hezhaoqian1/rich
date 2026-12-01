@@ -363,14 +363,16 @@ class LegacyWindowsTerm:
 
     def __init__(self, file: "IO[str]") -> None:
         std_handle = STDOUT
-        if file is sys.stderr:
+        try:
+            fileno: int | None = file.fileno()
+        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+            fileno = None
+        if fileno == 2:
             std_handle = STDERR
-        else:
-            try:
-                if file.fileno() == 2:
-                    std_handle = STDERR
-            except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
-                pass
+        elif fileno == 1:
+            std_handle = STDOUT
+        elif file is sys.stderr and file is not sys.stdout:
+            std_handle = STDERR
         handle = GetStdHandle(std_handle)
         self._handle = handle
         default_text = GetConsoleScreenBufferInfo(handle).wAttributes
