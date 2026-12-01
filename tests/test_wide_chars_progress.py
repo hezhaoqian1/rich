@@ -15,6 +15,7 @@ from rich._spinners import SPINNERS
 from rich.cells import cell_len, split_graphemes
 from rich.color import ColorSystem
 from rich.console import Console, ConsoleOptions
+from rich.live import Live
 from rich.measure import Measurement
 from rich.panel import Panel
 from rich.progress import (
@@ -2343,3 +2344,277 @@ def test_get_pulse_segments_backward_compat_and_fallbacks() -> None:
         assert len({seg.style for seg in rendered_segments}) == 2
         if no_color:
             assert "".join(seg.text for seg in rendered_segments).count(" ") == 10
+
+
+@pytest.mark.parametrize("bar_width", [0, -1, -5, -10])
+@pytest.mark.parametrize(
+    "total,completed,pulse",
+    [
+        (100, 50, False),
+        (100, 100, False),
+        (0, 0, False),
+        (100, 50, True),
+        (None, 0, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "color_system,no_color,ascii_only",
+    [
+        ("truecolor", False, False),
+        ("truecolor", False, True),
+        ("truecolor", True, False),
+        ("truecolor", True, True),
+        (None, False, False),
+    ],
+)
+def test_progress_bar_zero_and_negative_width_render_empty_and_measure_zero(
+    bar_width: int,
+    total: float | None,
+    completed: float,
+    pulse: bool,
+    color_system: Literal["truecolor"] | None,
+    no_color: bool,
+    ascii_only: bool,
+) -> None:
+    """ProgressBar with width <= 0 measures (0, 0) and renders 0 segments / empty output across all modes."""
+    raw_bytes = io.BytesIO()
+    stream: io.TextIOWrapper | io.StringIO = (
+        io.TextIOWrapper(raw_bytes, encoding="ascii") if ascii_only else io.StringIO()
+    )
+    console = Console(
+        file=stream,
+        width=40,
+        color_system=color_system,
+        no_color=no_color,
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+    )
+    assert console.options.ascii_only is ascii_only
+
+    bar = ProgressBar(
+        total=total,
+        completed=completed,
+        width=bar_width,
+        pulse=pulse,
+        animation_time=10,
+    )
+
+    assert bar.__rich_measure__(console, console.options) == Measurement(0, 0)
+    assert Measurement.get(console, console.options, bar) == Measurement(0, 0)
+    assert list(console.render(bar, console.options)) == []
+
+    console.print(bar, end="")
+    if isinstance(stream, io.TextIOWrapper):
+        stream.flush()
+        rendered = raw_bytes.getvalue().decode("ascii")
+    else:
+        rendered = stream.getvalue()
+    assert rendered == ""
+
+
+@pytest.mark.parametrize("width", [0, -1, -5, -10])
+@pytest.mark.parametrize("animation_time", [0.0, 10.0, 10.5])
+def test_progress_bar_render_pulse_non_positive_width_yields_empty(
+    width: int, animation_time: float
+) -> None:
+    """Direct _render_pulse calls with non-positive width yield zero segments without negative-slice leak."""
+    console = Console(
+        file=io.StringIO(),
+        width=40,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+    )
+    bar = ProgressBar(pulse=True, animation_time=animation_time)
+    assert list(bar._render_pulse(console, width, ascii=False)) == []
+    assert list(bar._render_pulse(console, width, ascii=True)) == []
+
+
+@pytest.mark.parametrize(
+    "total,completed,pulse",
+    [
+        (100, 50, False),
+        (100, 50, True),
+        (None, 0, False),
+    ],
+)
+def test_progress_bar_none_width_still_expands_to_max_width(
+    total: float | None, completed: float, pulse: bool
+) -> None:
+    """ProgressBar(width=None) still expands to options.max_width and measures Measurement(4, options.max_width)."""
+    console = Console(
+        file=io.StringIO(),
+        width=30,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+    )
+    bar = ProgressBar(
+        total=total, completed=completed, width=None, pulse=pulse, animation_time=10
+    )
+
+    assert bar.__rich_measure__(console, console.options) == Measurement(4, 30)
+    assert Measurement.get(console, console.options, bar) == Measurement(4, 30)
+
+    segments = list(console.render(bar, console.options))
+    assert cell_len("".join(seg.text for seg in segments)) == 30
+
+    narrow_options = console.options.update_width(12)
+    assert bar.__rich_measure__(console, narrow_options) == Measurement(4, 12)
+    narrow_segments = list(console.render(bar, narrow_options))
+    assert cell_len("".join(seg.text for seg in narrow_segments)) == 12
+
+
+def test_progress_bar_zero_width_chinese_label_live_and_table_grid_no_overflow() -> (
+    None
+):
+    """Chinese label + Live/Table.grid budget max(0, width - cell_len(label) - 1) == 0 stays within terminal width."""
+    chinese_label = "正在下载模型权重文件"
+    assert cell_len(chinese_label) == 20
+    width = 21
+    bar_width = max(0, width - cell_len(chinese_label) - 1)
+    assert bar_width == 0
+
+    # 1. Inline label + ProgressBar(width=0) stays on a single line without overflowing width.
+    inline_buf = io.StringIO()
+    inline_console = Console(
+        file=inline_buf,
+        width=width,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+    )
+    inline_console.print(
+        chinese_label,
+        ProgressBar(total=100, completed=50, width=bar_width),
+    )
+    inline_plain = Text.from_ansi(inline_buf.getvalue()).plain
+    inline_lines = inline_plain.splitlines()
+    assert len(inline_lines) == 1
+    assert inline_lines[0].startswith(chinese_label)
+    assert all(glyph not in inline_plain for glyph in ("━", "╸", "╺", "-"))
+    assert all(cell_len(line) <= width for line in inline_lines)
+
+    # 2. Live + Table.grid with a width=0 Chinese row sharing a wide bar column with a sibling bar row.
+    live_width = 35
+    long_chinese = "正在下载模型权重文件数据"
+    short_chinese = "同步索引"
+    assert cell_len(long_chinese) == 24
+    assert cell_len(short_chinese) == 8
+
+    # Remaining column budget for the bar column when Col 0 is 24 + 1 pad = 25 cells -> 10 cells.
+    col_bar_budget = max(0, live_width - cell_len(long_chinese) - 1)
+    assert col_bar_budget == 10
+
+    grid = Table.grid(padding=(0, 1))
+    grid.add_column(no_wrap=True)
+    grid.add_column()
+    grid.add_row(long_chinese, ProgressBar(total=100, completed=50, width=0))
+    grid.add_row(
+        short_chinese,
+        ProgressBar(total=100, completed=50, width=col_bar_budget),
+    )
+
+    live_buf = io.StringIO()
+    live_console = Console(
+        file=live_buf,
+        width=live_width,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+    )
+    with Live(grid, console=live_console, auto_refresh=False) as live:
+        live.refresh()
+
+    frame_lines = [
+        "".join(seg.text for seg in line)
+        for line in live_console.render_lines(grid, live_console.options, pad=False)
+    ]
+    assert len(frame_lines) == 2
+    assert all(cell_len(line) <= live_width for line in frame_lines)
+    assert long_chinese in frame_lines[0]
+    assert all(glyph not in frame_lines[0] for glyph in ("━", "╸", "╺"))
+    assert short_chinese in frame_lines[1]
+    assert "━" in frame_lines[1]
+    assert (
+        frame_lines[1].count("━")
+        + frame_lines[1].count("╸")
+        + frame_lines[1].count("╺")
+        == col_bar_budget
+    )
+
+    # 3. Single-row Live + Table.grid with exact-zero budget max(0, width - cell_len(chinese_label) - 1) == 0.
+    for pulse in (False, True):
+        for no_wrap in (False, True):
+            single_buf = io.StringIO()
+            single_console = Console(
+                file=single_buf,
+                width=width,
+                color_system="truecolor",
+                force_terminal=True,
+                legacy_windows=False,
+                _environ={},
+            )
+            single_grid = Table.grid(padding=(0, 1))
+            single_grid.add_column(no_wrap=no_wrap)
+            single_grid.add_column()
+            single_grid.add_row(
+                chinese_label,
+                ProgressBar(
+                    total=100,
+                    completed=50,
+                    width=bar_width,
+                    pulse=pulse,
+                    animation_time=10,
+                ),
+            )
+            with Live(single_grid, console=single_console, auto_refresh=False) as live:
+                live.refresh()
+            live_plain = Text.from_ansi(single_buf.getvalue()).plain
+            assert all(glyph not in live_plain for glyph in ("━", "╸", "╺"))
+            rendered_lines = [
+                "".join(seg.text for seg in line)
+                for line in single_console.render_lines(
+                    single_grid, single_console.options, pad=False
+                )
+            ]
+            if no_wrap:
+                assert len(rendered_lines) == 1
+                assert chinese_label in rendered_lines[0]
+            assert all(cell_len(line) <= width for line in rendered_lines)
+            assert all(
+                glyph not in line
+                for line in rendered_lines
+                for glyph in ("━", "╸", "╺")
+            )
+
+    # 4. Stacked Live + Table.grid with exact-zero budget (bar receives full label width as max_width).
+    stacked_buf = io.StringIO()
+    stacked_console = Console(
+        file=stacked_buf,
+        width=width,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+    )
+    stacked_grid = Table.grid()
+    stacked_grid.add_row(chinese_label)
+    stacked_grid.add_row(ProgressBar(total=100, completed=50, width=bar_width))
+    with Live(stacked_grid, console=stacked_console, auto_refresh=False) as live:
+        live.refresh()
+    stacked_plain = Text.from_ansi(stacked_buf.getvalue()).plain
+    assert chinese_label in stacked_plain
+    assert all(glyph not in stacked_plain for glyph in ("━", "╸", "╺"))
+    stacked_lines = [
+        "".join(seg.text for seg in line)
+        for line in stacked_console.render_lines(
+            stacked_grid, stacked_console.options, pad=False
+        )
+    ]
+    assert all(cell_len(line) <= width for line in stacked_lines)

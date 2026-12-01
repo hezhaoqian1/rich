@@ -141,6 +141,8 @@ class ProgressBar(JupyterMixin):
         Yields:
             Iterator[Segment]: Segments to render pulse
         """
+        if width <= 0:
+            return
         fore_style = console.get_style(self.pulse_style, default="white")
         back_style = console.get_style(self.style, default="black")
 
@@ -159,7 +161,13 @@ class ProgressBar(JupyterMixin):
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
-        width = min(self.width or options.max_width, options.max_width)
+        width = (
+            min(self.width, options.max_width)
+            if self.width is not None
+            else options.max_width
+        )
+        if width <= 0:
+            return
         ascii = options.legacy_windows or options.ascii_only
         should_pulse = self.pulse or self.total is None
         if should_pulse:
@@ -203,11 +211,10 @@ class ProgressBar(JupyterMixin):
     def __rich_measure__(
         self, console: Console, options: ConsoleOptions
     ) -> Measurement:
-        return (
-            Measurement(self.width, self.width)
-            if self.width is not None
-            else Measurement(4, options.max_width)
-        )
+        if self.width is not None:
+            width = max(0, self.width)
+            return Measurement(width, width)
+        return Measurement(4, options.max_width)
 
 
 if __name__ == "__main__":  # pragma: no cover
