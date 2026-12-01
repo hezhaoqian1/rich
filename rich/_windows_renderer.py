@@ -29,13 +29,37 @@ def legacy_windows_render(buffer: Iterable[Segment], term: LegacyWindowsTerm) ->
                 elif control_type == ControlType.HOME:
                     term.move_cursor_to(WindowsCoordinates(0, 0))
                 elif control_type == ControlType.CURSOR_UP:
-                    term.move_cursor_up()
+                    count = (
+                        cast(tuple[ControlType, int], control_code)[1]
+                        if len(control_code) > 1
+                        else 1
+                    )
+                    for _ in range(count):
+                        term.move_cursor_up()
                 elif control_type == ControlType.CURSOR_DOWN:
-                    term.move_cursor_down()
+                    count = (
+                        cast(tuple[ControlType, int], control_code)[1]
+                        if len(control_code) > 1
+                        else 1
+                    )
+                    for _ in range(count):
+                        term.move_cursor_down()
                 elif control_type == ControlType.CURSOR_FORWARD:
-                    term.move_cursor_forward()
+                    count = (
+                        cast(tuple[ControlType, int], control_code)[1]
+                        if len(control_code) > 1
+                        else 1
+                    )
+                    for _ in range(count):
+                        term.move_cursor_forward()
                 elif control_type == ControlType.CURSOR_BACKWARD:
-                    term.move_cursor_backward()
+                    count = (
+                        cast(tuple[ControlType, int], control_code)[1]
+                        if len(control_code) > 1
+                        else 1
+                    )
+                    for _ in range(count):
+                        term.move_cursor_backward()
                 elif control_type == ControlType.CURSOR_MOVE_TO_COLUMN:
                     _, column = cast(tuple[ControlType, int], control_code)
                     term.move_cursor_to_column(column - 1)

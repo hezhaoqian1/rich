@@ -13,6 +13,7 @@ if sys.platform == "win32":
 else:
     raise ImportError(f"{__name__} can only be imported on Windows")
 
+import io
 import time
 from ctypes import Structure, byref, wintypes
 from typing import IO, NamedTuple, cast
@@ -21,6 +22,7 @@ from rich.color import ColorSystem
 from rich.style import Style
 
 STDOUT = -11
+STDERR = -12
 ENABLE_VIRTUAL_TERMINAL_PROCESSING = 4
 
 COORD = wintypes._COORD
@@ -117,7 +119,7 @@ def GetConsoleMode(std_handle: wintypes.HANDLE) -> int:
 _FillConsoleOutputCharacterW = windll.kernel32.FillConsoleOutputCharacterW
 _FillConsoleOutputCharacterW.argtypes = [
     wintypes.HANDLE,
-    ctypes.c_char,
+    ctypes.c_wchar,
     wintypes.DWORD,
     cast(type[COORD], WindowsCoordinates),
     ctypes.POINTER(wintypes.DWORD),
@@ -142,7 +144,7 @@ def FillConsoleOutputCharacter(
     Returns:
         int: The number of characters written.
     """
-    character = ctypes.c_char(char.encode())
+    character = ctypes.c_wchar(char)
     num_characters = wintypes.DWORD(length)
     num_written = wintypes.DWORD(0)
     _FillConsoleOutputCharacterW(
@@ -360,7 +362,16 @@ class LegacyWindowsTerm:
     ]
 
     def __init__(self, file: "IO[str]") -> None:
-        handle = GetStdHandle(STDOUT)
+        std_handle = STDOUT
+        if file is sys.stderr:
+            std_handle = STDERR
+        else:
+            try:
+                if file.fileno() == 2:
+                    std_handle = STDERR
+            except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+                pass
+        handle = GetStdHandle(std_handle)
         self._handle = handle
         default_text = GetConsoleScreenBufferInfo(handle).wAttributes
         self._default_text = default_text
@@ -438,8 +449,10 @@ class LegacyWindowsTerm:
         SetConsoleTextAttribute(
             self._handle, attributes=ctypes.c_ushort(fore | (back << 4))
         )
-        self.write_text(text)
-        SetConsoleTextAttribute(self._handle, attributes=self._default_text)
+        try:
+            self.write_text(text)
+        finally:
+            SetConsoleTextAttribute(self._handle, attributes=self._default_text)
 
     def move_cursor_to(self, new_position: WindowsCoordinates) -> None:
         """Set the position of the cursor
