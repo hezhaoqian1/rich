@@ -1,12 +1,13 @@
 import re
 from bisect import bisect_left, bisect_right
-from functools import lru_cache, partial, reduce
+from functools import lru_cache, reduce
 from math import gcd
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Callable, Iterable, NamedTuple, Pattern, Union
 
 from ._loop import loop_last
 from ._pick import pick_bool
+from ._unicode_data import _resolve_version as _resolve_unicode_version
 from ._wrap import divide_line
 from .align import AlignMethod
 from .cells import (
@@ -209,6 +210,141 @@ class Span(NamedTuple):
             return Span(start, end + cells, style)
         else:
             return self
+
+
+_EVENT_KEY = itemgetter(0, 1)
+_NULL_STYLE = Style.null()
+
+
+def _resolve_joined_base_style(console: "Console", style: StyleType) -> Style:
+    """Resolve effective base style matching ``Text("\\n").join([line]).render(console)``."""
+    empty_style = console.get_style("", default=_NULL_STYLE)
+    if not style:
+        return empty_style
+    line_style = console.get_style(style, default=_NULL_STYLE)
+    if line_style._null and not empty_style._link:
+        return empty_style
+    if empty_style._null and not line_style._link:
+        return line_style
+    return empty_style + line_style
+
+
+def _render_spans(
+    console: "Console",
+    text: str,
+    raw_spans: list[Span],
+    base_style: Style,
+    end: str,
+    *,
+    is_disjoint: bool | None = None,
+) -> Iterable[Segment]:
+    """Render non-empty spans over ``text`` with ``base_style``."""
+    _Segment = Segment
+    text_len = len(text)
+    if is_disjoint is None:
+        is_disjoint = True
+        prev_end = 0
+        for start, span_end, _ in raw_spans:
+            if start < prev_end or start >= span_end or span_end > text_len:
+                is_disjoint = False
+                break
+            prev_end = span_end
+
+    get_style = console.get_style
+    null_style = _NULL_STYLE
+
+    if is_disjoint:
+        base_is_null = base_style._null
+        base_has_link = bool(base_style._link)
+        combined_cache: dict[Style, Style] | None = None
+        cursor = 0
+        for start, span_end, style in raw_spans:
+            if start > cursor:
+                yield _Segment(text[cursor:start], base_style)
+            span_style = get_style(style, default=null_style)
+            if span_style._null and not base_has_link:
+                seg_style = base_style
+            elif base_is_null and not span_style._link:
+                seg_style = span_style
+            else:
+                if combined_cache is None:
+                    combined_cache = {}
+                cached_style = combined_cache.get(span_style)
+                if cached_style is None:
+                    cached_style = base_style + span_style
+                    combined_cache[span_style] = cached_style
+                seg_style = cached_style
+            yield _Segment(text[start:span_end], seg_style)
+            cursor = span_end
+        if cursor < text_len:
+            yield _Segment(text[cursor:], base_style)
+        if end:
+            yield _Segment(end)
+        return
+
+    style_map: list[Style] = [base_style]
+    style_map.extend(get_style(span.style, default=null_style) for span in raw_spans)
+
+    spans: list[tuple[int, bool, int]] = [(0, False, 0)]
+    append_event = spans.append
+    for index, (start, span_end, _) in enumerate(raw_spans, 1):
+        append_event((start, False, index))
+        append_event((span_end, True, index))
+    append_event((text_len, True, 0))
+    spans.sort(key=_EVENT_KEY)
+
+    stack: list[int] = []
+    stack_append = stack.append
+    stack_pop = stack.remove
+
+    style_cache: dict[tuple[Style, ...], Style] = {}
+    style_cache_get = style_cache.get
+    combine = Style.combine
+
+    def get_current_style() -> Style:
+        """Construct current style from stack."""
+        stack_len = len(stack)
+        if stack_len == 1:
+            return style_map[stack[0]]
+        if stack_len == 2:
+            s0, s1 = stack
+            if s0 < s1:
+                sa, sb = style_map[s0], style_map[s1]
+            else:
+                sa, sb = style_map[s1], style_map[s0]
+            if sb._null and not sa._link:
+                return sa
+            if sa._null and not sb._link:
+                return sb
+            pair: tuple[Style, ...] = (sa, sb)
+            cached_style = style_cache_get(pair)
+            if cached_style is not None:
+                return cached_style
+            current_style = sa + sb
+            style_cache[pair] = current_style
+            return current_style
+        styles = tuple(style_map[_style_id] for _style_id in sorted(stack))
+        cached_style = style_cache_get(styles)
+        if cached_style is not None:
+            return cached_style
+        current_style = combine(styles)
+        style_cache[styles] = current_style
+        return current_style
+
+    events = iter(spans)
+    offset, leaving, style_id = next(events)
+    for next_offset, next_leaving, next_style_id in events:
+        if leaving:
+            stack_pop(style_id)
+        else:
+            stack_append(style_id)
+        if next_offset > offset:
+            yield _Segment(text[offset:next_offset], get_current_style())
+        offset = next_offset
+        leaving = next_leaving
+        style_id = next_style_id
+    if end:
+        yield _Segment(end)
 
 
 class Text(JupyterMixin):
@@ -870,33 +1006,116 @@ class Text(JupyterMixin):
     ) -> Iterable[Segment]:
         justify = self.justify or options.justify or DEFAULT_JUSTIFY
         overflow = self.overflow or options.overflow or DEFAULT_OVERFLOW
-        if (
-            type(self) is Text
-            and not self._spans
-            and not self.style
-            and options.max_width > 0
-        ):
+        no_wrap = pick_bool(self.no_wrap, options.no_wrap, False)
+        if type(self) is Text and options.max_width > 0:
             plain = self.plain
-            width = options.max_width
-            if len(plain) <= width and plain.isascii() and plain.isprintable():
-                if overflow == "ignore" or justify == "default" or justify == "full":
+            if "\n" not in plain and "\t" not in plain:
+                raw_spans = self._spans
+                plain_len = len(plain)
+                spans_valid = True
+                is_disjoint = True
+                if raw_spans:
+                    prev_end = 0
+                    for start, span_end, _ in raw_spans:
+                        if start < 0 or start >= span_end or span_end > plain_len:
+                            spans_valid = False
+                            break
+                        if start < prev_end:
+                            is_disjoint = False
+                        prev_end = span_end
+                if spans_valid:
+                    width = options.max_width
+                    can_fast = False
                     out = plain
-                elif justify == "left":
-                    out = plain + " " * (width - len(plain))
-                elif justify == "right":
-                    stripped = plain.rstrip()
-                    out = " " * (width - len(stripped)) + stripped
-                elif justify == "center":
-                    stripped = plain.rstrip()
-                    excess = width - len(stripped)
-                    left = excess // 2
-                    out = " " * left + stripped + " " * (excess - left)
-                else:
-                    out = plain
-                yield Segment(out)
-                if self.end:
-                    yield Segment(self.end)
-                return
+                    out_spans = raw_spans
+                    if overflow == "ignore":
+                        can_fast = True
+                    else:
+                        if plain.isascii() and plain.isprintable():
+                            plain_width = plain_len
+                            resolved_version = ""
+                        else:
+                            resolved_version = _resolve_unicode_version("auto")
+                            plain_width = cell_len(plain, resolved_version)
+                        if plain_width <= width and (
+                            no_wrap or plain_len <= width or not plain[-1].isspace()
+                        ):
+                            if justify == "default" or justify == "full":
+                                can_fast = True
+                            elif justify == "left":
+                                if plain_width < width:
+                                    out = plain + " " * (width - plain_width)
+                                can_fast = True
+                            elif justify == "right" or justify == "center":
+                                stripped = plain.rstrip()
+                                if not raw_spans or len(stripped) == plain_len:
+                                    if not (
+                                        resolved_version
+                                        and stripped
+                                        and "\u200d" in stripped
+                                        and get_character_cell_size(
+                                            stripped[0], resolved_version
+                                        )
+                                        == 0
+                                    ):
+                                        stripped_width = (
+                                            plain_width
+                                            if len(stripped) == plain_len
+                                            else (
+                                                len(stripped)
+                                                if not resolved_version
+                                                else cell_len(
+                                                    stripped, resolved_version
+                                                )
+                                            )
+                                        )
+                                        if justify == "right":
+                                            left = width - stripped_width
+                                            out = (
+                                                " " * left + stripped
+                                                if left
+                                                else stripped
+                                            )
+                                        else:
+                                            excess = width - stripped_width
+                                            left = excess // 2
+                                            out = (
+                                                " " * left
+                                                + stripped
+                                                + " " * (excess - left)
+                                                if excess
+                                                else stripped
+                                            )
+                                        if raw_spans and left:
+                                            _Span = Span
+                                            out_spans = [
+                                                _Span(s + left, e + left, st)
+                                                for s, e, st in raw_spans
+                                            ]
+                                        can_fast = True
+                            else:
+                                can_fast = True
+
+                    if can_fast:
+                        if not out_spans:
+                            if not self.style:
+                                yield Segment(out)
+                            elif out:
+                                yield Segment(
+                                    out, _resolve_joined_base_style(console, self.style)
+                                )
+                            if self.end:
+                                yield Segment(self.end)
+                            return
+                        yield from _render_spans(
+                            console,
+                            out,
+                            out_spans,
+                            _resolve_joined_base_style(console, self.style),
+                            self.end,
+                            is_disjoint=is_disjoint,
+                        )
+                        return
 
         tab_size: int = console.tab_size if self.tab_size is None else self.tab_size
         lines = self.wrap(
@@ -905,8 +1124,29 @@ class Text(JupyterMixin):
             justify=justify,
             overflow=overflow,
             tab_size=tab_size,
-            no_wrap=pick_bool(self.no_wrap, options.no_wrap, False),
+            no_wrap=no_wrap,
         )
+        if type(self) is Text and len(lines) == 1:
+            line = lines[0]
+            line_spans = line._spans
+            if not line_spans:
+                if not line.style:
+                    yield Segment(line.plain)
+                elif line.plain:
+                    yield Segment(
+                        line.plain, _resolve_joined_base_style(console, line.style)
+                    )
+                if self.end:
+                    yield Segment(self.end)
+                return
+            yield from _render_spans(
+                console,
+                line.plain,
+                line_spans,
+                _resolve_joined_base_style(console, line.style),
+                self.end,
+            )
+            return
         all_lines = Text("\n").join(lines)
         yield from all_lines.render(console, end=self.end)
 
@@ -958,51 +1198,17 @@ class Text(JupyterMixin):
         _Segment = Segment
         text = self.plain
         if not self._spans:
-            yield Segment(text)
+            yield _Segment(text)
             if end:
                 yield _Segment(end)
             return
-        get_style = partial(console.get_style, default=Style.null())
-
-        enumerated_spans = list(enumerate(self._spans, 1))
-        style_map = {index: get_style(span.style) for index, span in enumerated_spans}
-        style_map[0] = get_style(self.style)
-
-        spans = [
-            (0, False, 0),
-            *((span.start, False, index) for index, span in enumerated_spans),
-            *((span.end, True, index) for index, span in enumerated_spans),
-            (len(text), True, 0),
-        ]
-        spans.sort(key=itemgetter(0, 1))
-
-        stack: list[int] = []
-        stack_append = stack.append
-        stack_pop = stack.remove
-
-        style_cache: dict[tuple[Style, ...], Style] = {}
-        style_cache_get = style_cache.get
-        combine = Style.combine
-
-        def get_current_style() -> Style:
-            """Construct current style from stack."""
-            styles = tuple(style_map[_style_id] for _style_id in sorted(stack))
-            cached_style = style_cache_get(styles)
-            if cached_style is not None:
-                return cached_style
-            current_style = combine(styles)
-            style_cache[styles] = current_style
-            return current_style
-
-        for (offset, leaving, style_id), (next_offset, _, _) in zip(spans, spans[1:]):
-            if leaving:
-                stack_pop(style_id)
-            else:
-                stack_append(style_id)
-            if next_offset > offset:
-                yield _Segment(text[offset:next_offset], get_current_style())
-        if end:
-            yield _Segment(end)
+        yield from _render_spans(
+            console,
+            text,
+            self._spans,
+            console.get_style(self.style, default=_NULL_STYLE),
+            end,
+        )
 
     def join(self, lines: Iterable["Text"]) -> "Text":
         """Join text together with this instance as the separator.
@@ -1620,7 +1826,7 @@ class Text(JupyterMixin):
                 new_lines = line.divide(offsets)
                 for line in new_lines:
                     line.rstrip_end(width)
-            if wrap_justify:
+            if wrap_justify != "default":
                 new_lines.justify(
                     console, width, justify=wrap_justify, overflow=wrap_overflow
                 )

@@ -15,15 +15,17 @@ from rich._unicode_data._versions import VERSIONS as UNICODE_VERSIONS
 from rich._wrap import divide_line
 from rich.align import AlignMethod
 from rich.cells import cell_len, split_graphemes
-from rich.console import Console, JustifyMethod, OverflowMethod
+from rich.console import Console, ConsoleOptions, JustifyMethod, OverflowMethod
+from rich.containers import Lines
 from rich.highlighter import ISO8601Highlighter, NullHighlighter, ReprHighlighter
 from rich.measure import Measurement
 from rich.panel import Panel
 from rich.pretty import Pretty
 from rich.segment import Segment
-from rich.style import Style
+from rich.style import Style, StyleType
 from rich.table import Table
 from rich.text import Span, Text, _compile_named_groups
+from rich.theme import Theme
 
 
 def _make_console(width: int = 20, *, tab_size: int = 8) -> Console:
@@ -2414,3 +2416,496 @@ def test_highlight_regex_and_words_unicode_version_nfd_and_lazy_fast_path(
     # Touching a protected grapheme boundary invokes split_graphemes lazily and skips the split
     assert Text("步骤 1\ufe0f\u20e3 完成").highlight_words(["1"], "cyan") == 0
     assert calls > 0
+
+
+class _ForcedSlowText(Text):
+    """Text subclass bypassing ``type(self) is Text`` fast paths for differential parity."""
+
+
+def _link_id_pattern(
+    segments: list[Segment], input_link_ids: dict[str, int]
+) -> list[tuple[str, int] | str | None]:
+    """Canonicalize per-segment ``_link_id`` identity & sharing relationships."""
+    fresh_map: dict[str, int] = {}
+    pattern: list[tuple[str, int] | str | None] = []
+    for seg in segments:
+        style = seg.style
+        if style is None:
+            pattern.append(None)
+        elif not style._link_id:
+            pattern.append("")
+        elif style._link_id in input_link_ids:
+            pattern.append(("input", input_link_ids[style._link_id]))
+        else:
+            fresh_idx = fresh_map.get(style._link_id)
+            if fresh_idx is None:
+                fresh_idx = len(fresh_map)
+                fresh_map[style._link_id] = fresh_idx
+            pattern.append(("fresh", fresh_idx))
+    return pattern
+
+
+def _assert_segments_exact_parity(
+    fast_segments: list[Segment],
+    slow_segments: list[Segment],
+    input_link_ids: dict[str, int],
+) -> None:
+    assert fast_segments == slow_segments
+    assert [seg.style is None for seg in fast_segments] == [
+        seg.style is None for seg in slow_segments
+    ]
+    assert _link_id_pattern(fast_segments, input_link_ids) == _link_id_pattern(
+        slow_segments, input_link_ids
+    )
+
+
+def _reference_text_render(
+    text: Text, console: Console, end: str = ""
+) -> list[Segment]:
+    """Independent reference implementation of ``Text.render`` sweep semantics."""
+    plain = text.plain
+    if not text._spans:
+        out = [Segment(plain)]
+        if end:
+            out.append(Segment(end))
+        return out
+
+    null_style = Style.null()
+    enumerated_spans = list(enumerate(text._spans, 1))
+    style_map = {
+        index: console.get_style(span.style, default=null_style)
+        for index, span in enumerated_spans
+    }
+    style_map[0] = console.get_style(text.style, default=null_style)
+    events = [
+        (0, False, 0),
+        *((span.start, False, index) for index, span in enumerated_spans),
+        *((span.end, True, index) for index, span in enumerated_spans),
+        (len(plain), True, 0),
+    ]
+    events.sort(key=lambda item: (item[0], item[1]))
+
+    stack: list[int] = []
+    style_cache: dict[tuple[Style, ...], Style] = {}
+    out = []
+    for (offset, leaving, style_id), (next_offset, _, _) in zip(events, events[1:]):
+        if leaving:
+            stack.remove(style_id)
+        else:
+            stack.append(style_id)
+        if next_offset > offset:
+            styles = tuple(style_map[sid] for sid in sorted(stack))
+            cached = style_cache.get(styles)
+            if cached is None:
+                cached = Style.combine(styles)
+                style_cache[styles] = cached
+            out.append(Segment(plain[offset:next_offset], cached))
+    if end:
+        out.append(Segment(end))
+    return out
+
+
+def _make_themed_console(
+    width: int = 20, *, theme: Theme | None = None, tab_size: int = 8
+) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=width,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        tab_size=tab_size,
+        theme=theme,
+        _environ={},
+    )
+
+
+def _build_span_variants(
+    plain: str, linked_style: Style
+) -> list[tuple[str, list[Span]]]:
+    n = len(plain)
+    variants: list[tuple[str, list[Span]]] = [("empty", [])]
+    if n >= 1:
+        mid = max(1, n // 2)
+        disjoint: list[Span] = [Span(0, mid, "green")]
+        if mid < n:
+            disjoint.append(Span(mid, n, "cyan"))
+        variants.append(("disjoint", disjoint))
+
+        overlapping: list[Span] = [Span(0, n, "bold"), Span(0, mid, "italic")]
+        if mid < n:
+            overlapping.append(Span(max(0, mid - 1), n, "underline"))
+        variants.append(("overlapping", overlapping))
+
+        repeated_link: list[Span] = [Span(0, 1, linked_style)]
+        if n >= 3:
+            repeated_link.append(Span(n - 1, n, linked_style))
+        if n >= 2:
+            repeated_link.append(Span(1, min(2, n), "none"))
+        variants.append(("repeated_linked", repeated_link))
+
+        variants.append(
+            (
+                "repeated_link_str",
+                [Span(0, 1, "link https://b")]
+                + ([Span(n - 1, n, "link https://b")] if n >= 3 else []),
+            )
+        )
+        variants.append(("empty_span", [Span(0, 0, "red")]))
+        variants.append(("negative_oob", [Span(-2, n + 3, "magenta")]))
+        if n >= 2:
+            variants.append(("inverted", [Span(n, 0, "yellow")]))
+    else:
+        variants.append(("empty_span", [Span(0, 0, "red")]))
+        variants.append(("oob_on_empty", [Span(0, 2, "red")]))
+    return variants
+
+
+def _render_or_exc(
+    console: Console, text: Text, opts: ConsoleOptions
+) -> tuple[list[Segment] | None, type[BaseException] | None]:
+    try:
+        return list(console.render(text, opts)), None
+    except Exception as exc:
+        return None, type(exc)
+
+
+def _assert_render_exact_parity(
+    console: Console,
+    opts: ConsoleOptions,
+    fast_text: Text,
+    slow_text: Text,
+    input_link_ids: dict[str, int],
+) -> None:
+    fast_segs, fast_exc = _render_or_exc(console, fast_text, opts)
+    slow_segs, slow_exc = _render_or_exc(console, slow_text, opts)
+    assert fast_exc is slow_exc
+    if fast_segs is not None and slow_segs is not None:
+        _assert_segments_exact_parity(fast_segs, slow_segs, input_link_ids)
+
+
+@pytest.mark.parametrize(
+    "plain",
+    [
+        "",
+        "ascii",
+        "   ",
+        "東京 🚀",
+        "中文测试   ",
+        "e\u0301   ",
+        "\x1b[31mhi\x1b[0m",
+        "\u200d🔥",
+        "a\tb",
+        "a\nb",
+    ],
+)
+def test_text_console_fast_path_differential_parity(plain: str) -> None:
+    """Text fast paths match _ForcedSlowText byte-for-byte including style-is-None and _link_id sharing."""
+    link_style = Style(link="https://a")
+    span_link_style = Style(link="https://span")
+    meta_style = Style.from_meta({"action": plain})
+    input_link_ids = {
+        s._link_id: idx
+        for idx, s in enumerate((link_style, span_link_style, meta_style))
+        if s._link_id
+    }
+
+    styles: tuple[StyleType, ...] = (
+        "",
+        "red",
+        "none",
+        link_style,
+        Style.null(),
+        meta_style,
+    )
+    justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+    overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+    span_variants = _build_span_variants(plain, span_link_style)
+    console = _make_themed_console(width=12)
+
+    case_idx = 0
+    for width in (6, 12):
+        for style in styles:
+            for _, spans in span_variants:
+                for justify in justifies:
+                    for overflow in overflows:
+                        for no_wrap in (False, True):
+                            end = "" if (case_idx & 1) == 0 else "\n"
+                            case_idx += 1
+                            opts = console.options.update(
+                                width=width,
+                                justify=justify,
+                                overflow=overflow,
+                                no_wrap=no_wrap,
+                            )
+                            fast_text = Text(
+                                plain, style=style, spans=list(spans), end=end
+                            )
+                            slow_text = _ForcedSlowText(
+                                plain, style=style, spans=list(spans), end=end
+                            )
+                            _assert_render_exact_parity(
+                                console, opts, fast_text, slow_text, input_link_ids
+                            )
+
+
+@pytest.mark.parametrize("theme_kind", ["default", "empty_bold", "empty_link"])
+def test_text_console_fast_path_themes_and_end_parity(theme_kind: str) -> None:
+    """Custom Theme({'': ...}) and both end='' / end='\\n' preserve exact Segment & _link_id parity."""
+    link_style = Style(link="https://a")
+    span_link_style = Style(link="https://span")
+    theme_link_style = Style(link="https://theme")
+    theme: Theme | None
+    if theme_kind == "default":
+        theme = None
+    elif theme_kind == "empty_bold":
+        theme = Theme({"": "bold"})
+    else:
+        theme = Theme({"": theme_link_style})
+
+    input_link_ids = {
+        s._link_id: idx
+        for idx, s in enumerate((link_style, span_link_style, theme_link_style))
+        if s._link_id
+    }
+    styles: tuple[StyleType, ...] = ("", "red", "none", link_style, Style.null())
+    justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+    overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+    console = _make_themed_console(width=12, theme=theme)
+
+    for plain in ("", "ascii", "   ", "東京 🚀", "中文测试   ", "a\nb"):
+        for _, spans in _build_span_variants(plain, span_link_style)[:5]:
+            for style in styles:
+                for justify in justifies:
+                    for overflow in overflows:
+                        for end in ("", "\n"):
+                            opts = console.options.update(
+                                width=12, justify=justify, overflow=overflow
+                            )
+                            fast_text = Text(
+                                plain, style=style, spans=list(spans), end=end
+                            )
+                            slow_text = _ForcedSlowText(
+                                plain, style=style, spans=list(spans), end=end
+                            )
+                            _assert_render_exact_parity(
+                                console, opts, fast_text, slow_text, input_link_ids
+                            )
+
+
+def test_text_console_fast_path_all_unicode_versions_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fast path matches _ForcedSlowText across all 21 UNICODE_VERSIONs."""
+    samples = ("🚀", "☝\U0001f3fd", "☀\ufe0f", "🇨🇳", "\u200d🔥")
+    justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+    overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+    link_style = Style(link="https://u")
+    input_link_ids = {link_style._link_id: 0}
+    console = _make_themed_console(width=6)
+
+    for version in UNICODE_VERSIONS:
+        monkeypatch.setenv("UNICODE_VERSION", version)
+        for sample in samples:
+            span_sets: tuple[list[Span], ...] = (
+                [],
+                [Span(0, len(sample), "cyan")],
+                [Span(0, len(sample), link_style)],
+            )
+            for style in ("", "red", link_style):
+                for spans in span_sets:
+                    for width in (1, 2, 6):
+                        for justify in justifies:
+                            for overflow in overflows:
+                                opts = console.options.update(
+                                    width=width, justify=justify, overflow=overflow
+                                )
+                                fast_text = Text(
+                                    sample,
+                                    style=style,
+                                    spans=list(spans),
+                                    end="",
+                                )
+                                slow_text = _ForcedSlowText(
+                                    sample,
+                                    style=style,
+                                    spans=list(spans),
+                                    end="",
+                                )
+                                _assert_render_exact_parity(
+                                    console, opts, fast_text, slow_text, input_link_ids
+                                )
+
+
+def test_text_render_direct_parity_disjoint_overlapping_and_links() -> None:
+    """Direct Text.render matches reference sweep on disjoint, overlapping, linked, and edge spans."""
+    base_link = Style(link="https://base")
+    span_link = Style(link="https://span")
+    input_link_ids = {base_link._link_id: 0, span_link._link_id: 1}
+
+    cases: list[tuple[str, StyleType, list[Span]]] = [
+        ("hello", "", []),
+        ("hello", "red", []),
+        ("hello world", "", [Span(0, 5, "bold"), Span(6, 11, "cyan")]),
+        ("hello world", "red", [Span(0, 5, "bold"), Span(6, 11, "none")]),
+        ("hello world", base_link, [Span(0, 5, "bold"), Span(6, 11, "none")]),
+        (
+            "a b c",
+            "",
+            [Span(0, 1, span_link), Span(2, 3, span_link), Span(4, 5, "red")],
+        ),
+        (
+            "a b c",
+            base_link,
+            [Span(0, 1, "red"), Span(2, 3, "red"), Span(4, 5, "blue")],
+        ),
+        (
+            "abcdef",
+            "red",
+            [Span(0, 4, "bold"), Span(2, 6, "italic"), Span(1, 5, span_link)],
+        ),
+        (
+            "abcdef",
+            base_link,
+            [Span(0, 4, "bold"), Span(2, 6, "italic"), Span(1, 3, "none")],
+        ),
+        ("abcdef", "", [Span(3, 6, "red"), Span(0, 2, "blue")]),
+        ("abc", "red", [Span(1, 1, "blue")]),
+        ("abc", "red", [Span(-2, 2, "blue")]),
+        ("abc", "red", [Span(1, 10, "blue")]),
+        ("", "red", [Span(0, 0, "blue")]),
+    ]
+
+    for theme in (None, Theme({"": "bold"}), Theme({"": Style(link="https://t")})):
+        console = _make_themed_console(width=20, theme=theme)
+        for plain, style, spans in cases:
+            for end in ("", "\n"):
+                text = Text(plain, style=style, spans=list(spans), end=end)
+                actual = list(text.render(console, end=end))
+                expected = _reference_text_render(text, console, end=end)
+                _assert_segments_exact_parity(actual, expected, input_link_ids)
+
+
+def test_text_fast_paths_bypass_wrap_join_and_default_justify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-line styled/span Text bypasses wrap & join; 1-line wrapped bypasses join; default justify skips Lines.justify."""
+    console = _make_themed_console(width=20)
+    wrap_calls = 0
+    join_calls = 0
+    justify_calls = 0
+
+    real_wrap = Text.wrap
+    real_join = Text.join
+    real_justify = Lines.justify
+
+    def _counting_wrap(
+        self: Text,
+        console: Console,
+        width: int,
+        *,
+        justify: JustifyMethod | None = None,
+        overflow: OverflowMethod | None = None,
+        tab_size: int = 8,
+        no_wrap: bool | None = None,
+    ) -> Lines:
+        nonlocal wrap_calls
+        wrap_calls += 1
+        return real_wrap(
+            self,
+            console,
+            width,
+            justify=justify,
+            overflow=overflow,
+            tab_size=tab_size,
+            no_wrap=no_wrap,
+        )
+
+    def _counting_join(self: Text, lines: list[Text] | Lines) -> Text:
+        nonlocal join_calls
+        join_calls += 1
+        return real_join(self, lines)
+
+    def _counting_justify(
+        self: Lines,
+        console: Console,
+        width: int,
+        justify: JustifyMethod = "left",
+        overflow: OverflowMethod = "fold",
+    ) -> None:
+        nonlocal justify_calls
+        justify_calls += 1
+        real_justify(self, console, width, justify=justify, overflow=overflow)
+
+    monkeypatch.setattr(Text, "wrap", _counting_wrap)
+    monkeypatch.setattr(Text, "join", _counting_join)
+    monkeypatch.setattr(Lines, "justify", _counting_justify)
+
+    # 1. Pre-wrap fast path handles styled ASCII, CJK/emoji, disjoint & overlapping spans without wrap/join
+    for sample_text in (
+        Text("hello", style="bold red"),
+        Text("東京 🚀", style="green"),
+        Text(
+            "hello world", style="blue", spans=[Span(0, 5, "bold"), Span(6, 11, "cyan")]
+        ),
+        Text("東京 🚀", spans=[Span(0, 2, "bold"), Span(1, 4, "italic")]),
+        Text("overflowing line", style="red", overflow="ignore"),
+    ):
+        for justify in ("default", "left", "center", "right", "full"):
+            opts = console.options.update(width=20, justify=justify)
+            list(console.render(sample_text, opts))
+    assert wrap_calls == 0
+    assert join_calls == 0
+
+    # 2. Post-wrap 1-line join bypass: 1-line text forced through wrap() skips Text("\n").join(lines)
+    cropped_text = Text(
+        "hello world",
+        style="red",
+        spans=[Span(0, 5, "bold")],
+        overflow="crop",
+        no_wrap=True,
+    )
+    list(
+        console.render(cropped_text, console.options.update(width=5, justify="default"))
+    )
+    assert wrap_calls == 1
+    assert join_calls == 0
+    assert justify_calls == 0
+
+    # Multi-line wrapped text still joins lines (sanity check on instrumentation)
+    multiline_text = Text("hello world", style="red", overflow="fold")
+    list(
+        console.render(
+            multiline_text, console.options.update(width=5, justify="default")
+        )
+    )
+    assert wrap_calls == 2
+    assert join_calls == 1
+    assert justify_calls == 0
+
+    # 3. Text.wrap with justify="default" skips Lines.justify, while justify="left" calls it
+    justify_calls = 0
+    Text("line1\nline2", style="cyan").wrap(console, 20, justify="default")
+    assert justify_calls == 0
+    Text("line1\nline2", style="cyan").wrap(console, 20, justify="left")
+    assert justify_calls > 0

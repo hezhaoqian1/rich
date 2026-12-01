@@ -115,8 +115,6 @@ class Lines:
             overflow (str, optional): Default overflow for text: "crop", "fold", or "ellipsis". Defaults to "fold".
 
         """
-        from .text import Text
-
         if justify == "left":
             for line in self._lines:
                 line.truncate(width, overflow=overflow, pad=True)
@@ -132,6 +130,8 @@ class Lines:
                 line.truncate(width, overflow=overflow)
                 line.pad_left(width - cell_len(line.plain))
         elif justify == "full":
+            from .text import Text
+
             for line_index, line in enumerate(self._lines):
                 if line_index == len(self._lines) - 1:
                     break
