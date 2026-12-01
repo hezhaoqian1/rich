@@ -136,6 +136,15 @@ class TextElement(MarkdownElement):
     def on_leave(self, context: MarkdownContext) -> None:
         context.leave_style()
 
+    def on_child_close(self, context: MarkdownContext, child: MarkdownElement) -> bool:
+        if (
+            isinstance(child, ImageItem)
+            and type(child).__rich_console__ is ImageItem.__rich_console__
+        ):
+            self.text.append_text(child._build_text())
+            return False
+        return True
+
     def __rich_measure__(
         self, console: Console, options: ConsoleOptions
     ) -> Measurement:
@@ -398,6 +407,15 @@ class TableDataElement(MarkdownElement):
             self.content.append(text, context.current_style)
         else:
             self.content.append_text(text)
+
+    def on_child_close(self, context: MarkdownContext, child: MarkdownElement) -> bool:
+        if (
+            isinstance(child, ImageItem)
+            and type(child).__rich_console__ is ImageItem.__rich_console__
+        ):
+            self.content.append_text(child._build_text())
+            return False
+        return True
 
 
 class ListElement(MarkdownElement):
@@ -771,12 +789,13 @@ class Markdown(JupyterMixin):
                     context.stack.push(element)
                     element.on_enter(context)
 
+                should_render = False
                 if exiting:  # CLOSING tag
                     element = context.stack.pop()
 
-                    should_render = not context.stack or (
-                        context.stack
-                        and context.stack.top.on_child_close(context, element)
+                    should_render = (
+                        not context.stack
+                        or context.stack.top.on_child_close(context, element)
                     )
 
                     if should_render:
@@ -789,8 +808,7 @@ class Markdown(JupyterMixin):
 
                     should_render = (
                         not context.stack
-                        or context.stack
-                        and context.stack.top.on_child_close(context, element)
+                        or context.stack.top.on_child_close(context, element)
                     )
                     if should_render:
                         yield element, new_line and node_type != "inline"
@@ -802,7 +820,8 @@ class Markdown(JupyterMixin):
 
                 if exiting or self_closing:
                     element.on_leave(context)
-                    new_line = element.new_line
+                    if should_render or element.new_line:
+                        new_line = element.new_line
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions

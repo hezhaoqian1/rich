@@ -9,13 +9,14 @@ import pytest
 
 from rich.cells import cell_len
 from rich.color import Color
-from rich.console import Console, ConsoleOptions, RenderableType
-from rich.markdown import Markdown, MarkdownContext
+from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
+from rich.markdown import ImageItem, Markdown, MarkdownContext
 from rich.measure import Measurement
 from rich.panel import Panel
 from rich.segment import Segment
 from rich.style import Style
 from rich.table import Table
+from rich.text import Text
 from rich.theme import Theme
 
 
@@ -982,7 +983,7 @@ def test_markdown_table_ascii_unbreakable_tokens_preserve_ellipsis_parity() -> N
             ("状态：正常", "----------", "OK"),
         ),
         ("1. 第一项\n2. 第二项", Measurement(9, 9), (" 1 第一项", " 2 第二项")),
-        ("press ![icon](x.png) now", Measurement(5, 18), ("🌆 icon press  now",)),
+        ("press ![icon](x.png) now", Measurement(5, 18), ("press 🌆 icon  now",)),
         ("hello\n\n<!-- comment -->", Measurement(5, 5), ("hello",)),
     ],
 )
@@ -1107,3 +1108,249 @@ def test_markdown_direct_print_and_default_panel_expand_unchanged() -> None:
 
     direct = _render_plain(markdown, width=80).splitlines()
     assert {cell_len(line) for line in direct} == {80}
+
+
+def test_markdown_inline_image_stays_inside_table_cell_and_measures() -> None:
+    """Inline images in Markdown table cells must render inside the cell and contribute to width."""
+    markup = (
+        "| 服务 | 状态 |\n|---|---|\n| 订单中心 | ![正常](https://example.com/ok.svg) |"
+    )
+    markdown = Markdown(markup)
+    rendered = _render_plain(markdown, width=40)
+    non_empty_lines = [line for line in rendered.splitlines() if line.strip()]
+
+    # Badge must NOT escape above the table header; it must appear on the data row with 订单中心.
+    assert "服务" in non_empty_lines[0] and "状态" in non_empty_lines[0]
+    assert "🌆" not in non_empty_lines[0]
+    assert any(
+        "订单中心" in line and "🌆 正常 " in line for line in non_empty_lines
+    ), rendered
+
+    all_non_empty = [line for line in rendered.splitlines() if line]
+    assert {cell_len(line) for line in all_non_empty} == {20}
+
+    # Measurement must include the badge cell width ("🌆 正常 " = 8 cells, not just "状态" = 4).
+    # Columns: 1 + 8 + 2 + 8 + 1 = 20 cells (vs 16 if the badge escaped out of the cell).
+    measurement = _measure_markdown(markdown, width=80)
+    assert measurement.maximum == 20
+    panel_lines = _render_plain(Panel.fit(markdown), width=80).splitlines()
+    assert {cell_len(line) for line in panel_lines} == {24}
+
+    # Hyperlink metadata must remain attached to the image alt text inside the cell.
+    segments = _render_segments(markdown, width=40)
+    alt_segments = _find_segments(segments, "正常")
+    assert alt_segments
+    assert all(
+        segment.style is not None and segment.style.link == "https://example.com/ok.svg"
+        for segment in alt_segments
+    )
+
+    # Empty alt text must fall back to the URL filename inside the table cell.
+    empty_alt_md = Markdown(
+        "| 服务 | 状态 |\n|---|---|\n| 订单中心 | ![](https://example.com/ok.svg) |"
+    )
+    empty_alt_rendered = _render_plain(empty_alt_md, width=40)
+    empty_alt_lines = [line for line in empty_alt_rendered.splitlines() if line.strip()]
+    assert "🌆" not in empty_alt_lines[0]
+    assert any(
+        "订单中心" in line and "🌆 ok.svg " in line for line in empty_alt_lines
+    ), empty_alt_rendered
+
+
+def test_markdown_inline_image_stays_inside_bullet_and_ordered_lists() -> None:
+    """Inline images inside bullet and ordered list items must stay on their owning item."""
+    bullet_rendered = _render_plain(
+        Markdown("- 订单服务\n- 支付网关 ![正常](ok.svg)\n- 告警服务"), width=40
+    )
+    bullet_lines = [line for line in bullet_rendered.splitlines() if line]
+    assert len(bullet_lines) == 3
+    assert bullet_lines[0].startswith(" • 订单服务")
+    assert "🌆" not in bullet_lines[0]
+    assert bullet_lines[1].startswith(" • 支付网关 🌆 正常 ")
+    assert bullet_lines[2].startswith(" • 告警服务")
+
+    ordered_rendered = _render_plain(
+        Markdown("1. 订单服务\n2. 支付网关 ![正常](ok.svg)\n3. 告警服务"), width=40
+    )
+    ordered_lines = [line for line in ordered_rendered.splitlines() if line]
+    assert len(ordered_lines) == 3
+    assert ordered_lines[0].startswith(" 1 订单服务")
+    assert "🌆" not in ordered_lines[0]
+    assert ordered_lines[1].startswith(" 2 支付网关 🌆 正常 ")
+    assert ordered_lines[2].startswith(" 3 告警服务")
+
+
+def test_markdown_inline_image_stays_inside_blockquote() -> None:
+    """Inline images inside a blockquote paragraph must stay inside the quote bar on that paragraph."""
+    rendered = _render_plain(
+        Markdown("> 第一段\n>\n> 第二段 ![正常](ok.svg)"), width=40
+    )
+    lines = [line for line in rendered.splitlines() if line]
+    assert len(lines) == 2
+    assert all(line.startswith("▌ ") for line in lines)
+    assert "第一段" in lines[0] and "🌆" not in lines[0]
+    assert lines[1].startswith("▌ 第二段 🌆 正常 ")
+
+
+def test_markdown_inline_image_narrow_cjk_paragraph_preserves_order_and_all_chars() -> (
+    None
+):
+    """Narrow wrapping of CJK text + inline image must preserve order and never drop characters."""
+    markup = "点击 ![图标](a.png) 查看中文说明并自动换行"
+    expected_compact = "点击🌆图标查看中文说明并自动换行"
+
+    direct = _render_plain(Markdown(markup), width=20)
+    direct_lines = direct.splitlines()
+    assert {cell_len(line) for line in direct_lines} == {20}
+    direct_compact = "".join(ch for ch in direct if not ch.isspace())
+    assert direct_compact == expected_compact
+    assert "说明并自" in direct_compact
+
+    panel_rendered = _render_plain(Panel(Markdown(markup), width=24), width=24)
+    panel_lines = panel_rendered.splitlines()
+    assert {cell_len(line) for line in panel_lines} == {24}
+    panel_compact = "".join(
+        ch for ch in panel_rendered if not ch.isspace() and ch not in "╭╮╰╯│─"
+    )
+    assert panel_compact == expected_compact
+    assert "说明并自" in panel_compact
+
+
+def test_markdown_inline_image_stays_inside_h1_heading() -> None:
+    """Inline images in H1 headings must stay inside the heading without losing characters."""
+    markup = "# 中文标题 ![徽章](badge.svg)"
+    rendered_20 = _render_plain(Markdown(markup), width=20)
+    lines_20 = rendered_20.splitlines()
+    assert len(lines_20) == 1
+    assert cell_len(lines_20[0]) == 20
+    assert "中文标题 🌆 徽章 " in lines_20[0]
+
+    rendered_12 = _render_plain(Markdown(markup), width=12)
+    lines_12 = rendered_12.splitlines()
+    assert {cell_len(line) for line in lines_12} == {12}
+    compact_12 = "".join(ch for ch in rendered_12 if not ch.isspace())
+    assert compact_12 == "中文标题🌆徽章"
+
+
+@pytest.mark.parametrize("hyperlinks", [True, False])
+def test_markdown_linked_image_badge_in_paragraph_and_table(hyperlinks: bool) -> None:
+    """Linked image badges must remain inline with link target preserved in both hyperlink modes."""
+    para_markup = "构建：[![构建通过](ok.svg)](https://ci.example.com) 完成"
+    para_md = Markdown(para_markup, hyperlinks=hyperlinks)
+    para_rendered = _render_plain(para_md, width=80)
+    para_lines = para_rendered.splitlines()
+    assert len(para_lines) == 1
+    assert "构建：🌆 构建通过 " in para_lines[0]
+    assert "完成" in para_lines[0]
+    if hyperlinks:
+        segments = _render_segments(para_md, width=80)
+        badge_segments = _find_segments(segments, "构建通过")
+        assert badge_segments
+        assert all(
+            segment.style is not None and segment.style.link == "https://ci.example.com"
+            for segment in badge_segments
+        )
+    else:
+        assert "(https://ci.example.com)" in para_lines[0]
+        assert para_lines[0].index("构建：") < para_lines[0].index("🌆 构建通过")
+        assert para_lines[0].index("🌆 构建通过") < para_lines[0].index(
+            "(https://ci.example.com)"
+        )
+        assert para_lines[0].index("(https://ci.example.com)") < para_lines[0].index(
+            "完成"
+        )
+
+    table_markup = (
+        "| 项目 | CI |\n"
+        "|---|---|\n"
+        "| rich | [![构建通过](ok.svg)](https://ci.example.com) |"
+    )
+    table_md = Markdown(table_markup, hyperlinks=hyperlinks)
+    table_rendered = _render_plain(table_md, width=80)
+    table_lines = [line for line in table_rendered.splitlines() if line.strip()]
+    assert "项目" in table_lines[0] and "🌆" not in table_lines[0]
+    if hyperlinks:
+        assert any(
+            "rich" in line and "🌆 构建通过 " in line for line in table_lines
+        ), table_rendered
+        table_segments = _render_segments(table_md, width=80)
+        table_badge = _find_segments(table_segments, "构建通过")
+        assert table_badge
+        assert all(
+            segment.style is not None and segment.style.link == "https://ci.example.com"
+            for segment in table_badge
+        )
+    else:
+        assert any(
+            "rich" in line
+            and "🌆 构建通过 " in line
+            and "(https://ci.example.com)" in line
+            for line in table_lines
+        ), table_rendered
+
+
+def test_markdown_custom_image_item_subclass_not_absorbed() -> None:
+    """Custom ImageItem subclasses overriding __rich_console__ must still be yielded directly."""
+    render_calls: list[str] = []
+
+    class CustomImageItem(ImageItem):
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            render_calls.append(self.destination)
+            yield Text(f"[GFX:{self.destination}]", end="")
+
+    class CustomMarkdown(Markdown):
+        elements = {**Markdown.elements, "image": CustomImageItem}
+
+    para_rendered = _render_plain(
+        CustomMarkdown("before ![alt](pic.png) after"), width=40
+    )
+    assert "[GFX:pic.png]" in para_rendered
+    assert "🌆" not in para_rendered
+    assert render_calls == ["pic.png"]
+
+    table_rendered = _render_plain(
+        CustomMarkdown("| A |\n|---|\n| ![alt](cell.png) |"), width=40
+    )
+    assert "[GFX:cell.png]" in table_rendered
+    assert "🌆" not in table_rendered
+    assert render_calls == ["pic.png", "cell.png"]
+
+
+def test_markdown_absorbed_new_line_false_children_preserve_preceding_blank_line() -> (
+    None
+):
+    """Absorbed HorizontalRule and ImageItem children must not clobber blank lines before their block."""
+    quote_rendered = _render_plain(
+        Markdown("前置段落\n\n> 引用内容\n>\n> ---"), width=40
+    )
+    quote_lines = quote_rendered.splitlines()
+    assert quote_lines[0].strip() == "前置段落"
+    assert quote_lines[1] == ""
+    assert quote_lines[2].startswith("▌ 引用内容")
+
+    list_rendered = _render_plain(Markdown("前置段落\n\n- 条目说明\n\n  ---"), width=40)
+    list_lines = list_rendered.splitlines()
+    assert list_lines[0].strip() == "前置段落"
+    assert list_lines[1] == ""
+    assert list_lines[2].startswith(" • 条目说明")
+
+    image_rendered = _render_plain(
+        Markdown("前置段落\n\n![状态](ok.svg)\n\n后置段落"), width=40
+    )
+    image_lines = image_rendered.splitlines()
+    assert image_lines[0].strip() == "前置段落"
+    assert image_lines[1] == ""
+    assert image_lines[2].strip() == "🌆 状态"
+    assert image_lines[3] == ""
+    assert image_lines[4].strip() == "后置段落"
+
+    # Top-level HorizontalRule must still keep single blank lines before and after.
+    hr_rendered = _render_plain(Markdown("前置段落\n\n---\n\n后置段落"), width=40)
+    hr_lines = hr_rendered.splitlines()
+    assert hr_lines[0].strip() == "前置段落"
+    assert hr_lines[1] == ""
+    assert set(hr_lines[2]) == {"-"}
+    assert hr_lines[3] == ""
+    assert hr_lines[4].strip() == "后置段落"
