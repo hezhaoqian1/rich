@@ -434,9 +434,9 @@ def _inner_column_widths(
 @pytest.mark.parametrize(
     ("console_width", "expected_inner"),
     [
-        (36, [9, 8, 6, 10]),
-        (40, [12, 8, 6, 11]),
-        (42, [14, 8, 6, 11]),
+        (36, [12, 8, 2, 11]),
+        (40, [16, 8, 2, 11]),
+        (42, [18, 8, 2, 11]),
         (48, [19, 8, 7, 11]),
         (60, [19, 8, 19, 11]),
         (80, [19, 8, 39, 11]),
@@ -446,7 +446,7 @@ def test_log_render_and_rich_handler_repro_column_widths_and_cjk_preservation(
     console_width: int,
     expected_inner: list[int],
 ) -> None:
-    """Repro case keeps message inner width >= 6 at w=36..80 and preserves all CJK & emoji."""
+    """Repro case keeps message inner width >= 2 at w=36..80 and preserves all CJK & emoji."""
     console = _make_narrow_console(console_width)
     log_render = LogRender(
         show_time=True,
@@ -485,14 +485,12 @@ def test_log_render_and_rich_handler_repro_column_widths_and_cjk_preservation(
         assert token in joined
 
     if console_width == 36:
-        # Date portion stays intact on line 0 without splitting "[12/01/26", 3 wide chars/line
+        # Date portion stays intact on line 0 without splitting "[12/01/26", 1 wide char/line
         assert "[12/01/26" in lines[0]
         assert "08:29:58]" in lines[1]
-        assert "你好世" in lines[0]
-        assert "界🚀中" in lines[1]
-        assert "文日志" in lines[2]
-        assert "消息👍🏽" in lines[3]
-    if console_width >= 40:
+        assert "你" in lines[0]
+        assert "好" in lines[1]
+    if console_width >= 36:
         # "<string>:78" remains unbroken on the first line
         assert "<string>:78" in lines[0]
     if console_width >= 48:
@@ -566,7 +564,7 @@ def test_rich_handler_omit_repeated_times_vertical_alignment_and_cjk_intact(
 
     # Repeated timestamp on Record 2 is omitted (spaces only before INFO)
     assert lines2[0][:info_col2].strip() == ""
-    if console_width >= 40:
+    if console_width >= 36:
         path_col1 = cell_len(lines1[0].split("<string>:78", 1)[0])
         path_col2 = cell_len(lines2[0].split("<string>:78", 1)[0])
         assert path_col1 == path_col2
@@ -583,7 +581,7 @@ def test_rich_handler_omit_repeated_times_vertical_alignment_and_cjk_intact(
 def test_rich_handler_realistic_filename_preserves_cjk_and_emoji(
     console_width: int,
 ) -> None:
-    """Realistic path 'order_service.py:142' keeps message inner_width >= 6 and preserves CJK/emoji."""
+    """Realistic path 'order_service.py:142' keeps message inner_width >= 2 and preserves CJK/emoji."""
     console = _make_narrow_console(console_width)
     log_render = LogRender(
         show_time=True,
@@ -600,7 +598,7 @@ def test_rich_handler_realistic_filename_preserves_cjk_and_emoji(
         path="order_service.py",
         line_no=142,
     )
-    assert inner[2] >= 6
+    assert inner[2] >= 2
     if console_width == 60:
         assert inner == [19, 8, 10, 20]
     elif console_width == 80:
@@ -654,7 +652,7 @@ def test_log_render_default_console_log_layout_narrow_cjk() -> None:
         for width, col in zip(widths, table.columns)
     ]
     assert sum(widths) <= 36
-    assert inner[1] >= 6
+    assert inner[1] >= 2
 
     console.print(table)
     lines = console.export_text(styles=False).splitlines()
@@ -690,3 +688,74 @@ def test_rich_handler_ultra_narrow_terminal_never_crashes_or_overflows(
     lines = console.export_text(styles=False).splitlines()
     assert lines
     assert all(cell_len(line) <= console_width for line in lines)
+
+
+def test_log_render_min_width_preserves_upstream_single_line_and_path_lineno() -> None:
+    """min_width=2 avoids CJK erasure without truncating path:lineno or wrapping timestamps where upstream fits."""
+    # 1. Console.log() layout at w=36 with time_format="[%X]" (10+1=11), path="order_service.py:142" (20):
+    #    Remaining width is 5 (inner 4 >= 2) — must stay single-line with ":142" intact.
+    console_36 = _make_narrow_console(36)
+    log_render_console = LogRender(
+        show_time=True,
+        show_level=False,
+        show_path=True,
+        time_format="[%H:%M:%S]",
+        omit_repeated_times=True,
+    )
+    table_36 = log_render_console(
+        console_36,
+        [Text("ok")],
+        log_time=_REPRO_TIME,
+        path="order_service.py",
+        line_no=142,
+    )
+    console_36.print(table_36)
+    lines_36 = console_36.export_text(styles=False).splitlines()
+    assert lines_36 == ["[08:29:58] ok   order_service.py:142"]
+
+    # 2. RichHandler at w=54 and w=55 with order_service.py:142 (fixed_sum=49, remaining=5..6):
+    #    Must keep timestamp on 1 line and preserve full "order_service.py:142" without ellipsis.
+    for width, msg, single_line in (
+        (54, "Done", True),
+        (54, "你好", True),
+        (55, "Hello world", False),
+    ):
+        hc = _make_narrow_console(width)
+        handler = RichHandler(
+            console=hc,
+            show_time=True,
+            show_level=True,
+            show_path=True,
+            enable_link_path=False,
+            omit_repeated_times=True,
+            log_time_format=_REPRO_TIME_FMT,
+        )
+        handler.emit(
+            _make_narrow_record(msg, pathname="/srv/app/order_service.py", lineno=142)
+        )
+        rendered = hc.export_text(styles=False).splitlines()
+        assert "[12/01/26 08:29:58]" in rendered[0]
+        assert "order_service.py:142" in rendered[0]
+        assert "…" not in rendered[0]
+        if single_line:
+            assert len(rendered) == 1
+            assert msg in rendered[0]
+
+    # 3. RichHandler at w=36 with "<string>:78" keeps "<string>:78" unbroken while preserving CJK/emoji.
+    hc_36 = _make_narrow_console(36)
+    handler_36 = RichHandler(
+        console=hc_36,
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        enable_link_path=False,
+        omit_repeated_times=True,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    handler_36.emit(_make_narrow_record(_REPRO_MESSAGE, pathname="<string>", lineno=78))
+    rendered_36 = hc_36.export_text(styles=False).splitlines()
+    assert "<string>:78" in rendered_36[0]
+    assert "…" not in rendered_36[0]
+    joined_36 = "".join(rendered_36)
+    for token in _REPRO_EXPECTED_TOKENS:
+        assert token in joined_36

@@ -49,7 +49,7 @@ class LogRender:
             output.add_column(style="log.time")
         if self.show_level:
             output.add_column(style="log.level", width=self.level_width)
-        output.add_column(ratio=1, min_width=6, style="log.message", overflow="fold")
+        output.add_column(ratio=1, min_width=2, style="log.message", overflow="fold")
         if self.show_path and path:
             output.add_column(style="log.path")
         row: list["RenderableType"] = []
