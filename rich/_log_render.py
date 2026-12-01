@@ -1,7 +1,11 @@
+import os
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable
+from urllib.parse import quote
 
 from .cells import cell_len
+from .style import Style
 from .text import Text, TextType
 
 if TYPE_CHECKING:
@@ -9,6 +13,15 @@ if TYPE_CHECKING:
     from .table import Table
 
 FormatTimeCallable = Callable[[datetime], Text]
+
+
+def _file_link_uri(link_path: str) -> str:
+    """Convert a filesystem path into a percent-encoded ``file://`` URI."""
+    try:
+        return Path(link_path).as_uri()
+    except ValueError:
+        normalized = link_path.replace(os.sep, "/")
+        return f"file://{quote(normalized, safe='/:')}"
 
 
 class LogRender:
@@ -71,14 +84,13 @@ class LogRender:
         row.append(Renderables(renderables))
         if self.show_path and path:
             path_text = Text()
-            path_text.append(
-                path, style=f"link file://{link_path}" if link_path else ""
-            )
+            link_uri = _file_link_uri(link_path) if link_path else ""
+            path_text.append(path, style=Style(link=link_uri) if link_uri else "")
             if line_no:
                 path_text.append(":")
                 path_text.append(
                     f"{line_no}",
-                    style=f"link file://{link_path}#{line_no}" if link_path else "",
+                    style=Style(link=f"{link_uri}#{line_no}") if link_uri else "",
                 )
             row.append(path_text)
 

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import io
 import logging
+import os
+import re
 from datetime import datetime
 
 import pytest
@@ -11,6 +13,7 @@ from rich._unicode_data._versions import VERSIONS
 from rich.cells import cell_len
 from rich.console import Console
 from rich.logging import RichHandler
+from rich.style import Style
 from rich.table import Table
 from rich.text import Span, Text
 
@@ -759,3 +762,189 @@ def test_log_render_min_width_preserves_upstream_single_line_and_path_lineno() -
     joined_36 = "".join(rendered_36)
     for token in _REPRO_EXPECTED_TOKENS:
         assert token in joined_36
+
+
+_OSC8_LINK_RE = re.compile(r"\x1b\]8;id=[^;]*;([^\x1b]*)\x1b\\(.*?)\x1b\]8;;\x1b\\")
+
+
+def _make_osc8_console(width: int = 120) -> tuple[Console, io.StringIO]:
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        width=width,
+        force_terminal=True,
+        color_system="truecolor",
+        legacy_windows=False,
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    return console, buffer
+
+
+def test_rich_handler_osc8_links_windows_spaces_and_cjk() -> None:
+    """Windows paths with spaces and CJK emit valid percent-encoded OSC-8 file:// URIs."""
+    console, buffer = _make_osc8_console()
+    handler = RichHandler(
+        console=console,
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        enable_link_path=True,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    record = _make_narrow_record(
+        "订单创建成功",
+        pathname=r"D:\My Projects\订单服务.py",
+        lineno=128,
+    )
+    handler.emit(record)
+
+    rendered = buffer.getvalue()
+    assert "\x1b]8;" in rendered
+
+    links = _OSC8_LINK_RE.findall(rendered)
+    assert len(links) == 2
+
+    path_uri, path_label = links[0]
+    line_uri, line_label = links[1]
+
+    assert "订单服务.py" in path_label
+    assert "128" in line_label
+
+    assert path_uri.startswith("file://")
+    assert "My%20Projects" in path_uri
+    assert "%E8%AE%A2%E5%8D%95%E6%9C%8D%E5%8A%A1.py" in path_uri
+    assert " " not in path_uri
+    assert "\\" not in path_uri
+    assert line_uri == f"{path_uri}#128"
+    if os.name == "nt":
+        assert (
+            path_uri
+            == "file:///D:/My%20Projects/%E8%AE%A2%E5%8D%95%E6%9C%8D%E5%8A%A1.py"
+        )
+
+
+@pytest.mark.parametrize(
+    ("pathname", "lineno", "expected_basename", "expected_uri"),
+    [
+        (
+            "/home/dev/项目\u3000文档/订单服务.py",
+            42,
+            "订单服务.py",
+            "file:///home/dev/%E9%A1%B9%E7%9B%AE%E3%80%80%E6%96%87%E6%A1%A3/%E8%AE%A2%E5%8D%95%E6%9C%8D%E5%8A%A1.py",
+        ),
+        (
+            "/home/dev/订单#1.py",
+            99,
+            "订单#1.py",
+            "file:///home/dev/%E8%AE%A2%E5%8D%95%231.py",
+        ),
+    ],
+)
+def test_rich_handler_osc8_links_fullwidth_space_and_hash(
+    pathname: str,
+    lineno: int,
+    expected_basename: str,
+    expected_uri: str,
+) -> None:
+    """Paths with fullwidth spaces (U+3000) or '#' emit valid OSC-8 links without losing fragments."""
+    console, buffer = _make_osc8_console()
+    handler = RichHandler(
+        console=console,
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        enable_link_path=True,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    handler.emit(
+        _make_narrow_record(
+            "处理请求",
+            pathname=pathname,
+            lineno=lineno,
+        )
+    )
+
+    rendered = buffer.getvalue()
+    assert "\x1b]8;" in rendered
+
+    links = _OSC8_LINK_RE.findall(rendered)
+    assert len(links) == 2
+
+    path_uri, path_label = links[0]
+    line_uri, line_label = links[1]
+
+    assert expected_basename in path_label
+    assert str(lineno) in line_label
+    assert path_uri == expected_uri
+    assert line_uri == f"{expected_uri}#{lineno}"
+    assert "#" not in path_uri
+    assert line_uri.count("#") == 1
+    assert " " not in path_uri
+    assert "\u3000" not in path_uri
+
+
+@pytest.mark.parametrize("link_path", [None, ""])
+def test_log_render_no_link_path_emits_no_osc8(link_path: str | None) -> None:
+    """LogRender with link_path=None or '' emits plain path:lineno without OSC-8 hyperlinks."""
+    console, buffer = _make_osc8_console()
+    log_render = LogRender(
+        show_time=True,
+        show_level=False,
+        show_path=True,
+        time_format=_REPRO_TIME_FMT,
+    )
+    table = log_render(
+        console,
+        [Text("无超链接日志")],
+        log_time=_REPRO_TIME,
+        path="订单服务.py",
+        line_no=128,
+        link_path=link_path,
+    )
+    console.print(table)
+
+    rendered = buffer.getvalue()
+    assert "\x1b]8;" not in rendered
+    assert "订单服务.py" in rendered
+    assert "128" in rendered
+
+
+def test_log_render_does_not_pollute_style_parse_cache() -> None:
+    """Rendering distinct link_path#line_no entries must not grow Style.parse's LRU cache."""
+    console, _ = _make_osc8_console()
+    log_render = LogRender(
+        show_time=True,
+        show_level=False,
+        show_path=True,
+        time_format=_REPRO_TIME_FMT,
+    )
+
+    # Warm up static theme styles (log.time, log.message, log.path).
+    warmup_table = log_render(
+        console,
+        [Text("warmup")],
+        log_time=_REPRO_TIME,
+        path="warmup.py",
+        line_no=1,
+        link_path="/srv/app/warmup.py",
+    )
+    console.print(warmup_table)
+
+    cache_before = Style.parse.cache_info()
+
+    for idx in range(50):
+        table = log_render(
+            console,
+            [Text(f"msg {idx}")],
+            log_time=_REPRO_TIME,
+            path=f"service_{idx}.py",
+            line_no=100 + idx,
+            link_path=f"/srv/app/module_{idx}/service_{idx}.py",
+        )
+        console.print(table)
+
+    cache_after = Style.parse.cache_info()
+    assert cache_after.misses == cache_before.misses
+    assert cache_after.currsize == cache_before.currsize
