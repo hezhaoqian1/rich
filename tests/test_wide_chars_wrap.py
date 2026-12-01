@@ -2376,3 +2376,313 @@ def test_lazy_single_unicode_version_resolution_in_adjust_line_length(
         lookups = 0
         Segment.adjust_line_length(wide_line, target, pad=True)
         assert lookups == 1
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_extended_cjk_fullwidth_punctuation_and_currency_kinsoku(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Fullwidth ・ー〜％ stay attached to preceding char and ￥＄ stay attached to following char."""
+    console = _make_console(width=40)
+
+    assert [
+        line.plain
+        for line in Text("内存使用率95％").wrap(console, 12, overflow=overflow)
+    ] == ["内存使用率", "95％"]
+    assert [
+        line.plain
+        for line in Text("商品总价￥128").wrap(console, 10, overflow=overflow)
+    ] == ["商品总价", "￥128"]
+    assert [
+        line.plain for line in Text("价格＄99").wrap(console, 6, overflow=overflow)
+    ] == ["价格", "＄99"]
+    assert [
+        line.plain for line in Text("约翰・史密斯").wrap(console, 4, overflow=overflow)
+    ] == ["约", "翰・", "史密", "斯"]
+    assert [
+        line.plain
+        for line in Text("时间10点〜12点").wrap(console, 8, overflow=overflow)
+    ] == ["时间10", "点〜12点"]
+    assert [
+        line.plain
+        for line in Text("アプリケーション").wrap(console, 8, overflow=overflow)
+    ] == ["アプリ", "ケーショ", "ン"]
+
+    # Boundary widths stay monotonic and lossless without crashes or hangs.
+    for sample in (
+        "内存使用率95％",
+        "商品总价￥128",
+        "价格＄99",
+        "约翰・史密斯",
+        "时间10点〜12点",
+        "アプリケーション",
+    ):
+        for width in (1, 2, 3, 4):
+            breaks = divide_line(sample, width, fold=(overflow == "fold"))
+            _assert_strictly_monotonic(breaks, len(sample))
+            assert "".join(_slice_by_breaks(sample, breaks)) == sample
+
+    # End-to-end narrow Panel rendering preserves kinsoku and exact borders.
+    panel_console = _make_console(width=14)
+    panel_console.print(Panel("商品总价￥128", box=box.SQUARE))
+    panel_lines = panel_console.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in panel_lines} == {14}
+    inner_lines = [line[2:-2].rstrip() for line in panel_lines[1:-1]]
+    assert inner_lines == ["商品总价", "￥128"]
+
+
+def test_cjk_smart_quotes_around_ascii_identifiers_relax_under_ellipsis() -> None:
+    """Chinese smart quotes “”‘’ around ASCII identifiers relax cleanly without ellipsis truncation."""
+    console = _make_console(width=40)
+
+    assert [
+        line.plain
+        for line in Text("使用“PostgreSQL”文档").wrap(console, 10, overflow="ellipsis")
+    ] == ["使用“", "PostgreSQL", "”文档"]
+    assert [
+        line.plain
+        for line in Text("使用“PostgreSQL”文档").wrap(console, 11, overflow="ellipsis")
+    ] == ["使用", "“PostgreSQL", "”文档"]
+    assert [
+        line.plain
+        for line in Text("节点“OrderService”异常").wrap(
+            console, 12, overflow="ellipsis"
+        )
+    ] == ["节点“", "OrderService", "”异常"]
+    assert [
+        line.plain
+        for line in Text("使用‘TypeScript’开发").wrap(console, 10, overflow="ellipsis")
+    ] == ["使用‘", "TypeScript", "’开发"]
+    assert [
+        line.plain
+        for line in Text("使用‘TypeScript’开发").wrap(console, 11, overflow="ellipsis")
+    ] == ["使用", "‘TypeScript", "’开发"]
+
+    # Opening quotes/brackets followed by tokens starting with . / : / ! stay intact.
+    assert [
+        line.plain
+        for line in Text("使用“.gitignore”文档").wrap(console, 10, overflow="ellipsis")
+    ] == ["使用“", ".gitignore", "”文档"]
+    assert [
+        line.plain
+        for line in Text("编辑“./config.yml”文件").wrap(
+            console, 12, overflow="ellipsis"
+        )
+    ] == ["编辑“", "./config.yml", "”文件"]
+    assert [
+        line.plain
+        for line in Text("配置“:8080/health”接口").wrap(
+            console, 12, overflow="ellipsis"
+        )
+    ] == ["配置“", ":8080/health", "”接口"]
+    assert [
+        line.plain
+        for line in Text("添加“!important”标记").wrap(console, 10, overflow="ellipsis")
+    ] == ["添加“", "!important", "”标记"]
+    assert [
+        line.plain
+        for line in Text("使用（.gitignore）文档").wrap(
+            console, 10, overflow="ellipsis"
+        )
+    ] == ["使用（", ".gitignore", "）文档"]
+
+    # Boundary widths 1 and 2 stay monotonic and lossless.
+    for width in (1, 2):
+        for fold in (False, True):
+            breaks = divide_line("使用“PostgreSQL”文档", width, fold=fold)
+            _assert_strictly_monotonic(breaks, len("使用“PostgreSQL”文档"))
+            assert "".join(_slice_by_breaks("使用“PostgreSQL”文档", breaks)) == (
+                "使用“PostgreSQL”文档"
+            )
+
+    # Controls: pure non-CJK smart quotes and ASCII parentheses stay upstream-identical.
+    assert [
+        line.plain
+        for line in Text("“PostgreSQL”").wrap(console, 10, overflow="ellipsis")
+    ] == ["“PostgreS…"]
+    assert [
+        line.plain
+        for line in Text("使用(PostgreSQL)文档").wrap(console, 10, overflow="ellipsis")
+    ] == ["使用", "(PostgreS…", "文档"]
+
+    # End-to-end narrow Table rendering wraps smart-quoted ASCII identifiers with zero truncation.
+    table_console = _make_console(width=16)
+    table = Table(box=box.SQUARE, expand=True)
+    table.add_column("详情")
+    table.add_row("节点“OrderService”异常")
+    table_console.print(table)
+    rendered = table_console.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in rendered} == {16}
+    body_cells = [line.split("│")[1].strip() for line in rendered[3:-1]]
+    assert body_cells == ["节点“", "OrderService", "”异常"]
+    assert "…" not in "".join(body_cells)
+
+
+def test_exact_two_char_cjk_dash_and_ellipsis_pairs_stay_intact() -> None:
+    """Exact 2-char —— and …… pairs stay unbroken under fold and ellipsis without tearing."""
+    console = _make_console(width=40)
+
+    # Break allowed after exact 2-char pair even between ASCII identifiers.
+    for overflow in ("ellipsis", "fold"):
+        assert [
+            line.plain
+            for line in Text("说明：OrderService——BillingSync切换").wrap(
+                console, 16, overflow=overflow
+            )
+        ] == ["说明：", "OrderService——", "BillingSync切换"]
+
+    # Ellipsis relaxation keeps —— and …… as atomic 2-cell pieces.
+    assert [
+        line.plain
+        for line in Text("OrderService——订单核心服务").wrap(
+            console, 12, overflow="ellipsis"
+        )
+    ] == ["OrderService", "——订单核心服", "务"]
+    assert [
+        line.plain
+        for line in Text("OrderService——订单核心服务").wrap(
+            console, 13, overflow="ellipsis"
+        )
+    ] == ["OrderService", "——订单核心服", "务"]
+    assert [
+        line.plain
+        for line in Text("OrderService……订单核心服务").wrap(
+            console, 12, overflow="ellipsis"
+        )
+    ] == ["OrderService", "……订单核心服", "务"]
+
+    # Fold mode keeps exact 2-char —— and …… atomic at odd width boundaries.
+    assert [
+        line.plain
+        for line in Text("OrderService——订单核心服务").wrap(
+            console, 13, overflow="fold"
+        )
+    ] == ["OrderService", "——订单核心服", "务"]
+    assert [
+        line.plain
+        for line in Text("Connecting……正在连接节点").wrap(console, 11, overflow="fold")
+    ] == ["Connecting", "……正在连接", "节点"]
+    assert [
+        line.plain
+        for line in Text("https://example.com——文档").wrap(console, 20, overflow="fold")
+    ] == ["https://example.com", "——文档"]
+    for overflow in ("fold", "ellipsis"):
+        assert [
+            line.plain
+            for line in Text("（含《配置》）——说明").wrap(console, 7, overflow=overflow)
+        ] == ["（含", "《配", "置》）", "——说明"]
+        assert [
+            line.plain
+            for line in Text("  OrderService——说明").wrap(
+                console, 15, overflow=overflow
+            )
+        ] == ["  OrderService", "——说明"]
+
+    # Quoted CJK segmentation path also allows breaking after exact 2-char pairs.
+    assert [
+        line.plain
+        for line in Text('说明："OrderService"——BillingSync切换').wrap(
+            console, 18, overflow="ellipsis"
+        )
+    ] == ["说明：", '"OrderService"——', "BillingSync切换"]
+    assert [
+        line.plain
+        for line in Text('说明：OrderService——"BillingSync"切换').wrap(
+            console, 16, overflow="ellipsis"
+        )
+    ] == ["说明：", "OrderService——", '"BillingSync"切', "换"]
+
+    # Boundary widths 1 and 2 never hang and keep pairs intact at width=2.
+    for overflow in ("fold", "ellipsis"):
+        assert [
+            line.plain for line in Text("中——文").wrap(console, 2, overflow=overflow)
+        ] == ["中", "——", "文"]
+    assert [
+        line.plain for line in Text("中——文").wrap(console, 1, overflow="ellipsis")
+    ] == ["…"]
+    assert [
+        line.plain for line in Text("中——文").wrap(console, 1, overflow="fold")
+    ] == [" ", "—", "—", " "]
+
+    # 3+ consecutive — / … runs are NOT treated as exact 2-char pairs (existing parity).
+    assert [
+        line.plain for line in Text("中———").wrap(console, 3, overflow="ellipsis")
+    ] == ["中—", "——"]
+    assert [
+        line.plain for line in Text("中…………").wrap(console, 3, overflow="ellipsis")
+    ] == ["中…", "………"]
+    assert [
+        line.plain for line in Text("中……………").wrap(console, 3, overflow="ellipsis")
+    ] == ["中…", "………", "…"]
+
+    # End-to-end narrow Table & Panel rendering keep —— intact with zero ellipsis truncation.
+    table_console = _make_console(width=17)
+    table = Table(box=box.SQUARE, expand=True)
+    table.add_column("说明")
+    table.add_row("OrderService——订单核心服务")
+    table_console.print(table)
+    table_lines = table_console.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in table_lines} == {17}
+    body_cells = [line.split("│")[1].strip() for line in table_lines[3:-1]]
+    assert body_cells == ["OrderService", "——订单核心服", "务"]
+    assert "…" not in "".join(body_cells)
+
+    panel_console = _make_console(width=11)
+    panel_console.print(Panel("（含《配置》）——说明", box=box.SQUARE))
+    panel_lines = panel_console.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in panel_lines} == {11}
+    panel_inner = [line[2:-2].rstrip() for line in panel_lines[1:-1]]
+    assert panel_inner == ["（含", "《配", "置》）", "——说明"]
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_adjacent_straight_quotes_from_ascii_to_cjk_split_cleanly(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Adjacent straight quotes closing ASCII and opening CJK break between the quotes."""
+    console = _make_console(width=40)
+
+    assert [
+        line.plain
+        for line in Text('节点"BJ""上海"超时').wrap(console, 9, overflow=overflow)
+    ] == ['节点"BJ"', '"上海"超', "时"]
+    assert [
+        line.plain
+        for line in Text('状态："OK""中文"').wrap(console, 11, overflow=overflow)
+    ] == ['状态："OK"', '"中文"']
+    assert [
+        line.plain
+        for line in Text("节点'BJ''上海'超时").wrap(console, 9, overflow=overflow)
+    ] == ["节点'BJ'", "'上海'超", "时"]
+    assert [
+        line.plain
+        for line in Text("状态：'OK''中文'").wrap(console, 11, overflow=overflow)
+    ] == ["状态：'OK'", "'中文'"]
+
+    # Multi-quote closing run followed by an opening quote keeps closing run intact.
+    assert [
+        line.plain
+        for line in Text('节点"""BJ""""上海"超时').wrap(console, 13, overflow=overflow)
+    ] == ['节点"""BJ"""', '"上海"超时']
+
+    # Controls: ASCII-to-ASCII adjacent quotes, triple quotes, and Korean eojeols stay intact.
+    assert [
+        line.plain
+        for line in Text('node"BJ""SH"中文').wrap(console, 12, overflow=overflow)
+    ] == ['node"BJ""SH"', "中文"]
+    assert [
+        line.plain
+        for line in Text('hello "world""again"').wrap(console, 14, overflow=overflow)
+    ] == ["hello ", '"world""again"']
+    assert [
+        line.plain
+        for line in Text("한국어 'AB''CD' 테스트").wrap(console, 14, overflow=overflow)
+    ] == ["한국어 ", "'AB''CD' ", "테스트"]
+
+    # End-to-end narrow Panel rendering keeps opening quote attached to CJK.
+    panel_console = _make_console(width=13)
+    panel_console.print(Panel('节点"BJ""上海"超时', box=box.SQUARE))
+    panel_lines = panel_console.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in panel_lines} == {13}
+    panel_inner = [line[2:-2].rstrip() for line in panel_lines[1:-1]]
+    assert panel_inner == ['节点"BJ"', '"上海"超', "时"]

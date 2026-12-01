@@ -9,9 +9,13 @@ from .cells import CellSpan, cell_len, chop_cells, split_graphemes
 
 re_word = re.compile(r"\s*\S+\s*")
 
-_NO_BREAK_BEFORE = frozenset("，。、；：！？）】》」』〕〗〉｝］”’…—～·.,!?;:)]}")
-_NO_BREAK_AFTER = frozenset("（【《「『〔〖〈｛［“‘([{")
+_NO_BREAK_BEFORE = frozenset(
+    "，。、；：！？）】》」』〕〗〉｝］”’…—～·・ー〜％.,!?;:)]}"
+)
+_NO_BREAK_AFTER = frozenset("（【《「『〔〖〈｛［“‘￥＄([{")
 _STRAIGHT_QUOTES = frozenset("\"'")
+_RELAXABLE_CJK_PUNCT = frozenset("“”‘’")
+_CJK_PAIR_CHARS = frozenset("—…")
 
 
 def _is_hangul_char(character: str) -> bool:
@@ -58,6 +62,31 @@ def _is_breakable_span(
     if character < "\u1100":
         return False
     return is_cjk(character)
+
+
+def _is_cjk_pair_start(core: str, spans: list[CellSpan], idx: int) -> bool:
+    """Return True if ``spans[idx:idx+2]`` is an exact 2-span ``——`` or ``……`` pair."""
+    span_count = len(spans)
+    if idx + 1 >= span_count:
+        return False
+    s0, e0, w0 = spans[idx]
+    if w0 != 1 or e0 - s0 != 1:
+        return False
+    ch = core[s0]
+    if ch not in _CJK_PAIR_CHARS:
+        return False
+    s1, e1, w1 = spans[idx + 1]
+    if w1 != 1 or e1 - s1 != 1 or core[s1] != ch:
+        return False
+    if idx > 0:
+        ps, _pe, pw = spans[idx - 1]
+        if pw > 0 and core[ps] == ch:
+            return False
+    if idx + 2 < span_count:
+        ns, _ne, nw = spans[idx + 2]
+        if nw > 0 and core[ns] == ch:
+            return False
+    return True
 
 
 def _scan_quote_state(
@@ -149,6 +178,7 @@ def _segment_cjk_units_unquoted(
     append = units.append
     no_break_before = _NO_BREAK_BEFORE
     no_break_after = _NO_BREAK_AFTER
+    cjk_pair_chars = _CJK_PAIR_CHARS
     span_count = len(spans)
     all_wide_breakable = is_cjk is _is_cjk_char
     is_non_hangul = is_cjk is _is_cjk_non_hangul
@@ -219,7 +249,17 @@ def _segment_cjk_units_unquoted(
             u_all_breakable = g_width == 0 or curr_is_breakable
             span_start = idx
         else:
-            if prev_is_breakable and curr_ch in no_break_before:
+            if (
+                prev_is_breakable
+                and prev_ch not in no_break_after
+                and curr_ch in no_break_before
+            ):
+                curr_is_breakable = True
+            elif (
+                prev_ch == curr_ch
+                and curr_ch in cjk_pair_chars
+                and _is_cjk_pair_start(core, spans, idx - 1)
+            ):
                 curr_is_breakable = True
             u_end = g_end
             u_width += g_width
@@ -260,6 +300,7 @@ def _segment_cjk_units(
     no_break_before = _NO_BREAK_BEFORE
     no_break_after = _NO_BREAK_AFTER
     straight_quotes = _STRAIGHT_QUOTES
+    cjk_pair_chars = _CJK_PAIR_CHARS
     span_count = len(spans)
     all_wide_breakable = is_cjk is _is_cjk_char
     is_non_hangul = is_cjk is _is_cjk_non_hangul
@@ -312,16 +353,18 @@ def _segment_cjk_units(
         return next_ch.isascii() and next_ch.isalnum()
 
     def _apply_non_closing_quote(start_idx: int, quote_ch: str) -> bool:
-        nonlocal open_double, open_single, quote_run_consumed_end, quote_run_is_opening
+        nonlocal open_double, open_single, quote_run_len
+        nonlocal quote_run_consumed_end, quote_run_is_opening
         if start_idx < quote_run_consumed_end and quote_ch == quote_run_ch:
             return quote_run_is_opening
         _ensure_quote_run(start_idx, quote_ch)
-        quote_run_consumed_end = quote_run_end
         if _is_ascii_apostrophe(quote_ch):
+            quote_run_consumed_end = quote_run_end
             quote_run_is_opening = False
             return False
         open_q = open_double if quote_ch == '"' else open_single
         if open_q == 0:
+            quote_run_consumed_end = quote_run_end
             if quote_run_len % 2 == 1:
                 new_open_q = quote_run_len
                 quote_run_is_opening = True
@@ -330,10 +373,18 @@ def _segment_cjk_units(
                 quote_run_is_opening = False
         else:
             matched = open_q if open_q < quote_run_len else quote_run_len
+            if matched == quote_run_len:
+                quote_run_consumed_end = quote_run_end
+            else:
+                close_end = start_idx
+                remaining = matched
+                while remaining > 0:
+                    if spans[close_end][2] > 0:
+                        remaining -= 1
+                    close_end += 1
+                quote_run_consumed_end = close_end
+                quote_run_len -= matched
             new_open_q = open_q - matched
-            leftover = quote_run_len - matched
-            if new_open_q == 0 and leftover % 2 == 1:
-                new_open_q = leftover
             quote_run_is_opening = False
         if quote_ch == '"':
             open_double = new_open_q
@@ -447,6 +498,7 @@ def _segment_cjk_units(
                     curr_ch in no_break_after
                     or (
                         curr_ch in straight_quotes
+                        and idx >= quote_run_consumed_end
                         and not (prev_ch.isascii() and prev_ch.isalnum())
                         and (open_double if curr_ch == '"' else open_single) == 0
                     )
@@ -490,7 +542,17 @@ def _segment_cjk_units(
                 prev_is_opening_quote = False
             span_start = idx
         else:
-            if prev_is_breakable and (curr_ch in no_break_before or is_closing_quote):
+            if (
+                prev_is_breakable
+                and prev_ch not in no_break_after
+                and (curr_ch in no_break_before or is_closing_quote)
+            ):
+                curr_is_breakable = True
+            elif (
+                prev_ch == curr_ch
+                and curr_ch in cjk_pair_chars
+                and _is_cjk_pair_start(core, spans, idx - 1)
+            ):
                 curr_is_breakable = True
             u_end = g_end
             u_width += g_width
@@ -529,28 +591,66 @@ def _relaxed_cjk_pieces(
     ``width``, or ``None`` if any piece still exceeds ``width``.
     """
     no_break_before = _NO_BREAK_BEFORE
+    no_break_after = _NO_BREAK_AFTER
+    relaxable_punct = _RELAXABLE_CJK_PUNCT
+    cjk_pair_chars = _CJK_PAIR_CHARS
     pieces: list[tuple[int, int]] = []
 
-    p_start, _p_end, p_width = spans[span_start]
-    prev_w = p_width
-    prev_is_breakable = _is_breakable_span(core[p_start], p_width, is_cjk)
+    idx = span_start
+    p_start, _p_end, p_width = spans[idx]
+    first_ch = core[p_start]
+    prev_ch = first_ch
+    if (
+        first_ch in cjk_pair_chars
+        and idx + 1 < span_end
+        and _is_cjk_pair_start(core, spans, idx)
+    ):
+        p_width = 2
+        prev_w = 2
+        prev_is_breakable = True
+        idx += 2
+    else:
+        prev_w = p_width
+        prev_is_breakable = _is_breakable_span(first_ch, p_width, is_cjk) or (
+            p_width > 0 and first_ch in relaxable_punct
+        )
+        idx += 1
 
-    for idx in range(span_start + 1, span_end):
+    while idx < span_end:
         g_start, _g_end, g_width = spans[idx]
         curr_ch = core[g_start]
-        curr_is_breakable = _is_breakable_span(curr_ch, g_width, is_cjk)
+        if (
+            curr_ch in cjk_pair_chars
+            and idx + 1 < span_end
+            and _is_cjk_pair_start(core, spans, idx)
+        ):
+            g_width = 2
+            curr_is_breakable = True
+            step = 2
+        else:
+            curr_is_breakable = _is_breakable_span(curr_ch, g_width, is_cjk) or (
+                g_width > 0 and curr_ch in relaxable_punct
+            )
+            step = 1
+
         if prev_w > 0 and (prev_is_breakable or curr_is_breakable):
             if p_width > width:
                 return None
             pieces.append((p_start, p_width))
             p_start = g_start
             p_width = g_width
-            if prev_is_breakable and curr_ch in no_break_before:
+            if (
+                prev_is_breakable
+                and prev_ch not in no_break_after
+                and curr_ch in no_break_before
+            ):
                 curr_is_breakable = True
         else:
             p_width += g_width
+        prev_ch = curr_ch
         prev_w = g_width
         prev_is_breakable = curr_is_breakable
+        idx += step
 
     if p_width > width:
         return None
@@ -602,6 +702,34 @@ def _should_flush_before_relaxed(
         return True
     prefix_with_word_width = opening_width + relaxed[open_count][1]
     return cell_offset + opening_width > width or prefix_with_word_width <= width
+
+
+def _chop_keeping_cjk_pairs(text: str, width: int, unicode_version: str) -> list[str]:
+    """Fold ``text`` to ``width`` cells without tearing exact 2-char ``——``/``……`` pairs."""
+    if width < 2 or ("——" not in text and "……" not in text):
+        return chop_cells(text, width, unicode_version)
+    spans, _ = split_graphemes(text, unicode_version)
+    lines: list[str] = []
+    line_size = 0
+    line_offset = 0
+    span_count = len(spans)
+    cjk_pair_chars = _CJK_PAIR_CHARS
+    idx = 0
+    while idx < span_count:
+        start, _end, cell_size = spans[idx]
+        if text[start] in cjk_pair_chars and _is_cjk_pair_start(text, spans, idx):
+            cell_size = 2
+            idx += 2
+        else:
+            idx += 1
+        if line_size and line_size + cell_size > width:
+            lines.append(text[line_offset:start])
+            line_offset = start
+            line_size = 0
+        line_size += cell_size
+    if line_size:
+        lines.append(text[line_offset:])
+    return lines
 
 
 def _pack_cjk_word(
@@ -668,7 +796,7 @@ def _pack_cjk_word(
             if fold or is_all_breakable:
                 chunk_offset = ws_offset
                 for last, chunk in loop_last(
-                    chop_cells(
+                    _chop_keeping_cjk_pairs(
                         stripped_word[ws_offset - start : leading_len + u_end],
                         width,
                         unicode_version,
@@ -702,7 +830,7 @@ def _pack_cjk_word(
                     cell_offset = 0
                 chunk_offset = abs_start
                 for last, chunk in loop_last(
-                    chop_cells(core[u_start:u_end], width, unicode_version)
+                    _chop_keeping_cjk_pairs(core[u_start:u_end], width, unicode_version)
                 ):
                     if last:
                         cell_offset = _cell_len(chunk, unicode_version)
