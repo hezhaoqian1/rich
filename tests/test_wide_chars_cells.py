@@ -1463,7 +1463,6 @@ def test_unicode_version_env_get_monkeypatches_respected(
     # 1. mock.patch("os.environ.get", ...)
     with mock.patch("os.environ.get", return_value="4.1.0"):
         assert _resolve_version("auto") == "4.1.0"
-        assert unicode_data._get_env_version() == "4.1.0"
         assert load_unicode_data("auto").unicode_version == "4.1.0"
         assert cell_len("🚀") == 1
         assert cached_cell_len("🚀") == 1
@@ -1472,7 +1471,6 @@ def test_unicode_version_env_get_monkeypatches_respected(
     # 2. mock.patch.object(os.environ, "get", ...) including SpinnerColumn("earth")
     with mock.patch.object(os.environ, "get", return_value="4.1.0"):
         assert _resolve_version("auto") == "4.1.0"
-        assert unicode_data._get_env_version() == "4.1.0"
         assert load_unicode_data("auto").unicode_version == "4.1.0"
         assert SpinnerColumn("earth").get_table_column().no_wrap is False
 
@@ -1483,7 +1481,6 @@ def test_unicode_version_env_get_monkeypatches_respected(
     monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
     with mock.patch.object(os.environ, "get", return_value="5.2.0"):
         assert _resolve_version("auto") == "5.2.0"
-        assert unicode_data._get_env_version() == "5.2.0"
         assert load_unicode_data("auto").unicode_version == "5.2.0"
         assert cell_len("🇺🇸\u200d🇬🇧") == 3
 
@@ -1496,27 +1493,23 @@ def test_unicode_version_env_get_monkeypatches_respected(
     with monkeypatch.context() as mp:
         mp.setattr(os.environ, "get", fake_get)
         assert _resolve_version("auto") == "8.0.0"
-        assert unicode_data._get_env_version() == "8.0"
         assert load_unicode_data("auto").unicode_version == "8.0.0"
         assert cell_len("🚀") == 1
 
 
-def test_unicode_version_env_latest_and_get_env_version(
+def test_unicode_version_env_latest_and_auto_resolution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """_get_env_version returns raw env values (or latest when unset) while auto canonicalizes."""
+    """UNICODE_VERSION unset, 'latest', and uncanonical values canonicalize under 'auto'."""
     monkeypatch.delenv("UNICODE_VERSION", raising=False)
-    assert unicode_data._get_env_version() == "17.0.0"
     assert _resolve_version("auto") == "17.0.0"
     assert load_unicode_data("auto").unicode_version == "17.0.0"
 
     monkeypatch.setenv("UNICODE_VERSION", "latest")
-    assert unicode_data._get_env_version() == "latest"
     assert _resolve_version("auto") == "17.0.0"
     assert load_unicode_data("auto").unicode_version == "17.0.0"
 
     monkeypatch.setenv("UNICODE_VERSION", "8.0")
-    assert unicode_data._get_env_version() == "8.0"
     assert _resolve_version("auto") == "8.0.0"
     assert load_unicode_data("auto").unicode_version == "8.0.0"
 

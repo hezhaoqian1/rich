@@ -125,11 +125,6 @@ def _load(unicode_version: str) -> CellTable:
     return _load_canonical(resolved)
 
 
-def _get_env_version() -> str:
-    """Read UNICODE_VERSION from os.environ, defaulting to the latest bundled version."""
-    return os.environ.get("UNICODE_VERSION", _LATEST_VERSION)
-
-
 def _resolve_version(unicode_version: str) -> str:
     """Resolve a Unicode version specifier to a canonical version string."""
     if unicode_version == "auto":
