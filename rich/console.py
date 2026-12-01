@@ -680,8 +680,19 @@ class Console:
         elif self._get_windows_std_handle() is None:
             self.legacy_windows = False
         else:
-            windows_features, _is_console = self._get_windows_console_info()
-            self.legacy_windows = not windows_features.vt
+            windows_features, is_console = self._get_windows_console_info()
+            if is_console:
+                self.legacy_windows = not windows_features.vt
+            else:
+                tty_compatible = self._environ.get("TTY_COMPATIBLE", "")
+                force_color = self._environ.get("FORCE_COLOR", "")
+                term = self._environ.get("TERM", "").strip().lower()
+                is_modern_pipe = term not in ("dumb", "unknown") and (
+                    tty_compatible == "1"
+                    or (tty_compatible != "0" and force_color != "")
+                    or term != ""
+                )
+                self.legacy_windows = not is_modern_pipe
 
         if width is None:
             columns = self._environ.get("COLUMNS")
@@ -787,6 +798,8 @@ class Console:
     def _get_windows_std_handle(self) -> int | None:
         """Get the Win32 standard handle ID for self.file, or None if not stdout/stderr."""
         file = self.file
+        if file is NULL_FILE:
+            return None
         fileno = get_fileno(file)
         if fileno == _STDERR_FILENO:
             return -12

@@ -1694,6 +1694,114 @@ def test_windows_mocked_merged_stderr_to_stdout_uses_actual_fd_handle(
     assert probed[-1] == -12
 
 
+@pytest.mark.parametrize(
+    "environ",
+    [
+        {"FORCE_COLOR": "1"},
+        {"FORCE_COLOR": "1", "COLUMNS": "100"},
+        {"TTY_COMPATIBLE": "1"},
+        {"TERM": "xterm-256color"},
+        {"TERM": "xterm-256color", "COLORTERM": "truecolor"},
+    ],
+)
+def test_windows_modern_piped_stream_avoids_split_brain_legacy_windows(
+    monkeypatch: pytest.MonkeyPatch,
+    environ: dict[str, str],
+) -> None:
+    """Windows pipes with FORCE_COLOR / TTY_COMPATIBLE / modern TERM set legacy_windows=False, keeping width, ROUNDED boxes, and OSC-8 links."""
+    monkeypatch.setattr(rich_console, "WINDOWS", True)
+    monkeypatch.setattr(
+        _windows,
+        "_get_windows_console_info",
+        lambda std_handle=-11: (
+            WindowsConsoleFeatures(vt=False, truecolor=False),
+            False,
+        ),
+    )
+    monkeypatch.setattr(_windows, "_windows_supports_truecolor", lambda: True)
+
+    pipe_stdout = _FdTtyStream(1, tty=False)
+    console = Console(file=pipe_stdout, _environ=environ)
+    assert console.legacy_windows is False
+    expected_width = int(environ["COLUMNS"]) if "COLUMNS" in environ else 80
+    assert console.width == expected_width
+
+    if console.is_terminal:
+        console.print(
+            Panel("[link=https://example.com]你好🚀[/link]", expand=False),
+        )
+        rendered = pipe_stdout.getvalue()
+        assert "╭" in rendered
+        assert "┌" not in rendered
+        assert "\x1b]8;" in rendered
+        assert "https://example.com" in rendered
+        assert "你好🚀" in rendered
+
+
+def test_windows_pythonw_null_file_does_not_probe_std_handle_or_set_legacy_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When sys.stdout/sys.stderr are None (pythonw.exe -> NULL_FILE), Console does not probe STDOUT or enable legacy_windows."""
+    probed: list[int] = []
+
+    def fake_info(std_handle: int = -11) -> tuple[WindowsConsoleFeatures, bool]:
+        probed.append(std_handle)
+        return (WindowsConsoleFeatures(vt=False, truecolor=False), False)
+
+    monkeypatch.setattr(rich_console, "WINDOWS", True)
+    monkeypatch.setattr(_windows, "_get_windows_console_info", fake_info)
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+
+    console = Console(record=True, _environ={"COLUMNS": "80"})
+    assert console.legacy_windows is False
+    assert console.width == 80
+    assert probed == []
+
+    console.print(Panel("你好世界", expand=False))
+    exported = console.export_text(styles=False)
+    assert "╭" in exported
+    assert "┌" not in exported
+    assert "你好世界" in exported
+
+
+def test_windows_dumb_or_plain_pipe_preserves_upstream_legacy_windows_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plain or dumb-TERM non-console Windows streams keep legacy_windows=True (matching upstream Tree win32 contract), while real legacy conhost keeps legacy_windows=True even with FORCE_COLOR=1."""
+    monkeypatch.setattr(rich_console, "WINDOWS", True)
+    monkeypatch.setattr(
+        _windows,
+        "_get_windows_console_info",
+        lambda std_handle=-11: (
+            WindowsConsoleFeatures(vt=False, truecolor=False),
+            False,
+        ),
+    )
+
+    for env in ({}, {"TERM": "dumb"}, {"FORCE_COLOR": "1", "TERM": "dumb"}):
+        c = Console(
+            file=_FdTtyStream(1, tty=False), width=20, force_terminal=True, _environ=env
+        )
+        assert c.legacy_windows is True
+
+    # Real legacy conhost (is_console=True, vt=False) stays legacy_windows=True even with FORCE_COLOR=1.
+    monkeypatch.setattr(
+        _windows,
+        "_get_windows_console_info",
+        lambda std_handle=-11: (
+            WindowsConsoleFeatures(vt=False, truecolor=False),
+            True,
+        ),
+    )
+    conhost = Console(
+        file=_FdTtyStream(1, tty=True),
+        _environ={"FORCE_COLOR": "1", "TERM": "xterm-256color"},
+    )
+    assert conhost.legacy_windows is True
+    assert conhost.color_system == "windows"
+
+
 # ---------------------------------------------------------------------------
 # Non-ASCII plain-line fast-path activation & exhaustive differential tests
 # ---------------------------------------------------------------------------

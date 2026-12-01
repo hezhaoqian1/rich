@@ -625,13 +625,16 @@ def test_detect_legacy_windows_live_console_vs_pipe(
 def test_subprocess_piped_stdout_force_color_emits_ansi_truecolor_for_cjk_emoji() -> (
     None
 ):
-    """Real Windows piped subprocess with FORCE_COLOR=1 emits truecolor ANSI, not raw legacy text."""
+    """Real Windows piped subprocess with FORCE_COLOR=1 emits truecolor ANSI without split-brain legacy_windows."""
     script = (
         "from rich.console import Console\n"
+        "from rich.panel import Panel\n"
         "c = Console()\n"
         "assert c.is_terminal is True, f'is_terminal={c.is_terminal}'\n"
+        "assert c.legacy_windows is False, f'legacy_windows={c.legacy_windows}'\n"
+        "assert c.width == 80, f'width={c.width}'\n"
         "assert c.color_system == 'truecolor', f'color_system={c.color_system}'\n"
-        "c.print('[bold rgb(255,100,0)]你好🚀[/]')\n"
+        "c.print(Panel('[bold rgb(255,100,0)][link=https://example.com]你好🚀[/link][/]', expand=False))\n"
     )
     env = {
         k: v
@@ -651,6 +654,11 @@ def test_subprocess_piped_stdout_force_color_emits_ansi_truecolor_for_cjk_emoji(
     output = proc.stdout.decode("utf-8")
     assert "\x1b[" in output
     assert "38;2;255;100;0" in output
+    assert "\x1b]8;" in output
+    assert "https://example.com" in output
+    assert "╭" in output
+    assert "╮" in output
+    assert "┌" not in output
     assert "你好🚀" in output
 
 
