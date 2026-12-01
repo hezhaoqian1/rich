@@ -15,7 +15,14 @@ from rich.cells import cell_len
 from rich.console import Console, OverflowMethod
 from rich.text import Text
 from rich.theme import Theme
-from rich.traceback import Frame, Stack, Trace, Traceback, _SyntaxError
+from rich.traceback import (
+    Frame,
+    PathHighlighter,
+    Stack,
+    Trace,
+    Traceback,
+    _SyntaxError,
+)
 
 
 def _make_console(
@@ -758,3 +765,400 @@ def test_traceback_locals_overlow_legacy_compatibility() -> None:
     )
     assert "…" not in precedence_panel
     assert tail_marker not in precedence_panel
+
+
+# ---------------------------------------------------------------------------
+# Bug 4: PathHighlighter Windows backslash, mixed-slash, and emoji paths
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path,expected_dim,expected_bold",
+    [
+        (r"D:\项目\测试.py", "D:\\项目\\", "测试.py"),
+        (r"D:/项目\测试.py", "D:/项目\\", "测试.py"),
+        (r"D:\项目/测试.py", "D:\\项目/", "测试.py"),
+        ("D:\\项目\\1️⃣_测试.py", "D:\\项目\\", "1️⃣_测试.py"),
+        (
+            "D:\\项目\\👨\u200d👩\u200d👧\u200d👦_测试.py",
+            "D:\\项目\\",
+            "👨\u200d👩\u200d👧\u200d👦_测试.py",
+        ),
+        (r"\\server\共享目录\测试.py", "\\\\server\\共享目录\\", "测试.py"),
+        ("/home/用户/项目/测试.py", "/home/用户/项目/", "测试.py"),
+    ],
+    ids=[
+        "windows_backslash_chinese",
+        "mixed_posix_then_backslash",
+        "mixed_backslash_then_posix",
+        "windows_keycap_emoji_filename",
+        "windows_zwj_emoji_filename",
+        "windows_unc_chinese",
+        "posix_chinese_parity",
+    ],
+)
+def test_path_highlighter_windows_mixed_emoji_and_posix(
+    path: str,
+    expected_dim: str,
+    expected_bold: str,
+) -> None:
+    """PathHighlighter dims directory prefix and bolds basename for Windows, mixed, and POSIX paths."""
+    highlighter = PathHighlighter()
+    highlighted = highlighter(Text(path, style="pygments.string"))
+
+    dim_bold_spans = [
+        (highlighted.plain[span.start : span.end], span.style)
+        for span in highlighted._spans
+        if span.style in ("dim", "bold")
+    ]
+    assert dim_bold_spans == [(expected_dim, "dim"), (expected_bold, "bold")]
+
+
+@pytest.mark.parametrize("path", ["测试.py", "1️⃣_测试.py", "D:\\", "/"])
+def test_path_highlighter_no_basename_produces_no_spans(path: str) -> None:
+    """Bare filenames without separators and trailing-separator paths get no dim/bold spans."""
+    highlighter = PathHighlighter()
+    highlighted = highlighter(path)
+    assert highlighted._spans == []
+
+
+@pytest.mark.parametrize(
+    "filename,expected_dir,expected_name",
+    [
+        (r"D:\项目\测试.py", "D:\\项目\\", "测试.py"),
+        (r"D:/项目\测试.py", "D:/项目\\", "测试.py"),
+        ("D:\\项目\\1️⃣_测试.py", "D:\\项目\\", "1️⃣_测试.py"),
+        ("/home/用户/项目/测试.py", "/home/用户/项目/", "测试.py"),
+    ],
+    ids=[
+        "windows_backslash",
+        "mixed_slash",
+        "windows_emoji",
+        "posix_parity",
+    ],
+)
+def test_render_stack_and_syntax_error_highlight_windows_and_mixed_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    expected_dir: str,
+    expected_name: str,
+) -> None:
+    """Both _render_stack and _render_syntax_error highlight Windows, mixed, emoji, and POSIX paths."""
+    monkeypatch.setattr("rich.traceback.os.path.exists", lambda _path: True)
+
+    syntax_error = _SyntaxError(
+        offset=7,
+        filename=filename,
+        line='print("你好"，1)',
+        lineno=12,
+        msg="invalid syntax",
+    )
+    stack = Stack(
+        exc_type="SyntaxError",
+        exc_value="invalid syntax",
+        syntax_error=syntax_error,
+        frames=[Frame(filename=filename, lineno=12, name="运行测试")],
+    )
+    tb = Traceback(Trace(stacks=[stack]))
+
+    stack_group = tb._render_stack(stack)
+    stack_header = stack_group.renderables[0]
+    assert isinstance(stack_header, Text)
+    stack_dim_bold = [
+        (stack_header.plain[span.start : span.end], span.style)
+        for span in stack_header._spans
+        if span.style in ("dim", "bold")
+    ]
+    assert stack_dim_bold == [(expected_dir, "dim"), (expected_name, "bold")]
+
+    syntax_group = tb._render_syntax_error(syntax_error)
+    syntax_header = syntax_group.renderables[0]
+    assert isinstance(syntax_header, Text)
+    syntax_dim_bold = [
+        (syntax_header.plain[span.start : span.end], span.style)
+        for span in syntax_header._spans
+        if span.style in ("dim", "bold")
+    ]
+    assert syntax_dim_bold == [
+        (f" {expected_dir}", "dim"),
+        (f"{expected_name}:12", "bold"),
+    ]
+
+
+def test_render_real_chinese_emoji_script_path_highlights_basename_cleanly(
+    tmp_path: Path,
+) -> None:
+    """End-to-end Traceback rendering highlights a real Chinese/emoji file path without mid-grapheme splits."""
+    script_dir = tmp_path / "中文目录"
+    script_dir.mkdir()
+    basename = "1️⃣_测试.py"
+    script_path = script_dir / basename
+    path_str = str(script_path)
+    expected_dir = path_str[: -len(basename)]
+
+    # 1) Runtime exception frame path in _render_stack
+    runtime_source = "def 运行():\n    return 1 / 0\n运行()\n"
+    script_path.write_text(runtime_source, encoding="utf-8")
+    linecache.cache.pop(path_str, None)
+    try:
+        code_obj = compile(runtime_source, path_str, "exec")
+        try:
+            exec(code_obj, {})
+        except ZeroDivisionError as exc:
+            exc_tb = exc.__traceback__
+            assert exc_tb is not None
+            inner_tb = exc_tb.tb_next if exc_tb.tb_next is not None else exc_tb
+            tb = Traceback.from_exception(type(exc), exc, inner_tb, width=140)
+        else:
+            pytest.fail("Expected ZeroDivisionError")
+
+        stack_header = tb._render_stack(tb.trace.stacks[0]).renderables[0]
+        assert isinstance(stack_header, Text)
+        assert [
+            (stack_header.plain[span.start : span.end], span.style)
+            for span in stack_header._spans
+            if span.style in ("dim", "bold")
+        ] == [(expected_dir, "dim"), (basename, "bold")]
+
+        console = _make_console(width=140, color_system="truecolor")
+        bold_segments = [
+            segment.text
+            for segment in console.render(tb)
+            if segment.style is not None and segment.style.bold
+        ]
+        assert any(basename in seg for seg in bold_segments)
+    finally:
+        linecache.cache.pop(path_str, None)
+
+    # 2) SyntaxError path header in _render_syntax_error
+    syntax_source = 'print("你好"，1)\n'
+    script_path.write_text(syntax_source, encoding="utf-8")
+    try:
+        compile(syntax_source, path_str, "exec")
+    except SyntaxError as exc:
+        syntax_tb = Traceback.from_exception(
+            type(exc), exc, exc.__traceback__, width=140
+        )
+    else:
+        pytest.fail("Expected SyntaxError")
+
+    syntax_err = syntax_tb.trace.stacks[0].syntax_error
+    assert syntax_err is not None
+    syntax_header = syntax_tb._render_syntax_error(syntax_err).renderables[0]
+    assert isinstance(syntax_header, Text)
+    assert [
+        (syntax_header.plain[span.start : span.end], span.style)
+        for span in syntax_header._spans
+        if span.style in ("dim", "bold")
+    ] == [(f" {expected_dir}", "dim"), (f"{basename}:1", "bold")]
+
+
+# ---------------------------------------------------------------------------
+# Bug 5: Python 3.11+ Chained Exception __notes__ isolation in Traceback.extract
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="Exception.add_note() requires Python 3.11+",
+)
+@pytest.mark.parametrize(
+    "explicit_cause,expected_banner",
+    [
+        (True, "The above exception was the direct cause of the following exception:"),
+        (False, "During handling of the above exception, another exception occurred:"),
+    ],
+    ids=["explicit_cause", "implicit_context"],
+)
+def test_chained_exception_notes_distinct_inner_and_outer(
+    explicit_cause: bool,
+    expected_banner: str,
+) -> None:
+    """Each exception in a __cause__ or __context__ chain keeps its own __notes__."""
+    inner_note = "内层数据库超时备注 🔥"
+    outer_note = "外层接口包装备注 ✅"
+
+    try:
+        try:
+            inner = ValueError("内层参数错误")
+            inner.add_note(inner_note)
+            raise inner
+        except ValueError as err:
+            outer = RuntimeError("外层调用失败")
+            outer.add_note(outer_note)
+            if explicit_cause:
+                raise outer from err
+            raise outer
+    except RuntimeError:
+        tb = Traceback(width=100)
+    else:
+        pytest.fail("Expected RuntimeError")
+
+    assert len(tb.trace.stacks) == 2
+    outer_stack, inner_stack = tb.trace.stacks
+    assert outer_stack.exc_type == "RuntimeError"
+    assert outer_stack.notes == [outer_note]
+    assert inner_stack.exc_type == "ValueError"
+    assert inner_stack.notes == [inner_note]
+
+    rendered = _render_traceback_text(tb, width=100)
+    assert rendered.count("[NOTE]") == 2
+    assert rendered.count(f"[NOTE] {inner_note}") == 1
+    assert rendered.count(f"[NOTE] {outer_note}") == 1
+    assert (
+        rendered.index(f"[NOTE] {inner_note}")
+        < rendered.index(expected_banner)
+        < rendered.index(f"[NOTE] {outer_note}")
+    )
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="Exception.add_note() requires Python 3.11+",
+)
+@pytest.mark.parametrize("explicit_cause", [True, False], ids=["cause", "context"])
+def test_chained_exception_notes_inner_only_and_outer_only(
+    explicit_cause: bool,
+) -> None:
+    """Inner-only notes are preserved and outer-only notes do not leak onto inner exceptions."""
+    # Case 1: Inner has notes, outer has none
+    inner_only_note = "仅内层有中文备注 1️⃣"
+    try:
+        try:
+            inner = KeyError("缺失键")
+            inner.add_note(inner_only_note)
+            raise inner
+        except KeyError as err:
+            if explicit_cause:
+                raise RuntimeError("外层无备注") from err
+            raise RuntimeError("外层无备注")
+    except RuntimeError:
+        tb_inner_only = Traceback(width=100)
+    else:
+        pytest.fail("Expected RuntimeError")
+
+    assert tb_inner_only.trace.stacks[0].notes == []
+    assert tb_inner_only.trace.stacks[1].notes == [inner_only_note]
+    rendered_inner_only = _render_traceback_text(tb_inner_only, width=100)
+    assert rendered_inner_only.count("[NOTE]") == 1
+    assert rendered_inner_only.count(f"[NOTE] {inner_only_note}") == 1
+
+    # Case 2: Outer has notes, inner has none
+    outer_only_note = "仅外层有中文备注 🚀"
+    try:
+        try:
+            raise ZeroDivisionError("内层无备注")
+        except ZeroDivisionError as err:
+            outer = RuntimeError("外层有备注")
+            outer.add_note(outer_only_note)
+            if explicit_cause:
+                raise outer from err
+            raise outer
+    except RuntimeError:
+        tb_outer_only = Traceback(width=100)
+    else:
+        pytest.fail("Expected RuntimeError")
+
+    assert tb_outer_only.trace.stacks[0].notes == [outer_only_note]
+    assert tb_outer_only.trace.stacks[1].notes == []
+    rendered_outer_only = _render_traceback_text(tb_outer_only, width=100)
+    assert rendered_outer_only.count("[NOTE]") == 1
+    assert rendered_outer_only.count(f"[NOTE] {outer_only_note}") == 1
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="Exception.add_note() requires Python 3.11+",
+)
+def test_chained_syntax_error_and_three_level_chain_notes_isolated() -> None:
+    """Chained SyntaxError and multi-hop chains keep per-exception notes isolated."""
+    syntax_note = "内层语法错误备注：中文全角逗号"
+    middle_note = "中层上下文备注 ⚠️"
+    outer_note = "外层最终备注 🎯"
+
+    try:
+        try:
+            try:
+                compile('print("你好"，1)', "<string>", "exec")
+            except SyntaxError as syntax_exc:
+                syntax_exc.add_note(syntax_note)
+                raise
+        except SyntaxError:
+            middle_exc = KeyError("中层异常")
+            middle_exc.add_note(middle_note)
+            raise middle_exc
+    except KeyError as mid_err:
+        try:
+            outer_exc = RuntimeError("外层异常")
+            outer_exc.add_note(outer_note)
+            raise outer_exc from mid_err
+        except RuntimeError:
+            tb = Traceback(width=100)
+    else:
+        pytest.fail("Expected RuntimeError")
+
+    assert len(tb.trace.stacks) == 3
+    outer_stack, middle_stack, syntax_stack = tb.trace.stacks
+    assert outer_stack.notes == [outer_note]
+    assert middle_stack.notes == [middle_note]
+    assert syntax_stack.notes == [syntax_note]
+    assert syntax_stack.syntax_error is not None
+    assert syntax_stack.syntax_error.notes == [syntax_note]
+
+    rendered = _render_traceback_text(tb, width=100)
+    assert rendered.count("[NOTE]") == 3
+    assert rendered.count(f"[NOTE] {syntax_note}") == 1
+    assert rendered.count(f"[NOTE] {middle_note}") == 1
+    assert rendered.count(f"[NOTE] {outer_note}") == 1
+    assert (
+        rendered.index(f"[NOTE] {syntax_note}")
+        < rendered.index(f"[NOTE] {middle_note}")
+        < rendered.index(f"[NOTE] {outer_note}")
+    )
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="ExceptionGroup and Exception.add_note() require Python 3.11+",
+)
+def test_exception_group_nested_sub_exceptions_keep_own_notes() -> None:
+    """ExceptionGroup and nested sub-exceptions each retain their own __notes__."""
+    outer_group_note = "外层异常组备注 📦"
+    nested_group_note = "内层异常组备注 📂"
+    leaf_a_note = "子异常甲备注 1️⃣"
+    leaf_b_note = "子异常乙备注 2️⃣"
+
+    leaf_a = ValueError("子异常甲")
+    leaf_a.add_note(leaf_a_note)
+    leaf_b = KeyError("子异常乙")
+    leaf_b.add_note(leaf_b_note)
+    leaf_no_note = RuntimeError("无备注子异常")
+
+    nested_group = ExceptionGroup("内层组", [leaf_b, leaf_no_note])
+    nested_group.add_note(nested_group_note)
+    outer_group = ExceptionGroup("外层组", [leaf_a, nested_group])
+    outer_group.add_note(outer_group_note)
+
+    try:
+        raise outer_group
+    except ExceptionGroup:
+        tb = Traceback(width=100)
+    else:
+        pytest.fail("Expected ExceptionGroup")
+
+    outer_stack = tb.trace.stacks[0]
+    assert outer_stack.notes == [outer_group_note]
+    leaf_a_stack = outer_stack.exceptions[0].stacks[0]
+    nested_stack = outer_stack.exceptions[1].stacks[0]
+    leaf_b_stack = nested_stack.exceptions[0].stacks[0]
+    leaf_no_note_stack = nested_stack.exceptions[1].stacks[0]
+
+    assert leaf_a_stack.notes == [leaf_a_note]
+    assert nested_stack.notes == [nested_group_note]
+    assert leaf_b_stack.notes == [leaf_b_note]
+    assert leaf_no_note_stack.notes == []
+
+    rendered = _render_traceback_text(tb, width=100)
+    assert rendered.count("[NOTE]") == 4
+    for note in (outer_group_note, nested_group_note, leaf_a_note, leaf_b_note):
+        assert rendered.count(f"[NOTE] {note}") == 1
