@@ -5,12 +5,15 @@ from __future__ import annotations
 import io
 import os
 import random
+import re
+from typing import Literal
 
 import pytest
 
 from rich._ratio import ratio_distribute
 from rich._spinners import SPINNERS
 from rich.cells import cell_len, split_graphemes
+from rich.color import ColorSystem
 from rich.console import Console, ConsoleOptions
 from rich.measure import Measurement
 from rich.panel import Panel
@@ -23,7 +26,10 @@ from rich.progress import (
     TextColumn,
     TimeRemainingColumn,
 )
+from rich.progress_bar import PULSE_SIZE, ProgressBar
+from rich.segment import Segment
 from rich.spinner import Spinner
+from rich.style import Style
 from rich.table import Column, Table
 from rich.text import Text
 
@@ -2167,3 +2173,173 @@ def test_progress_table_softening_invariant_fuzz() -> None:
                     widths_main,
                     widths_auto,
                 )
+
+
+def test_progress_bar_pulse_256_color_renders_smooth_gradient() -> None:
+    """ProgressBar pulse on color_system='256' emits the smooth cosine gradient downgraded to 8-bit."""
+    bar = ProgressBar(pulse=True, animation_time=10, width=20)
+
+    buf_256 = io.StringIO()
+    console_256 = Console(
+        file=buf_256,
+        width=20,
+        color_system="256",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+    )
+    buf_tc = io.StringIO()
+    console_tc = Console(
+        file=buf_tc,
+        width=20,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+    )
+
+    segments_256 = list(console_256.render(bar, console_256.options))
+    segments_tc = list(console_tc.render(bar, console_tc.options))
+
+    assert len(segments_256) == 20
+    assert segments_256 == segments_tc
+    assert len({seg.style for seg in segments_256}) > 2
+
+    console_256.print(bar, end="")
+    rendered_256 = buf_256.getvalue()
+    expected_256 = "".join(
+        (
+            seg.style.render(seg.text, color_system=ColorSystem.EIGHT_BIT)
+            if seg.style is not None
+            else seg.text
+        )
+        for seg in segments_tc
+    )
+    assert rendered_256 == expected_256
+    assert "\x1b[38;2;" not in rendered_256
+
+    eight_bit_shades = set(re.findall(r"\x1b\[38;5;(\d+)m", rendered_256))
+    assert len(eight_bit_shades) > 2
+    assert eight_bit_shades == {"59", "95", "125", "161", "197", "237"}
+
+
+def test_indeterminate_progress_256_color_cjk_emoji_gradient_and_alignment() -> None:
+    """Indeterminate Progress with CJK/emoji description on 256-color emits 8-bit gradient shades with exact alignment."""
+    cjk_description = "正在同步订单🚀"
+    ascii_description = "Sync order 001"
+    assert cell_len(cjk_description) == cell_len(ascii_description) == 14
+
+    def _render_indeterminate(color_system: Literal["256", "truecolor"]) -> str:
+        buffer = io.StringIO()
+        console = Console(
+            file=buffer,
+            width=60,
+            color_system=color_system,
+            force_terminal=True,
+            legacy_windows=False,
+            _environ={},
+        )
+        progress = Progress(
+            console=console,
+            get_time=lambda: 1.0,
+            auto_refresh=False,
+        )
+        progress.add_task(cjk_description, total=None)
+        progress.add_task(ascii_description, total=None)
+        console.print(progress.get_renderable())
+        return buffer.getvalue()
+
+    rendered_256 = _render_indeterminate("256")
+    rendered_tc = _render_indeterminate("truecolor")
+
+    assert "\x1b[38;2;" not in rendered_256
+    eight_bit_shades = set(re.findall(r"\x1b\[38;5;(\d+)m", rendered_256))
+    assert len(eight_bit_shades) > 2
+
+    plain_256 = Text.from_ansi(rendered_256).plain
+    plain_tc = Text.from_ansi(rendered_tc).plain
+    assert plain_256 == plain_tc
+
+    lines = plain_256.splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith(f"{cjk_description} ━")
+    assert lines[1].startswith(f"{ascii_description} ━")
+    assert cell_len(lines[0][: lines[0].index("━")]) == cell_len(
+        lines[1][: lines[1].index("━")]
+    )
+    assert cell_len(lines[0]) == cell_len(lines[1])
+    assert lines[0].count("━") == lines[1].count("━") == 40
+
+
+def test_get_pulse_segments_backward_compat_and_fallbacks() -> None:
+    """_get_pulse_segments preserves 'eight_bit' gradient compatibility and fallback behavior for windows/None/no_color."""
+    bar = ProgressBar()
+    fore_style = Style.parse("rgb(249,38,114)")
+    back_style = Style.parse("grey23")
+
+    segments_truecolor = bar._get_pulse_segments(
+        fore_style, back_style, "truecolor", False
+    )
+    segments_256 = bar._get_pulse_segments(fore_style, back_style, "256", False)
+    segments_eight_bit = bar._get_pulse_segments(
+        fore_style, back_style, "eight_bit", False
+    )
+    segments_standard = bar._get_pulse_segments(
+        fore_style, back_style, "standard", False
+    )
+
+    assert len(segments_256) == PULSE_SIZE
+    assert segments_256 == segments_truecolor
+    assert segments_eight_bit == segments_truecolor
+    assert segments_standard == segments_truecolor
+    assert len({seg.style for seg in segments_eight_bit}) > 2
+
+    half = PULSE_SIZE // 2
+    expected_flat = [Segment("━", fore_style)] * half + [Segment("━", back_style)] * (
+        PULSE_SIZE - half
+    )
+    assert (
+        bar._get_pulse_segments(fore_style, back_style, "windows", False)
+        == expected_flat
+    )
+    assert bar._get_pulse_segments(fore_style, back_style, None, False) == expected_flat
+
+    expected_no_color = [Segment("━", fore_style)] * half + [
+        Segment(" ", back_style)
+    ] * (PULSE_SIZE - half)
+    for color_system in ("256", "eight_bit", "truecolor", "standard", "windows", None):
+        assert (
+            bar._get_pulse_segments(fore_style, back_style, color_system, True)
+            == expected_no_color
+        )
+
+    expected_no_color_ascii = [Segment("-", fore_style)] * half + [
+        Segment(" ", back_style)
+    ] * (PULSE_SIZE - half)
+    assert (
+        bar._get_pulse_segments(fore_style, back_style, "256", True, ascii=True)
+        == expected_no_color_ascii
+    )
+
+    # Console-level check for windows, None, and no_color=True preserves 2-style fallback.
+    pulse_bar = ProgressBar(pulse=True, animation_time=10, width=20)
+    fallback_cases: tuple[tuple[Literal["windows", "256"] | None, bool], ...] = (
+        ("windows", False),
+        (None, False),
+        ("256", True),
+    )
+    for console_color_system, no_color in fallback_cases:
+        console = Console(
+            file=io.StringIO(),
+            width=20,
+            color_system=console_color_system,
+            no_color=no_color,
+            force_terminal=True,
+            legacy_windows=False,
+            _environ={},
+        )
+        rendered_segments = list(console.render(pulse_bar, console.options))
+        assert len(rendered_segments) == 20
+        assert len({seg.style for seg in rendered_segments}) == 2
+        if no_color:
+            assert "".join(seg.text for seg in rendered_segments).count(" ") == 10

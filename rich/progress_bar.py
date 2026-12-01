@@ -82,7 +82,10 @@ class ProgressBar(JupyterMixin):
         """
         bar = "-" if ascii else "━"
         segments: list[Segment] = []
-        if color_system not in ("standard", "eight_bit", "truecolor") or no_color:
+        if (
+            color_system not in ("standard", "eight_bit", "256", "truecolor")
+            or no_color
+        ):
             segments += [Segment(bar, fore_style)] * (PULSE_SIZE // 2)
             segments += [Segment(" " if no_color else bar, back_style)] * (
                 PULSE_SIZE - (PULSE_SIZE // 2)
