@@ -421,7 +421,7 @@ def test_rule_mixed_width_and_space_patterns_preserve_legitimate_spaces() -> Non
         (5, "⭐⭐ "),
         (6, "⭐⭐⭐"),
         (7, "⭐ … ⭐"),
-        (8, "⭐  … ⭐"),
+        (8, "⭐ … ⭐ "),
         (9, "⭐ 中… ⭐"),
         (10, "⭐ 中文 ⭐"),
         (11, "⭐ 中文 ⭐ "),
@@ -630,3 +630,175 @@ def test_rule_wide_chars_narrow_left_fallback_honors_crlf_end() -> None:
     assert rendered == "🔥 \r\n"
     assert rendered.endswith("\r\n")
     assert cell_len(rendered[:-2]) == 3
+
+
+@pytest.mark.parametrize(
+    "title,characters,align,width,expected",
+    [
+        ("系统监控——东京", "─", "center", 6, "─ … ──"),
+        ("⚠️告警🇨🇳👨‍👩‍👧‍👦", "─", "center", 6, "─ … ──"),
+        ("中英文API", "─", "center", 6, "─ … ──"),
+        ("系统监控日志报告", "─", "center", 10, "─ 系统… ──"),
+        ("系统监控日志报告", "─", "left", 10, "系统监… ──"),
+        ("系统监控日志报告", "─", "right", 10, "── 系统监…"),
+        ("中文", "⭐", "center", 8, "⭐ … ⭐ "),
+        ("中文", "⭐", "left", 5, "… ⭐ "),
+        ("中文", "⭐", "right", 5, " ⭐ …"),
+        ("Hello World", "─", "center", 10, "─ Hello… ─"),
+        ("Hello World", "─", "left", 8, "Hello… ─"),
+        ("Hello World", "─", "right", 8, "─ Hello…"),
+    ],
+)
+def test_rule_truncation_avoids_synthetic_split_space(
+    title: str,
+    characters: str,
+    align: AlignMethod,
+    width: int,
+    expected: str,
+) -> None:
+    """Truncating wide CJK/emoji titles in Rule never emits a synthetic space before '…'."""
+    line = _render_rule_plain(
+        Rule(title, characters=characters, align=align), width=width
+    ).rstrip("\n")
+    assert line == expected
+    assert cell_len(line) == width
+
+
+@pytest.mark.parametrize(
+    "title,align,width,expected",
+    [
+        # Exact 2-char Chinese em-dash and ellipsis pairs are not split right before "…"
+        ("系统监控——东京", "center", 14, "─ 系统监控… ──"),
+        ("系统监控——东京", "left", 12, "系统监控… ──"),
+        ("系统监控——东京", "right", 12, "── 系统监控…"),
+        ("系统监控……东京", "center", 14, "─ 系统监控… ──"),
+        ("——东京", "center", 6, "─ … ──"),
+        ("……东京", "center", 6, "─ … ──"),
+        # Intact 2-char pair that fits before "…" is preserved
+        ("系统监控——东京", "center", 15, "─ 系统监控——… ─"),
+        # 3-char runs are not exact 2-char pairs and are not backed up
+        ("———测试", "center", 6, "─ —… ─"),
+        ("———测试", "center", 7, "─ ——… ─"),
+        ("………测试", "center", 6, "─ …… ─"),
+        # Genuine space right before the truncation point is preserved
+        ("中文 测试", "center", 10, "─ 中文 … ─"),
+        ("中文 测试", "left", 8, "中文 … ─"),
+        ("中文 测试", "right", 8, "─ 中文 …"),
+    ],
+)
+def test_rule_truncation_preserves_cjk_pairs_and_genuine_spaces(
+    title: str, align: AlignMethod, width: int, expected: str
+) -> None:
+    """Rule truncation backs up exact 2-char '——'/'……' pairs while preserving 3-char runs and real spaces."""
+    line = _render_rule_plain(Rule(title, align=align), width=width).rstrip("\n")
+    assert line == expected
+    assert cell_len(line) == width
+
+
+def test_rule_truncation_preserves_title_styles_and_spans() -> None:
+    """Truncated Rule titles trim and preserve styles/spans without mutating caller Text."""
+    raw_pair_title = "系统监控——东京"
+    pair_spans = [Span(0, 4, "underline"), Span(4, 8, "red")]
+    pair_text = Text(raw_pair_title, style="bold cyan", spans=list(pair_spans))
+
+    pair_console = _make_console(width=14)
+    pair_console.print(Rule(pair_text, align="center"))
+    pair_plain = pair_console.export_text(clear=False, styles=False).splitlines()[0]
+    pair_styled = pair_console.export_text(styles=True)
+
+    assert pair_plain == "─ 系统监控… ──"
+    assert cell_len(pair_plain) == 14
+    assert "—" not in pair_plain
+    assert "\x1b[1;4;36m系统监控\x1b[0m\x1b[1;31m…\x1b[0m" in pair_styled
+    assert pair_text.plain == raw_pair_title
+    assert pair_text.spans == pair_spans
+
+    raw_cjk_title = "系统监控日志报告"
+    cjk_spans = [Span(0, 2, "italic"), Span(2, 6, "yellow")]
+    cjk_text = Text(raw_cjk_title, style="bold magenta", spans=list(cjk_spans))
+
+    cjk_console = _make_console(width=10)
+    cjk_console.print(Rule(cjk_text, align="center"))
+    cjk_plain = cjk_console.export_text(clear=False, styles=False).splitlines()[0]
+    cjk_styled = cjk_console.export_text(styles=True)
+
+    assert cjk_plain == "─ 系统… ──"
+    assert cell_len(cjk_plain) == 10
+    assert "\x1b[1;3;35m系统\x1b[0m\x1b[1;33m…\x1b[0m" in cjk_styled
+    assert cjk_text.plain == raw_cjk_title
+    assert cjk_text.spans == cjk_spans
+
+    markup_console = _make_console(width=8)
+    markup_console.print(Rule("[bold green]中文[/]", characters="⭐", align="center"))
+    markup_plain = markup_console.export_text(clear=False, styles=False).splitlines()[0]
+    markup_styled = markup_console.export_text(styles=True)
+
+    assert markup_plain == "⭐ … ⭐ "
+    assert cell_len(markup_plain) == 8
+    assert "\x1b[1;32m…\x1b[0m" in markup_styled
+
+
+def test_rule_truncation_dynamic_unicode_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rule title truncation respects live UNICODE_VERSION width changes."""
+    rule = Rule("🚀告警", align="center")
+
+    # Unicode 8.0.0: 🚀 is 1 cell -> fits before '…' at width=6 (truncate_width=2)
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    line_v8 = _render_rule_plain(rule, width=6).rstrip("\n")
+    assert line_v8 == "─ 🚀… ─"
+    assert cell_len(line_v8, unicode_version="8.0.0") == 6
+
+    # Unicode 17.0.0: 🚀 is 2 cells -> split space removed -> '…' only
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    line_v17 = _render_rule_plain(rule, width=6).rstrip("\n")
+    assert line_v17 == "─ … ──"
+    assert cell_len(line_v17, unicode_version="17.0.0") == 6
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_rule_truncation_parity_across_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Truncated CJK/emoji Rules keep exact width, no ghost space, and intact pairs across all 21 Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    spaceless_titles = (
+        "系统监控——东京",
+        "系统监控……东京",
+        "⚠️告警🇨🇳👨‍👩‍👧‍👦",
+        "中英文API",
+    )
+    alignments: tuple[AlignMethod, ...] = ("left", "center", "right")
+
+    for title in spaceless_titles:
+        for align in alignments:
+            rule = Rule(title, align=align)
+            for width in range(1, 18):
+                line = _render_rule_plain(rule, width=width).rstrip("\n")
+                assert cell_len(line, unicode_version=unicode_version) == width
+                if " " not in line:
+                    continue
+                if align == "center":
+                    title_part = line.lstrip("─").rstrip("─")[1:-1]
+                elif align == "left":
+                    title_part = line.rstrip("─")[:-1]
+                else:
+                    title_part = line.lstrip("─")[1:]
+                assert not title_part.endswith(" …")
+                if title == "系统监控——东京":
+                    assert not (
+                        title_part.endswith("—…") and not title_part.endswith("——…")
+                    )
+                elif title == "系统监控……东京":
+                    assert not (
+                        title_part.endswith("……") and not title_part.endswith("………")
+                    )
+
+    # Also verify exact cell width with wide fill characters and spaced/3-dash titles
+    for title in ("中文 测试", "———测试", "系统监控——东京"):
+        for align in alignments:
+            rule = Rule(title, characters="⭐", align=align)
+            for width in range(1, 16):
+                line = _render_rule_plain(rule, width=width).rstrip("\n")
+                assert cell_len(line, unicode_version=unicode_version) == width

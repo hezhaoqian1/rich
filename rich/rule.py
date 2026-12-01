@@ -34,6 +34,29 @@ def _left_rule_chars(characters: str, chars_len: int, width: int) -> str:
     return left_plain
 
 
+def _truncate_title(title_text: Text, max_width: int) -> None:
+    """Truncate ``title_text`` with an ellipsis without synthetic split spaces or broken CJK pairs."""
+    plain = title_text.plain
+    if cell_len(plain) <= max_width:
+        return
+    if max_width <= 0:
+        title_text.plain = ""
+        return
+    prefix = set_cell_size(plain, max_width - 1)
+    if prefix.endswith(" ") and not plain.startswith(prefix):
+        prefix = prefix[:-1]
+    elif (
+        prefix
+        and prefix[-1] in ("—", "…")
+        and len(prefix) < len(plain)
+        and plain[len(prefix)] == prefix[-1]
+        and (len(prefix) < 2 or prefix[-2] != prefix[-1])
+        and (len(prefix) + 1 >= len(plain) or plain[len(prefix) + 1] != prefix[-1])
+    ):
+        prefix = prefix[:-1]
+    title_text.plain = f"{prefix}…"
+
+
 class Rule(JupyterMixin):
     """A console renderable to draw a horizontal rule (line).
 
@@ -108,7 +131,7 @@ class Rule(JupyterMixin):
 
         rule_text = Text(end=self.end, no_wrap=True)
         if self.align == "center":
-            title_text.truncate(truncate_width, overflow="ellipsis")
+            _truncate_title(title_text, truncate_width)
             side_width = (width - cell_len(title_text.plain)) // 2
             left_plain = _left_rule_chars(characters, chars_len, side_width - 1)
             right_length = width - cell_len(left_plain) - cell_len(title_text.plain) - 2
@@ -118,7 +141,7 @@ class Rule(JupyterMixin):
             rule_text.append(title_text)
             rule_text.append(" " + right.plain, self.style)
         elif self.align == "left":
-            title_text.truncate(truncate_width, overflow="ellipsis")
+            _truncate_title(title_text, truncate_width)
             rule_text.append(title_text)
             rule_text.append(" ")
             right_length = width - rule_text.cell_len
@@ -126,7 +149,7 @@ class Rule(JupyterMixin):
             right.truncate(right_length)
             rule_text.append(right.plain, self.style)
         elif self.align == "right":
-            title_text.truncate(truncate_width, overflow="ellipsis")
+            _truncate_title(title_text, truncate_width)
             left_length = width - title_text.cell_len - 1
             left_plain = _left_rule_chars(characters, chars_len, left_length)
             rule_text.append(left_plain, self.style)
