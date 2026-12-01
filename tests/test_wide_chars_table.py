@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import random
 import re
 import sys
 from collections.abc import Callable, Iterable
 from types import FrameType, FunctionType, MethodType
+from typing import cast
 
 import pytest
 
 from rich import box
+from rich import console as console_module
+from rich import table as table_module
+from rich._unicode_data import _resolve_version as _orig_resolve_unicode_version
 from rich._unicode_data._versions import VERSIONS
 from rich.align import Align, VerticalAlignMethod
 from rich.cells import cell_len, split_graphemes
@@ -25,6 +30,9 @@ from rich.console import (
     RenderableType,
     RenderResult,
 )
+from rich.emoji import EmojiVariant
+from rich.errors import NotRenderableError
+from rich.highlighter import NullHighlighter, ReprHighlighter
 from rich.measure import Measurement
 from rich.padding import Padding, PaddingDimensions
 from rich.panel import Panel
@@ -33,6 +41,7 @@ from rich.segment import ControlType, Segment
 from rich.style import Style, StyleType
 from rich.table import Column, Table, _Cell
 from rich.text import Text
+from rich.theme import Theme
 from rich.tree import Tree
 
 DANGLING_PREFIXES = (
@@ -2805,3 +2814,523 @@ def test_table_end_to_end_cjk_emoji_fast_vs_slow_console_identical(
         fast_con.print(table)
         slow_con.print(table)
         assert fast_buf.getvalue() == slow_buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Direct plain-str Table._render, _measure_column skip, & add_row parity tests
+# ---------------------------------------------------------------------------
+
+
+def _assert_console_fast_vs_slow_sha256_parity(
+    table: Table,
+    *,
+    width: int,
+    highlight: bool = False,
+    markup: bool = True,
+    emoji: bool = True,
+    emoji_variant: EmojiVariant | None = None,
+    theme: Theme | None = None,
+    highlighter: HighlighterType | None = ReprHighlighter(),
+    canonicalize_links: bool = False,
+) -> tuple[list[Segment], str]:
+    """Assert exact Segment + SHA-256 ANSI parity between Console and _ForcedSlowTableConsole."""
+    fast_buf = io.StringIO()
+    slow_buf = io.StringIO()
+    fast_con = Console(
+        file=fast_buf,
+        width=width,
+        height=120,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=markup,
+        emoji=emoji,
+        emoji_variant=emoji_variant,
+        highlight=highlight,
+        highlighter=highlighter,
+        theme=theme,
+        _environ={},
+    )
+    slow_con = _ForcedSlowTableConsole(
+        file=slow_buf,
+        width=width,
+        height=120,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=markup,
+        emoji=emoji,
+        emoji_variant=emoji_variant,
+        highlight=highlight,
+        highlighter=highlighter,
+        theme=theme,
+        _environ={},
+    )
+
+    fast_segs = list(fast_con.render(table))
+    slow_segs = list(slow_con.render(table))
+    assert fast_segs == slow_segs
+    assert [type(seg.style) for seg in fast_segs] == [
+        type(seg.style) for seg in slow_segs
+    ]
+    if canonicalize_links:
+        assert _canonical_segment_link_ids(fast_segs) == _canonical_segment_link_ids(
+            slow_segs
+        )
+
+    fast_con.print(table)
+    slow_con.print(table)
+    fast_ansi = fast_buf.getvalue()
+    slow_ansi = slow_buf.getvalue()
+    if canonicalize_links:
+        fast_norm = _canonicalize_osc8_ids(fast_ansi)
+        slow_norm = _canonicalize_osc8_ids(slow_ansi)
+        assert (
+            hashlib.sha256(fast_norm.encode("utf-8")).hexdigest()
+            == hashlib.sha256(slow_norm.encode("utf-8")).hexdigest()
+        )
+        assert fast_norm == slow_norm
+    else:
+        assert (
+            hashlib.sha256(fast_ansi.encode("utf-8")).hexdigest()
+            == hashlib.sha256(slow_ansi.encode("utf-8")).hexdigest()
+        )
+        assert fast_ansi == slow_ansi
+    return fast_segs, fast_ansi
+
+
+def test_table_direct_plain_str_bypasses_render_lines_and_resolves_unicode_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Table._render bypasses Console.render_lines on fitting plain strings and resolves Unicode once."""
+    render_lines_code = Console.render_lines.__code__
+
+    resolve_calls = 0
+
+    def _counted_resolve(version: str = "auto") -> str:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return _orig_resolve_unicode_version(version)
+
+    monkeypatch.setattr(table_module, "_resolve_unicode_version", _counted_resolve)
+    monkeypatch.setattr(console_module, "_resolve_unicode_version", _counted_resolve)
+
+    for padding in ((0, 0), (0, 1), (1, 2)):
+        # 1. Pure ASCII fitting table: 0 render_lines calls and 0 unicode resolutions during _render
+        ascii_table = Table(
+            box=box.ROUNDED,
+            padding=padding,
+            show_header=True,
+            show_footer=True,
+            row_styles=["", "dim"],
+        )
+        ascii_table.add_column("ID", footer="Total", justify="right", style="cyan")
+        ascii_table.add_column("Service", footer="5", justify="left", style="magenta")
+        ascii_table.add_column("Status", footer="OK", justify="center")
+        for i in range(8):
+            ascii_table.add_row(f"#{i}", f"svc-{i}", "ok")
+
+        con = _make_table_console(width=80, markup=True, emoji=True)
+        extra_width = ascii_table._extra_width
+        widths = ascii_table._calculate_column_widths(
+            con, con.options.update_width(80 - extra_width)
+        )
+        render_opts = con.options.update(
+            width=sum(widths) + extra_width,
+            highlight=ascii_table.highlight,
+            height=None,
+        )
+
+        render_lines_calls = 0
+        resolve_calls = 0
+
+        def _profiler(frame: FrameType, event: str, arg: object) -> None:
+            nonlocal render_lines_calls
+            if event == "call" and frame.f_code is render_lines_code:
+                render_lines_calls += 1
+
+        sys.setprofile(_profiler)
+        try:
+            list(ascii_table._render(con, render_opts, widths))
+        finally:
+            sys.setprofile(None)
+
+        assert render_lines_calls == 0
+        assert resolve_calls == 0
+        _assert_console_fast_vs_slow_sha256_parity(ascii_table, width=80)
+
+        # 2. Multi-row CJK/emoji fitting table: 0 render_lines calls and at most 1 unicode resolution
+        cjk_table = Table(
+            box=box.SQUARE,
+            padding=padding,
+            show_header=True,
+            show_footer=True,
+            row_styles=["", "dim"],
+        )
+        cjk_table.add_column("编号", footer="总计", justify="right", style="cyan")
+        cjk_table.add_column("状态", footer="正常", justify="center", style="green")
+        cjk_table.add_column("说明", footer="完成", justify="left")
+        for i in range(10):
+            cjk_table.add_row(f"#{i:02d}", "运行中 🚀", f"中文节点 {i} 👍🏽 🇨🇳")
+
+        con_cjk = _make_table_console(width=80, markup=True, emoji=True)
+        extra_cjk = cjk_table._extra_width
+        cjk_widths = cjk_table._calculate_column_widths(
+            con_cjk, con_cjk.options.update_width(80 - extra_cjk)
+        )
+        cjk_render_opts = con_cjk.options.update(
+            width=sum(cjk_widths) + extra_cjk,
+            highlight=cjk_table.highlight,
+            height=None,
+        )
+
+        render_lines_calls = 0
+        resolve_calls = 0
+        sys.setprofile(_profiler)
+        try:
+            list(cjk_table._render(con_cjk, cjk_render_opts, cjk_widths))
+        finally:
+            sys.setprofile(None)
+
+        assert render_lines_calls == 0
+        assert resolve_calls == 1
+        _assert_console_fast_vs_slow_sha256_parity(cjk_table, width=80)
+
+
+def test_table_measure_column_skips_word_splitting_when_max_le_min_width(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_measure_column skips split() and per-word cell_len when _max <= min_width for ASCII and non-ASCII."""
+    # 1. Non-ASCII: 1 long single-token cell raises min_width; 12 shorter multi-word cells skip word cell_len
+    orig_cell_len = cell_len
+    cell_len_calls = 0
+
+    def _counted_cell_len(text: str, unicode_version: str = "auto") -> int:
+        nonlocal cell_len_calls
+        cell_len_calls += 1
+        return orig_cell_len(text, unicode_version)
+
+    monkeypatch.setattr(table_module, "cell_len", _counted_cell_len)
+
+    cjk_table = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+    cjk_table.add_column("内容")
+    cjk_table.add_row("超级无敌长单字素测试内容🚀")  # width 26 -> min_width = 26
+    shorter_cjk = (
+        "中文 测试 🚀",
+        "東京 サーバー 👍🏽",
+        "你好 世界 表格",
+        "中文\u3000间距 🇨🇳",
+        "cafe\u0301 咖啡",
+        "  中文  ",
+        "  ",
+        "",
+        "\u200b",
+        "测试一 测试二 测试三",
+        "한국어 테스트 🔥",
+        "全角，标点。测试",
+    )
+    for item in shorter_cjk:
+        cjk_table.add_row(item)
+
+    fast_con = _make_table_console(width=80, markup=True, emoji=True)
+    slow_con = _make_slow_table_console(width=80, markup=True, emoji=True)
+    col = cjk_table.columns[0]
+    cell_len_calls = 0
+    fast_m = cjk_table._measure_column(fast_con, fast_con.options, col)
+    slow_m = cjk_table._measure_column(slow_con, slow_con.options, col)
+    assert fast_m == slow_m
+    # Only non-ASCII cells call cell_len once each (1 header-less long row + 10 non-ASCII rows = 11)
+    non_ascii_count = 1 + sum(1 for item in shorter_cjk if not item.isascii())
+    assert cell_len_calls == non_ascii_count
+
+    # 2. ASCII: 1 long single-word cell raises min_width; shorter multi-word ASCII cells skip str.split()
+    ascii_table = Table(box=box.SQUARE, padding=(0, 1), show_header=False)
+    ascii_table.add_column("Msg")
+    ascii_table.add_row("superlongsinglewordtokenXYZ")  # len 27 -> min_width = 27
+    for item in ("foo bar baz", "one two three four", "  spaces  ", "a b c", ""):
+        ascii_table.add_row(item)
+
+    split_calls = 0
+
+    def _split_profiler(frame: FrameType, event: str, arg: object) -> None:
+        nonlocal split_calls
+        if event == "c_call" and getattr(arg, "__name__", None) == "split":
+            split_calls += 1
+
+    ascii_col = ascii_table.columns[0]
+    sys.setprofile(_split_profiler)
+    try:
+        fast_ascii_m = ascii_table._measure_column(
+            fast_con, fast_con.options, ascii_col
+        )
+    finally:
+        sys.setprofile(None)
+
+    slow_ascii_m = ascii_table._measure_column(slow_con, slow_con.options, ascii_col)
+    assert fast_ascii_m == slow_ascii_m
+    assert split_calls == 0
+
+
+@pytest.mark.parametrize(
+    "table_box", [box.ROUNDED, box.SQUARE, box.SIMPLE, box.HEAVY, None]
+)
+@pytest.mark.parametrize("padding", [(0, 0), (0, 1), (1, 2)])
+@pytest.mark.parametrize("justify", ["default", "left", "center", "right", "full"])
+@pytest.mark.parametrize("overflow", ["ellipsis", "crop", "fold", "ignore"])
+def test_table_render_plain_str_sha256_parity_boxes_paddings_justifies_overflows(
+    table_box: box.Box | None,
+    padding: tuple[int, int],
+    justify: JustifyMethod,
+    overflow: OverflowMethod,
+) -> None:
+    """SHA-256 ANSI & Segment parity across box styles, paddings, justify, overflow, ASCII & CJK/emoji."""
+    table = Table(
+        box=table_box,
+        padding=padding,
+        show_header=True,
+        show_footer=True,
+        row_styles=["", "dim"],
+    )
+    table.add_column(
+        "ID", footer="Sum", justify=justify, overflow=overflow, style="cyan"
+    )
+    table.add_column(
+        "ASCII",
+        footer="end",
+        justify=justify,
+        overflow=overflow,
+        style="",
+    )
+    table.add_column(
+        "宽字符 🚀",
+        footer="尾注",
+        justify=justify,
+        overflow=overflow,
+        style="magenta",
+    )
+    table.add_row("1", "hello", "中文，测试。")
+    table.add_row("2", "", "🚀 👍🏽 🇨🇳")
+    table.add_row("3", "abc   ", "ＡＢＣ１２３　！")
+    table.add_row(
+        "4",
+        "long ascii payload exceeding narrow column",
+        "超长简体中文表格折り返し👨\u200d👩\u200d👧\u200d👦",
+    )
+
+    for width in (32, 80):
+        _assert_console_fast_vs_slow_sha256_parity(table, width=width)
+
+
+def test_table_render_plain_str_parity_links_themes_highlight_markup_emoji_vertical_and_subclasses() -> (
+    None
+):
+    """Differential SHA-256 parity for links, empty Theme key, highlight, markup, emoji, vertical align, and str subclasses."""
+
+    class _RichStr(str):
+        def __rich__(self) -> Text:
+            return Text(f"RICH:{self}", style="bold green")
+
+    class _RichConsoleStr(str):
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            yield Segment(f"CONSOLE:{self}", Style(italic=True))
+
+    class _VerticalBox:
+        vertical: VerticalAlignMethod = "bottom"
+
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            yield Segment("V-BOT")
+
+    # 1. Linked styles (column, header, footer, row_styles, row.style) with padding & mismatched heights
+    link_a = Style(color="cyan", link="https://example.com/a")
+    link_b = Style(color="yellow", link="https://example.com/b")
+    vertical_methods: tuple[VerticalAlignMethod, ...] = ("top", "middle", "bottom")
+    for pad in ((0, 0), (0, 1), (1, 2)):
+        for v_align in vertical_methods:
+            linked_table = Table(
+                box=box.SQUARE,
+                padding=pad,
+                show_header=True,
+                show_footer=True,
+                header_style=link_a,
+                footer_style=link_b,
+                row_styles=["", link_b],
+            )
+            linked_table.add_column(
+                "H1\nH2", footer="F1", style=link_a, vertical=v_align
+            )
+            linked_table.add_column(
+                "H3", footer="F2\nF3", style="magenta", vertical=v_align
+            )
+            linked_table.add_row("short", "line1\nline2\nline3")
+            linked_table.add_row("中文", "多行\n内容", style=link_a)
+            linked_table.add_row(_VerticalBox(), "a\nb\nc")
+            _assert_console_fast_vs_slow_sha256_parity(
+                linked_table, width=40, canonicalize_links=True
+            )
+
+    # 2. Theme({"": "bold"}) with empty, "none", and explicit column styles
+    empty_theme = Theme({"": "bold"})
+    theme_table = Table(
+        box=box.ROUNDED,
+        padding=(0, 1),
+        show_header=True,
+        show_footer=True,
+        row_styles=["", "dim"],
+    )
+    theme_table.add_column("DefaultStyle", footer="F", style="")
+    theme_table.add_column("NoneStyle", footer="F", style="none")
+    theme_table.add_column("CyanStyle", footer="F", style="cyan")
+    theme_table.add_row("ascii", "abc   ", "中文 🚀")
+    theme_table.add_row("", "   ", "👍🏽")
+    _assert_console_fast_vs_slow_sha256_parity(theme_table, width=60, theme=empty_theme)
+
+    # 3. highlight=True/False across Console, Table, Column & highlighter variants
+    for con_hl in (False, True):
+        for col_hl in (False, True):
+            for hl_obj in (ReprHighlighter(), NullHighlighter(), None):
+                hl_table = Table(box=box.SQUARE, highlight=col_hl)
+                hl_table.add_column("Num", highlight=col_hl)
+                hl_table.add_column("Mix", highlight=not col_hl)
+                hl_table.add_row("status=200 ok 12345", "中文 42 True 'abc'")
+                hl_table.add_row("plain text", "🚀 99.5")
+                _assert_console_fast_vs_slow_sha256_parity(
+                    hl_table,
+                    width=60,
+                    highlight=con_hl,
+                    highlighter=hl_obj,
+                )
+
+    # 4. markup=True/False, emoji=True/False, emoji_variant="emoji"|"text"|None
+    variants: tuple[EmojiVariant | None, ...] = (None, "emoji", "text")
+    for markup in (False, True):
+        for emoji in (False, True):
+            for variant in variants:
+                me_table = Table(box=box.SIMPLE, show_header=True, show_footer=True)
+                me_table.add_column("Markup", footer="[bold]F[/]")
+                me_table.add_column("Emoji", footer=":warning:")
+                me_table.add_column("Plain", footer="a:b")
+                me_table.add_row("[bold red]hi[/]", ":smile:", "a:b")
+                me_table.add_row("[unclosed", ":warning: :rocket:", "中文:测试")
+                me_table.add_row("plain", "中文:smile:", "abc   ")
+                _assert_console_fast_vs_slow_sha256_parity(
+                    me_table,
+                    width=60,
+                    markup=markup,
+                    emoji=emoji,
+                    emoji_variant=variant,
+                )
+
+    # 5. str subclasses (__rich__ and __rich_console__), control chars, empty/trailing spaces
+    sub_table = Table(
+        box=box.SQUARE,
+        padding=(0, 1),
+        show_header=True,
+        show_footer=True,
+        row_styles=["", "dim"],
+    )
+    sub_table.add_column(
+        _RichStr("Hdr"), footer=_RichConsoleStr("Ftr"), justify="right"
+    )
+    sub_table.add_column("Body", justify="center")
+    sub_table.add_column("Ctrl", justify="left")
+    sub_table.add_row(_RichStr("cell1"), _RichConsoleStr("cell2"), "a\tb")
+    sub_table.add_row("", "   ", "abc   ")
+    sub_table.add_row("中文   ", "line1\nline2", "\x1b[31mred")
+    _assert_console_fast_vs_slow_sha256_parity(sub_table, width=60)
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_table_render_plain_str_parity_all_21_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Direct plain-str Table._render matches _ForcedSlowTableConsole across all 21 Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    table = Table(
+        box=box.ROUNDED,
+        padding=(0, 1),
+        show_header=True,
+        show_footer=True,
+        row_styles=["", "dim"],
+    )
+    table.add_column("编号", footer="总", justify="right", style="cyan")
+    table.add_column("左对齐", footer="左", justify="left", overflow="ellipsis")
+    table.add_column("居中", footer="中", justify="center", overflow="crop")
+    table.add_column("右对齐", footer="右", justify="right", overflow="fold")
+
+    samples = (
+        ("#1", "简体中文，测试！", "🚀 🔥 😀", "👍🏽 🇨🇳"),
+        ("#2", "東京 サーバー", "👨\u200d👩\u200d👧\u200d👦", "1\ufe0f\u20e3"),
+        ("#3", "cafe\u0301 เป็นเกม", "\u2764\ufe0f\u200d🔥", " \u200d🚀 "),
+        ("#4", "ＡＢＣ　１２３", "", "abc   "),
+    )
+    for row in samples:
+        table.add_row(*row)
+
+    _assert_console_fast_vs_slow_sha256_parity(table, width=70)
+
+
+def test_table_add_row_edge_cases() -> None:
+    """Table.add_row preserves exact behavior for exact, short, over-long, None, str subclass, and invalid rows."""
+
+    class _CustomStr(str):
+        def __rich__(self) -> str:
+            return f"<{self}>"
+
+    # 1. Exact column count including str, Text, None, str subclass, style, end_section
+    table = Table(highlight=True)
+    table.add_column("A")
+    table.add_column("B")
+    table.add_column("C")
+    custom = _CustomStr("sub")
+    table.add_row("plain", None, custom, style="bold", end_section=True)
+    assert table.columns[0]._cells == ["plain"]
+    assert table.columns[1]._cells == [""]
+    assert table.columns[2]._cells == [custom]
+    assert type(table.columns[2]._cells[0]) is _CustomStr
+    assert table.rows[0].style == "bold"
+    assert table.rows[0].end_section is True
+
+    # 2. Fewer renderables than columns (auto-pad "") including 0 renderables
+    table.add_row("only-one")
+    table.add_row()
+    assert table.columns[0]._cells == ["plain", "only-one", ""]
+    assert table.columns[1]._cells == ["", "", ""]
+    assert table.columns[2]._cells == [custom, "", ""]
+
+    # 3. More renderables than columns (auto-adds Column with distinct Text("") backfill)
+    table.add_row("r3a", "r3b", "r3c", "r3d", None)
+    assert len(table.columns) == 5
+    for idx in (3, 4):
+        col = table.columns[idx]
+        assert col._index == idx
+        assert col.highlight is True
+        assert len(col._cells) == 4
+        assert all(isinstance(c, Text) and c.plain == "" for c in col._cells[:3])
+        # Distinct Text instances for each backfilled row
+        assert col._cells[0] is not col._cells[1]
+        assert col._cells[1] is not col._cells[2]
+    assert table.columns[3]._cells[3] == "r3d"
+    assert table.columns[4]._cells[3] == ""
+
+    # 4. Starting from a 0-column Table()
+    empty_table = Table()
+    empty_table.add_row("x", None, Text("y"))
+    assert len(empty_table.columns) == 3
+    assert [col._cells for col in empty_table.columns] == [["x"], [""], [Text("y")]]
+
+    # 5. Non-renderable raises NotRenderableError in exact, short, and over-long paths
+    bad_exact = Table("A", "B")
+    with pytest.raises(NotRenderableError):
+        bad_exact.add_row("ok", cast(RenderableType, 123))
+
+    bad_short = Table("A", "B", "C")
+    with pytest.raises(NotRenderableError):
+        bad_short.add_row(cast(RenderableType, object()))
+
+    bad_long = Table("A")
+    with pytest.raises(NotRenderableError):
+        bad_long.add_row("ok", cast(RenderableType, 456))
