@@ -107,7 +107,7 @@ class JSONHighlighter(RegexHighlighter):
     """Highlights JSON"""
 
     # Captures the start and end of JSON strings, handling escaped quotes
-    JSON_STR = r"(?<![\\\w])(?P<str>b?\".*?(?<!\\)\")"
+    JSON_STR = r'(?<![\\\w])(?P<str>b?"[^"\\\n]*(?:\\.[^"\\\n]*)*")'
     JSON_WHITESPACE = {" ", "\n", "\r", "\t"}
 
     base_style: ClassVar[str] = "json."

@@ -15,10 +15,12 @@ import pytest
 import rich
 from rich.cells import cell_len
 from rich.console import Console
+from rich.highlighter import JSONHighlighter
 from rich.json import JSON
 from rich.measure import Measurement
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Span
 
 WIDE_CHAR_PAYLOAD: dict[str, str] = {
     "状态": "正常🚀",
@@ -375,3 +377,184 @@ def test_json_in_table_exact_cell_width(
         "完成！",
     ):
         assert expected in rendered
+
+
+def test_json_highlight_indented_trailing_backslash_path() -> None:
+    """Indented JSON strings ending with an escaped backslash keep exact key/str spans."""
+    renderable = JSON.from_data({"路径": "D:\\项目\\", "状态": "正常✅"})
+    text = renderable.text
+    expected_plain = '{\n  "路径": "D:\\\\项目\\\\",\n  "状态": "正常✅"\n}'
+    assert text.plain == expected_plain
+    assert text.spans == [
+        Span(0, 1, "json.brace"),
+        Span(4, 8, "json.str"),
+        Span(10, 20, "json.str"),
+        Span(24, 28, "json.str"),
+        Span(30, 35, "json.str"),
+        Span(36, 37, "json.brace"),
+        Span(4, 8, "json.key"),
+        Span(24, 28, "json.key"),
+    ]
+    assert text.plain[4:8] == '"路径"'
+    assert text.plain[10:20] == r'"D:\\项目\\"'
+    assert text.plain[24:28] == '"状态"'
+    assert text.plain[30:35] == '"正常✅"'
+
+
+def test_json_highlight_compact_trailing_backslash_path() -> None:
+    """Compact JSON (indent=None) with trailing escaped backslash does not corrupt the line."""
+    renderable = JSON.from_data({"路径": "D:\\项目\\", "状态": "正常✅"}, indent=None)
+    text = renderable.text
+    expected_plain = r'{"路径": "D:\\项目\\", "状态": "正常✅"}'
+    assert text.plain == expected_plain
+    assert text.spans == [
+        Span(0, 1, "json.brace"),
+        Span(1, 5, "json.str"),
+        Span(7, 17, "json.str"),
+        Span(19, 23, "json.str"),
+        Span(25, 30, "json.str"),
+        Span(30, 31, "json.brace"),
+        Span(1, 5, "json.key"),
+        Span(19, 23, "json.key"),
+    ]
+    assert text.plain[1:5] == '"路径"'
+    assert text.plain[7:17] == r'"D:\\项目\\"'
+    assert text.plain[19:23] == '"状态"'
+    assert text.plain[25:30] == '"正常✅"'
+
+
+@pytest.mark.parametrize("indent", [2, None])
+def test_json_highlight_trailing_backslash_string_shields_inner_tokens(
+    indent: int | None,
+) -> None:
+    """Brackets, numbers, and booleans inside a trailing-backslash JSON string stay json.str."""
+    payload = {"路径": "D:\\项目\\[1]\\true\\", "数量": 42}
+    text = JSON.from_data(payload, indent=indent).text
+    plain = text.plain
+
+    key_path = '"路径"'
+    path_token = r'"D:\\项目\\[1]\\true\\"'
+    key_count = '"数量"'
+
+    key_path_start = plain.index(key_path)
+    path_start = plain.index(path_token)
+    key_count_start = plain.index(key_count)
+    num_start = plain.index("42")
+
+    assert text.spans == [
+        Span(0, 1, "json.brace"),
+        Span(key_path_start, key_path_start + len(key_path), "json.str"),
+        Span(path_start, path_start + len(path_token), "json.str"),
+        Span(key_count_start, key_count_start + len(key_count), "json.str"),
+        Span(num_start, num_start + 2, "json.number"),
+        Span(len(plain) - 1, len(plain), "json.brace"),
+        Span(key_path_start, key_path_start + len(key_path), "json.key"),
+        Span(key_count_start, key_count_start + len(key_count), "json.key"),
+    ]
+
+
+@pytest.mark.parametrize("indent", [2, None])
+def test_json_highlight_escaped_quotes_and_odd_even_backslashes(
+    indent: int | None,
+) -> None:
+    """Escaped quotes, odd/even backslashes, and backslash-terminated keys highlight cleanly."""
+    payload = {
+        "q": '"',
+        "bs1": "\\",
+        "a": '\\"',
+        "b": "\\\\",
+        "c": '\\\\\\"',
+        "键\\": "值\\\\",
+    }
+    text = JSON.from_data(payload, indent=indent).text
+    plain = text.plain
+
+    str_tokens = [
+        plain[span.start : span.end] for span in text.spans if span.style == "json.str"
+    ]
+    key_tokens = [
+        plain[span.start : span.end] for span in text.spans if span.style == "json.key"
+    ]
+    brace_tokens = [
+        plain[span.start : span.end]
+        for span in text.spans
+        if span.style == "json.brace"
+    ]
+
+    expected_keys = ['"q"', '"bs1"', '"a"', '"b"', '"c"', r'"键\\"']
+    expected_values = [
+        r'"\""',
+        r'"\\"',
+        r'"\\\""',
+        r'"\\\\"',
+        r'"\\\\\\\""',
+        r'"值\\\\"',
+    ]
+    expected_all_strs = [
+        token for pair in zip(expected_keys, expected_values) for token in pair
+    ]
+
+    assert brace_tokens == ["{", "}"]
+    assert key_tokens == expected_keys
+    assert str_tokens == expected_all_strs
+    assert len(text.spans) == (
+        len(brace_tokens) + len(expected_all_strs) + len(expected_keys)
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_line",
+    [
+        '"unterminated',
+        '"unterminated\\',
+        '"unterminated\\\\',
+        r'\"escaped_open"',
+    ],
+)
+def test_json_highlight_multiline_and_unterminated_string_safety(
+    bad_line: str,
+) -> None:
+    """Unterminated or escaped-opening strings do not cross newlines or corrupt later lines."""
+    highlighter = JSONHighlighter()
+    second_line = r'{"键\\": "值\\\\"}'
+    sample = f"{bad_line}\n{second_line}"
+    text = highlighter(sample)
+
+    line2_offset = len(bad_line) + 1
+    assert text.spans == [
+        Span(line2_offset, line2_offset + 1, "json.brace"),
+        Span(line2_offset + 1, line2_offset + 6, "json.str"),
+        Span(line2_offset + 8, line2_offset + 15, "json.str"),
+        Span(line2_offset + 15, line2_offset + 16, "json.brace"),
+        Span(line2_offset + 1, line2_offset + 6, "json.key"),
+    ]
+
+
+def test_json_highlight_unterminated_eof_and_escaped_only_strings() -> None:
+    """Unterminated EOF strings stay empty; empty and escape-only JSON strings match cleanly."""
+    highlighter = JSONHighlighter()
+
+    for unterminated in (
+        '"unterminated\\',
+        '"unterminated\\\\',
+        '"' + "\\\\" * 2000,
+        '"' + '\\"' * 2000,
+    ):
+        assert highlighter(unterminated).spans == []
+
+    for token in ('""', r'"\\"', r'"\""', r'"\\\""', r'"\\\\"'):
+        assert highlighter(token).spans == [Span(0, len(token), "json.str")]
+
+
+def test_json_highlight_large_string_uses_unrolled_linear_scan() -> None:
+    """Large JSON string payloads (~200 KB) highlight accurately without SRE stack blowup."""
+    payload = "A" * 200_000 + "中文\\\\"
+    sample = f'{{"路径": "{payload}", "状态": "正常✅"}}'
+    highlighter = JSONHighlighter()
+    text = highlighter(sample)
+
+    value_start = sample.index(f'"{payload}"')
+    value_end = value_start + len(payload) + 2
+    assert Span(value_start, value_end, "json.str") in text.spans
+    status_key_start = sample.index('"状态"')
+    assert Span(status_key_start, status_key_start + 4, "json.key") in text.spans
