@@ -508,7 +508,7 @@ def _has_unclosed_ansi(line: str) -> bool:
     if "\x1b" not in line:
         return False
     osc_idx = line.rfind("\x1b]")
-    if osc_idx != -1 and osc_idx > line.rfind("\x1b\\"):
+    if osc_idx != -1 and osc_idx > max(line.rfind("\x1b\\"), line.rfind("\x07")):
         return True
     csi_idx = line.rfind("\x1b[")
     return csi_idx != -1 and _RE_CSI_TAIL.fullmatch(line, csi_idx + 2) is not None
@@ -603,10 +603,15 @@ def _check_tokens_length_slow(
             continue
         if "\n" in token:
             sublines = token.split("\n")
-            if not _feed_segment(sublines[0]) or not _finish_line():
+            first_subline = (
+                sublines[0][:-1] if sublines[0].endswith("\r") else sublines[0]
+            )
+            if not _feed_segment(first_subline) or not _finish_line():
                 return False
             for middle in sublines[1:-1]:
                 _reset_line()
+                if middle.endswith("\r"):
+                    middle = middle[:-1]
                 _feed_segment(middle)
                 if not _finish_line():
                     return False

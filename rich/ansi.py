@@ -10,7 +10,7 @@ from .text import Text
 re_ansi = re.compile(
     r"""
 (?:\x1b[0-?])|
-(?:\x1b\](.*?)\x1b\\)|
+(?:\x1b\]([^\x07\x1b]*)(?:\x1b\\|\x07))|
 (?:\x1b([(@-Z\\-_]|\[[0-?]*[ -/]*[@-~]))
 """,
     re.VERBOSE,
@@ -133,7 +133,11 @@ class AnsiDecoder:
             Text: Marked up Text.
         """
         for line in re.split(r"(?<=\n)", terminal_text):
-            yield self.decode_line(line.rstrip("\n"))
+            if line.endswith("\r\n"):
+                line = line[:-2]
+            elif line.endswith("\n"):
+                line = line[:-1]
+            yield self.decode_line(line)
 
     def decode_line(self, line: str) -> Text:
         """Decode a line containing ansi codes.
@@ -149,10 +153,14 @@ class AnsiDecoder:
         _Style = Style
         text = Text()
         append = text.append
-        line = line.rsplit("\r", 1)[-1]
         for plain_text, sgr, osc in _ansi_tokenize(line):
             if plain_text:
-                append(plain_text, self.style or None)
+                if "\r" in plain_text:
+                    text = Text()
+                    append = text.append
+                    plain_text = plain_text.rsplit("\r", 1)[-1]
+                if plain_text:
+                    append(plain_text, self.style or None)
             elif osc is not None:
                 if osc.startswith("8;"):
                     _params, semicolon, link = osc[2:].partition(";")

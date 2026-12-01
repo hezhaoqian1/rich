@@ -204,7 +204,8 @@ def test_panel_fit_pretty_with_margin_fits_expanded_width() -> None:
         (_RawRepr("\x1b]8;;https://example.com\x1b\\文档链接\x1b]8;;\x1b\\"), 8),
         (_RawRepr("\x1b(B你好\x1b[2K世界"), 8),
         (_RawRepr("很长的前缀123456\r完成"), 4),
-        (_RawRepr("ignored\r\n你好"), 4),
+        (_RawRepr("ignored\r\n你好"), 7),
+        (_RawRepr("\x1b]8;;https://example.com\x07文档链接\x1b]8;;\x07"), 8),
         (_RawRepr("foo\x07bar\x08baz\x0bqux\x0cquux"), 16),
         (_RawRepr("\u261d\x07\U0001f3fd"), 2),
         (_RawRepr("a\tb"), 9),
@@ -932,14 +933,14 @@ def test_linear_time_and_exactness_for_all_four_quadratic_patterns() -> None:
     """All 4 historical O(N^2) patterns run in fast linear O(N) time with exact widths."""
     n = 2000
 
-    # Pattern 1a: BEL-terminated OSC (rich.ansi only closes OSC on ESC \\, not BEL).
+    # Pattern 1a: BEL-terminated OSC (closed by BEL \x07 in rich.ansi).
     osc_bel_tokens = ["\x1b]0;title\x07"] + ["x"] * n
     t0 = time.perf_counter()
     assert _check_tokens_length(osc_bel_tokens, 0, 10000) is True
     elapsed_osc_bel = time.perf_counter() - t0
     assert elapsed_osc_bel < 0.5
-    assert _check_tokens_length(osc_bel_tokens, 0, 2007) is True
-    assert _check_tokens_length(osc_bel_tokens, 0, 2006) is False
+    assert _check_tokens_length(osc_bel_tokens, 0, n) is True
+    assert _check_tokens_length(osc_bel_tokens, 0, n - 1) is False
 
     # Pattern 1b: Unclosed OSC and late ST-closed OSC.
     osc_open_tokens = ["\x1b]"] + ["x"] * n

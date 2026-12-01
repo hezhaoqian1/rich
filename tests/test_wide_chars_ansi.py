@@ -1,0 +1,205 @@
+import pytest
+
+from rich.ansi import AnsiDecoder
+from rich.color import Color
+from rich.control import Control
+from rich.style import Style
+from rich.text import Span, Text
+
+
+def test_from_ansi_crlf_preserves_chinese_emoji_and_styles() -> None:
+    text = Text.from_ansi("\x1b[32m订单中心🚀\x1b[0m\r\n状态：正常✅\r\n")
+    assert text.plain == "订单中心🚀\n状态：正常✅\n"
+    assert text.spans == [Span(0, 5, Style.parse("color(2)"))]
+
+
+@pytest.mark.parametrize(
+    ("ansi_text", "expected_plain"),
+    [
+        ("\r\n", "\n"),
+        ("\r\n\r\n", "\n\n"),
+        ("你好\r\n世界", "你好\n世界"),
+        ("你好\r\n\r\n世界\r\n", "你好\n\n世界\n"),
+        ("\r\n你好\r\n世界\r\n\r\n", "\n你好\n世界\n\n"),
+        ("混合\r\n换行\n测试\r\n", "混合\n换行\n测试\n"),
+        ("旧进度\r\r\n下一行", "\n下一行"),
+    ],
+)
+def test_from_ansi_crlf_newline_matrix(ansi_text: str, expected_plain: str) -> None:
+    assert Text.from_ansi(ansi_text).plain == expected_plain
+
+
+def test_from_ansi_crlf_style_spanning_multiple_lines() -> None:
+    text = Text.from_ansi("\x1b[1;34m第一行中文\r\n第二行🚀\x1b[0m\r\n第三行普通")
+    expected_style = Style.parse("bold color(4)")
+    assert text.plain == "第一行中文\n第二行🚀\n第三行普通"
+    assert text.spans == [
+        Span(0, 5, expected_style),
+        Span(6, 10, expected_style),
+    ]
+
+
+def test_decode_line_midline_cr_preserves_sgr_style() -> None:
+    text = Text.from_ansi("\x1b[32m正在同步订单 50%\r同步完成 🚀\x1b[0m")
+    assert text.plain == "同步完成 🚀"
+    assert text.spans == [Span(0, 6, Style.parse("color(2)"))]
+
+
+def test_decode_line_midline_cr_applies_sgr_reset_before_cr() -> None:
+    text = Text.from_ansi("\x1b[31m错误：超时\n\x1b[0m重试中...\r重试成功✅")
+    assert text.plain == "错误：超时\n重试成功✅"
+    assert text.spans == [Span(0, 5, Style.parse("color(1)"))]
+
+
+def test_decode_line_midline_cr_style_after_cr() -> None:
+    text = Text.from_ansi("进度 50%\r\x1b[32m进度 100%\x1b[0m")
+    assert text.plain == "进度 100%"
+    assert text.spans == [Span(0, 7, Style.parse("color(2)"))]
+
+
+def test_decode_line_trailing_cr_yields_empty_and_keeps_style_state() -> None:
+    assert Text.from_ansi("进度 100%\r") == Text("")
+    decoder = AnsiDecoder()
+    first_line = decoder.decode_line("\x1b[32m进度 100%\r")
+    assert first_line == Text("")
+    second_line = decoder.decode_line("继续绿色\x1b[0m")
+    assert second_line.plain == "继续绿色"
+    assert second_line.spans == [Span(0, 4, Style.parse("color(2)"))]
+
+
+def test_decode_line_midline_cr_preserves_and_closes_osc8_state() -> None:
+    opened = Text.from_ansi(
+        "\x1b]8;;https://example.com/文档\x07旧链接\r新链接🚀\x1b]8;;\x07"
+    )
+    assert opened.plain == "新链接🚀"
+    assert opened.spans == [Span(0, 4, Style(link="https://example.com/文档"))]
+
+    closed = Text.from_ansi(
+        "\x1b]8;;https://example.com/文档\x07旧链接\x1b]8;;\x07\r纯文本"
+    )
+    assert closed.plain == "纯文本"
+    assert closed.spans == []
+
+
+def test_from_ansi_osc8_bel_terminated_chinese_hyperlink() -> None:
+    text = Text.from_ansi("\x1b]8;;https://example.com/中文\x07中文链接🚀\x1b]8;;\x07")
+    assert text.plain == "中文链接🚀"
+    assert text.spans == [Span(0, 5, Style(link="https://example.com/中文"))]
+
+
+def test_from_ansi_osc8_st_terminated_chinese_hyperlink() -> None:
+    text = Text.from_ansi(
+        "\x1b]8;;https://example.com/中文\x1b\\中文链接🚀\x1b]8;;\x1b\\"
+    )
+    assert text.plain == "中文链接🚀"
+    assert text.spans == [Span(0, 5, Style(link="https://example.com/中文"))]
+
+
+def test_from_ansi_osc8_with_params_and_mixed_terminators() -> None:
+    text = Text.from_ansi(
+        "\x1b]8;id=cn1;https://example.com/报告\x07查看报告\x1b]8;;\x1b\\ 结束"
+    )
+    assert text.plain == "查看报告 结束"
+    assert text.spans == [Span(0, 4, Style(link="https://example.com/报告"))]
+
+
+def test_from_ansi_strips_control_title_bel_osc() -> None:
+    title_seq = str(Control.title("终端标题🚀"))
+    plain_text = Text.from_ansi(f"{title_seq}欢迎使用 Rich 中文")
+    assert plain_text.plain == "欢迎使用 Rich 中文"
+    assert plain_text.spans == []
+
+    styled_text = Text.from_ansi(f"\x1b[32m{title_seq}状态正常\x1b[0m")
+    assert styled_text.plain == "状态正常"
+    assert styled_text.spans == [Span(0, 4, Style.parse("color(2)"))]
+
+
+def test_from_ansi_unclosed_osc_does_not_hang() -> None:
+    text = Text.from_ansi("\x1b]" * 500 + "正常中文")
+    assert text.plain == "正常中文"
+
+
+@pytest.mark.parametrize("terminator", ["\x07", "\x1b\\"])
+def test_from_ansi_osc8_close_leaves_no_bogus_empty_spans(terminator: str) -> None:
+    text = Text.from_ansi(
+        f"\x1b]8;;https://example.com/a{terminator}链接"
+        f"\x1b]8;;{terminator}普通中文文本"
+    )
+    assert text.plain == "链接普通中文文本"
+    assert text.spans == [Span(0, 2, Style(link="https://example.com/a"))]
+    assert (
+        text.markup
+        == "[link https://example.com/a]链接[/link https://example.com/a]普通中文文本"
+    )
+
+
+def test_from_ansi_osc8_close_preserves_outer_sgr_color() -> None:
+    text = Text.from_ansi(
+        "\x1b[31m前缀\x1b]8;;https://example.com/a\x07链接\x1b]8;;\x07后缀\x1b[0m无样式"
+    )
+    assert text.plain == "前缀链接后缀无样式"
+    assert text.spans == [
+        Span(0, 2, Style.parse("color(1)")),
+        Span(2, 4, Style.parse("color(1) link https://example.com/a")),
+        Span(4, 6, Style.parse("color(1)")),
+    ]
+
+
+def test_style_update_link_none_returns_null_style_when_otherwise_empty() -> None:
+    cleared = Style(link="https://a").update_link(None)
+    assert cleared is Style.null()
+    assert bool(cleared) is False
+    assert cleared._null is True
+    assert cleared == Style()
+    assert cleared.link is None
+    assert cleared.link_id == ""
+    assert str(cleared) == "none"
+
+    assert Style(link="https://a").update_link("") is Style.null()
+    assert Style.null().update_link(None) is Style.null()
+
+
+def test_style_update_link_clears_stale_style_definition() -> None:
+    original = Style(color="red", link="https://a")
+    assert str(original) == "red link https://a"
+
+    cleared = original.update_link(None)
+    assert bool(cleared) is True
+    assert cleared._null is False
+    assert cleared.color == Color.parse("red")
+    assert cleared.link is None
+    assert cleared.link_id == ""
+    assert str(cleared) == "red"
+    assert cleared == Style(color="red")
+
+    updated = original.update_link("https://b")
+    assert bool(updated) is True
+    assert updated._null is False
+    assert updated.color == Color.parse("red")
+    assert updated.link == "https://b"
+    assert updated.link_id != ""
+    assert str(updated) == "red link https://b"
+
+
+def test_style_update_link_preserves_meta_attributes_and_bgcolor() -> None:
+    with_meta = Style(link="https://a", meta={"tag": "文档"})
+    cleared_meta = with_meta.update_link(None)
+    assert bool(cleared_meta) is True
+    assert cleared_meta._null is False
+    assert cleared_meta.link is None
+    assert cleared_meta.meta == {"tag": "文档"}
+
+    with_attr = Style(bold=False, link="https://a")
+    assert str(with_attr) == "not bold link https://a"
+    cleared_attr = with_attr.update_link(None)
+    assert bool(cleared_attr) is True
+    assert cleared_attr._null is False
+    assert cleared_attr.bold is False
+    assert str(cleared_attr) == "not bold"
+
+    with_bg = Style(bgcolor="blue", link="https://a")
+    assert str(with_bg) == "on blue link https://a"
+    cleared_bg = with_bg.update_link(None)
+    assert bool(cleared_bg) is True
+    assert cleared_bg._null is False
+    assert str(cleared_bg) == "on blue"
