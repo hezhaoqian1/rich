@@ -8,12 +8,13 @@ import os
 import pickle
 import random
 import typing
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from unittest import mock
 
 import pytest
 
 import rich._unicode_data as unicode_data
+import rich.cells as cells_module
 from rich import box
 from rich._emoji_codes import EMOJI
 from rich._unicode_data import _resolve_version
@@ -1785,3 +1786,465 @@ def test_unqualified_narrow_base_wide_emoji_zwj_table_and_panel_alignment() -> N
     for row in table_lines[3:-1]:
         assert row.startswith("│") and row.endswith("│")
         assert cell_len(row) == expected_width
+
+
+_REF_SKIN_TONES = frozenset(
+    {"\U0001f3fb", "\U0001f3fc", "\U0001f3fd", "\U0001f3fe", "\U0001f3ff"}
+)
+_REF_NARROW_MODIFIER_BASES = frozenset(
+    {
+        "\u261d",
+        "\u26f9",
+        "\u270c",
+        "\u270d",
+        "\U0001f3cb",
+        "\U0001f3cc",
+        "\U0001f574",
+        "\U0001f575",
+        "\U0001f590",
+    }
+)
+_REF_PRE_EMOJI_WIDE = frozenset(
+    {
+        "4.1.0",
+        "5.0.0",
+        "5.1.0",
+        "5.2.0",
+        "6.0.0",
+        "6.1.0",
+        "6.2.0",
+        "6.3.0",
+        "7.0.0",
+        "8.0.0",
+    }
+)
+_REF_PRE_RI = frozenset({"4.1.0", "5.0.0", "5.1.0", "5.2.0"})
+
+
+def _ref_char_width(character: str, widths: Sequence[tuple[int, int, int]]) -> int:
+    codepoint = ord(character)
+    if codepoint < 32 or 0x07F <= codepoint < 0x0A0:
+        return 0
+    if codepoint > widths[-1][1]:
+        return 1
+    lo = 0
+    hi = len(widths) - 1
+    while lo <= hi:
+        mid = (lo + hi) >> 1
+        start, end, width = widths[mid]
+        if codepoint < start:
+            hi = mid - 1
+        elif codepoint > end:
+            lo = mid + 1
+        else:
+            return width
+    return 1
+
+
+def _ref_can_zwj_join(next_character: str, pair_ri: bool) -> bool:
+    codepoint = ord(next_character)
+    if codepoint < 0x80:
+        return next_character.isalnum()
+    if codepoint < 0xA0 or next_character.isspace():
+        return False
+    if codepoint == 0x2026:
+        return False
+    if 0x2500 <= codepoint <= 0x259F:
+        return False
+    if (
+        0x2E80 <= codepoint <= 0x9FFF
+        or 0xAC00 <= codepoint <= 0xD7AF
+        or 0xF900 <= codepoint <= 0xFAFF
+        or 0xFF00 <= codepoint <= 0xFFEF
+        or 0x20000 <= codepoint <= 0x3FFFF
+    ):
+        return False
+    if pair_ri and 0x1F1E6 <= codepoint <= 0x1F1FF:
+        return False
+    return True
+
+
+def _ref_zwj_widen(
+    last_measured_character: str | None,
+    joined_character: str,
+    narrow_to_wide: frozenset[str],
+    widen_emoji: bool,
+    widths: Sequence[tuple[int, int, int]],
+) -> tuple[int, str | None]:
+    if (
+        last_measured_character is not None
+        and not last_measured_character.isascii()
+        and last_measured_character in narrow_to_wide
+        and not joined_character.isascii()
+    ):
+        if widen_emoji and _ref_char_width(joined_character, widths) == 2:
+            return 1, None
+        if joined_character in narrow_to_wide:
+            return 0, joined_character
+    return 0, None
+
+
+def _ref_cell_len_char_by_char(text: str, version: str) -> int:
+    """Reference character-by-character cell_len implementation with no fast paths."""
+    table = load_unicode_data(version)
+    widths = table.widths
+    narrow_to_wide = table.narrow_to_wide
+    widen_emoji = version not in _REF_PRE_EMOJI_WIDE
+    pair_ri = version not in _REF_PRE_RI
+    total_width = 0
+    last_measured_character: str | None = None
+    last_character_width = 0
+    index = 0
+    count = len(text)
+    while index < count:
+        character = text[index]
+        if character == "\u200d":
+            if total_width and index + 1 < count:
+                joined_character = text[index + 1]
+                if _ref_can_zwj_join(joined_character, pair_ri):
+                    index += 1
+                    zwj_widen, last_measured_character = _ref_zwj_widen(
+                        last_measured_character,
+                        joined_character,
+                        narrow_to_wide,
+                        widen_emoji,
+                        widths,
+                    )
+                    total_width += zwj_widen
+                    last_character_width = 0
+                else:
+                    last_measured_character = None
+            else:
+                last_measured_character = None
+        elif character == "\ufe0f":
+            if last_measured_character:
+                total_width += last_measured_character in narrow_to_wide
+                last_measured_character = None
+        else:
+            character_width = _ref_char_width(character, widths)
+            if character_width:
+                last_measured_character = character
+                last_character_width = character_width
+                total_width += character_width
+            else:
+                if (
+                    widen_emoji
+                    and character in _REF_SKIN_TONES
+                    and last_character_width == 1
+                    and last_measured_character in _REF_NARROW_MODIFIER_BASES
+                ):
+                    total_width += 1
+                last_measured_character = None
+        index += 1
+    return total_width
+
+
+def _ref_split_graphemes_char_by_char(
+    text: str, version: str
+) -> tuple[list[tuple[int, int, int]], int]:
+    """Reference character-by-character split_graphemes implementation with no fast paths."""
+    table = load_unicode_data(version)
+    widths = table.widths
+    narrow_to_wide = table.narrow_to_wide
+    widen_emoji = version not in _REF_PRE_EMOJI_WIDE
+    pair_ri = version not in _REF_PRE_RI
+    count = len(text)
+    index = 0
+    last_measured_character: str | None = None
+    last_character_width = 0
+    total_width = 0
+    spans: list[tuple[int, int, int]] = []
+    while index < count:
+        character = text[index]
+        if character == "\u200d" or character == "\ufe0f":
+            if not spans:
+                spans.append((index, index + 1, 0))
+                index += 1
+                continue
+            if character == "\u200d":
+                zwj_widen = 0
+                if total_width and index < count - 1:
+                    joined_character = text[index + 1]
+                    if _ref_can_zwj_join(joined_character, pair_ri):
+                        index += 2
+                        zwj_widen, last_measured_character = _ref_zwj_widen(
+                            last_measured_character,
+                            joined_character,
+                            narrow_to_wide,
+                            widen_emoji,
+                            widths,
+                        )
+                        last_character_width = 0
+                    else:
+                        index += 1
+                        last_measured_character = None
+                else:
+                    index += 1
+                    last_measured_character = None
+                start, _end, cell_length = spans[-1]
+                if zwj_widen:
+                    cell_length += zwj_widen
+                    total_width += zwj_widen
+                spans[-1] = (start, index, cell_length)
+            else:
+                index += 1
+                start, _end, cell_length = spans[-1]
+                if last_measured_character:
+                    if last_measured_character in narrow_to_wide:
+                        cell_length += 1
+                        total_width += 1
+                    last_measured_character = None
+                spans[-1] = (start, index, cell_length)
+            continue
+
+        if (
+            "\U0001f1e6" <= character <= "\U0001f1ff"
+            and pair_ri
+            and index + 1 < count
+            and "\U0001f1e6" <= text[index + 1] <= "\U0001f1ff"
+        ):
+            last_measured_character = None
+            spans.append((index, index + 2, 2))
+            index += 2
+            total_width += 2
+            continue
+
+        character_width = _ref_char_width(character, widths)
+        if character_width:
+            last_measured_character = character
+            last_character_width = character_width
+            spans.append((index, index + 1, character_width))
+            index += 1
+            total_width += character_width
+        else:
+            if spans:
+                start, _end, cell_length = spans[-1]
+                if (
+                    widen_emoji
+                    and character in _REF_SKIN_TONES
+                    and last_character_width == 1
+                    and last_measured_character in _REF_NARROW_MODIFIER_BASES
+                ):
+                    cell_length += 1
+                    total_width += 1
+                spans[-1] = (start, index + 1, cell_length)
+            else:
+                spans.append((index, index + 1, 0))
+            index += 1
+            last_measured_character = None
+    return spans, total_width
+
+
+DIFFERENTIAL_EDGE_SEQUENCES: tuple[str, ...] = (
+    "",
+    "hello",
+    "a" * 600,
+    "\x1b",
+    "\x00a\x1b",
+    "\x1b\u200da",
+    "a\x1b\u200db",
+    "a\x1b\ufe0f",
+    "\x1b\x1b\u200d\ufe0f",
+    "简体中文",
+    "cafe\u0301中文🚀เป็นเกม",
+    "\u0301abc",
+    "\u200b\u0301中\u0301",
+    "\u0487a\u0487",
+    "a\u200db\u200dc",
+    "a\u200d\u200db",
+    "a\u200d\ufe0f",
+    "a\u200d\U0001f3fd",
+    "\u200d",
+    "\u200d\u200d",
+    "\u200da",
+    "\u200d\ufe0f",
+    "\u200d\U0001f3fd",
+    "a\u200d",
+    "中\u200d",
+    "\u2764\u200d",
+    "\u200b\u200d😀",
+    "a\u200d中",
+    "a\u200d ",
+    "a\u200d…",
+    "a\u200d│",
+    "a\u200d\n",
+    "a\u200d\x85",
+    "\u2764\ufe0f\u200d🔥",
+    "\u2764\u200d🔥",
+    "\u2764\u200d\U0001fa79",
+    "\u2764\u200d\u2640\ufe0f",
+    "\u2764\u200d\u2640\u200d🔥",
+    "\u2764\u200d\u200d🔥",
+    "\u2764\u200d\ufe0f\ufe0f",
+    "\u2764\u200d\u200d\ufe0f",
+    "\u2764\u200d1\ufe0f",
+    "👨\u200d👩\u200d👧\u200d👦",
+    "\U0001f3f3\u200d🌈",
+    "\U0001f3f3\ufe0f\u200d🌈",
+    "\U0001f575\u200d\u2640\ufe0f",
+    "\U0001f575\U0001f3fd\u200d\u2640\ufe0f",
+    "🇺🇸\u200d🇬🇧",
+    "🇺🇸\u200d👩",
+    "🇬\u200d🇧",
+    "👩\u200d🇺🇸",
+    "\ufe0f",
+    "\ufe0f\ufe0f",
+    "a\ufe0f",
+    "中\ufe0f",
+    "\u2764\ufe0f",
+    "\u2764\ufe0f\ufe0f",
+    "\u2764\u0301\ufe0f",
+    "\u2764\x00\ufe0f",
+    "1\ufe0f\u20e3",
+    "#\ufe0f\u20e3",
+    "\U0001f3fb",
+    "\U0001f3fd",
+    "\U0001f3fd\U0001f3fd",
+    "\U0001f3fd\ufe0f",
+    "\U0001f3fd\u200d🔥",
+    "\u261d\U0001f3fd",
+    "\u261d\u0301\U0001f3fd",
+    "\u261d\x00\U0001f3fb",
+    "\u270c\ufe0f\U0001f3fd",
+    "\u270c\U0001f3fd\ufe0f",
+    "👍\U0001f3fd",
+    "a\U0001f3fd",
+    "中\U0001f3fd",
+    "\x1b\U0001f3fd",
+    "\u270c\U0001f3fd\U0001f3fe",
+    "\u270c\u200d\U0001f3fd",
+    "\u270c\u200d\u200d\U0001f3fd",
+    "\U0001f3cb\U0001f3fd\u200d\u2642\ufe0f",
+    "a\u200db\ufe0fc\U0001f3fdd",
+    "\u2764\ufe0f\u261d\U0001f3fd\u2764\u200d🔥",
+    "abcdef\u2764\ufe0fghijkl",
+    "abcdef\u200dghijkl",
+    "中文测试\u2764\ufe0f简体中文",
+    "abc\x1bdef\u200dxyz",
+    "abc\ufe0f",
+    "中文\u200d",
+    "abc\U0001f3fd",
+    "🇺",
+    "🇺🇸",
+    "🇺🇸🇺",
+    "🇺🇸🇬🇧",
+    "🇨🇳🇺🇸🇨",
+    "🇺🇸\u0301",
+    "🇺🇸\ufe0f",
+    "🇺🇸\U0001f3fd",
+)
+
+
+def test_differential_all_21_unicode_versions_edge_and_long_sequences() -> None:
+    """Chunk-jumping _cell_len and modifier-free split_graphemes match reference across all 21 Unicode versions."""
+    assert len(UNICODE_VERSIONS) == 21
+    long_modifier_free = "简体中文日本語한국어cafe\u0301🚀เป็นเกม\x1b " * 60
+    long_mixed_complex = (
+        "简体中文abc123\u2764\ufe0f\u200d🔥\u261d\u0301\U0001f3fd"
+        "\u270c\U0001f3fd🇺🇸\u200d🇬🇧a\u200d\u200db\x1b\u200da "
+    ) * 40
+    assert len(long_modifier_free) > 1000
+    assert len(long_mixed_complex) > 1000
+
+    corpus = DIFFERENTIAL_EDGE_SEQUENCES + (long_modifier_free, long_mixed_complex)
+    for version in UNICODE_VERSIONS:
+        for sample in corpus:
+            expected_len = _ref_cell_len_char_by_char(sample, version)
+            expected_spans, expected_span_len = _ref_split_graphemes_char_by_char(
+                sample, version
+            )
+            assert expected_len == expected_span_len
+            assert cell_len(sample, version) == expected_len
+            assert _cell_len(sample, version) == expected_len
+            assert cached_cell_len(sample, version) == expected_len
+            assert split_graphemes(sample, version) == (
+                expected_spans,
+                expected_span_len,
+            )
+
+
+def test_differential_all_21_unicode_versions_randomized_fuzz() -> None:
+    """Seeded randomized edge-case alphabet matches char-by-char reference across all 21 Unicode versions."""
+    rng = random.Random(20261201)
+    alphabet = [
+        "a",
+        "1",
+        " ",
+        "中",
+        "あ",
+        "🚀",
+        "🔥",
+        "\u2764",
+        "\u261d",
+        "\u270c",
+        "\u2640",
+        "\u200d",
+        "\ufe0f",
+        "\U0001f3fb",
+        "\U0001f3fd",
+        "\U0001f1fa",
+        "\U0001f1f8",
+        "\u0301",
+        "\u0487",
+        "\x1b",
+        "\x00",
+        "\u200b",
+    ]
+    samples = ["".join(rng.choices(alphabet, k=rng.randint(0, 14))) for _ in range(150)]
+    for version in UNICODE_VERSIONS:
+        for sample in samples:
+            expected_len = _ref_cell_len_char_by_char(sample, version)
+            expected_spans, expected_span_len = _ref_split_graphemes_char_by_char(
+                sample, version
+            )
+            assert cell_len(sample, version) == expected_len
+            assert _cell_len(sample, version) == expected_len
+            assert split_graphemes(sample, version) == (
+                expected_spans,
+                expected_span_len,
+            )
+
+
+def test_per_version_char_size_cache_bounded_and_cleared_with_public_api() -> None:
+    """Per-version char-size cache stays bounded (<=21 versions x 4096 chars) and clears with get_character_cell_size."""
+    get_char_size_for_version = cells_module._get_char_size_for_version
+    cell_len_resolved = cells_module._cell_len_resolved
+
+    get_character_cell_size.cache_clear()
+    cached_cell_len.cache_clear()
+    assert get_character_cell_size.cache_info().currsize == 0
+    assert get_char_size_for_version.cache_info().currsize == 0
+
+    # Exercise >4096 distinct CJK characters across all 21 Unicode versions
+    wide_5000 = "".join(chr(0x4E00 + i) for i in range(5000))
+    for version in UNICODE_VERSIONS:
+        assert cell_len_resolved(wide_5000, version) == 10_000
+        assert cell_len(wide_5000, version) == 10_000
+        spans, total = split_graphemes(wide_5000[:100], version)
+        assert total == 200 and len(spans) == 100
+
+    # Flood invalid version strings through public APIs: must canonicalize and never pollute per-version cache
+    for i in range(200):
+        assert cell_len("中文🚀", f"invalid-ver-{i}") == 6
+        assert get_character_cell_size("中", f"invalid-ver-{i}") == 2
+
+    outer_info = get_char_size_for_version.cache_info()
+    assert outer_info.maxsize == 64
+    assert outer_info.currsize == len(UNICODE_VERSIONS) == 21
+    for version in UNICODE_VERSIONS:
+        inner_info = getattr(get_char_size_for_version(version), "cache_info")()
+        assert inner_info.maxsize == 4096
+        assert inner_info.currsize <= 4096
+
+    # Public cache_clear() must clear BOTH _get_character_cell_size and _get_char_size_for_version
+    get_character_cell_size.cache_clear()
+    assert get_character_cell_size.cache_info().currsize == 0
+    assert get_char_size_for_version.cache_info().currsize == 0
+
+    # Public get_character_cell_size still tracks hits and bounds cleanly after clear
+    assert get_character_cell_size("🚀", "17.0.0") == 2
+    assert get_character_cell_size("🚀", "17.0.0") == 2
+    public_info = get_character_cell_size.cache_info()
+    assert public_info.maxsize == 4096
+    assert public_info.currsize == 1
+    assert public_info.hits >= 1
