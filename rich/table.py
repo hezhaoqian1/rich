@@ -634,7 +634,6 @@ class Table(JupyterMixin):
         ]
         widths = [_range.maximum or 1 for _range in initial_ranges]
 
-        get_padding_width = self._get_padding_width
         extra_width = self._extra_width
         if self.expand:
             flexible_columns = [(col.ratio or 0) > 0 for col in columns]
@@ -649,7 +648,7 @@ class Table(JupyterMixin):
                     for _range, is_flexible in zip(initial_ranges, flexible_columns)
                 ]
                 flex_minimum = [
-                    (column.width or 1) + get_padding_width(column._index)
+                    self._get_flex_minimum(column)
                     for column, is_flexible in zip(columns, flexible_columns)
                     if is_flexible
                 ]
@@ -830,6 +829,17 @@ class Table(JupyterMixin):
                 pad_right = 0
 
         return pad_left + pad_right
+
+    def _get_flex_minimum(self, column: Column) -> int:
+        """Get minimum width (including padding) for a flexible column."""
+        if column.width is not None:
+            content_min = max(1, column.width)
+        else:
+            content_min = column.min_width or 1
+            if column.max_width is not None:
+                content_min = min(content_min, column.max_width)
+            content_min = max(1, content_min)
+        return content_min + self._get_padding_width(column._index)
 
     def _measure_column(
         self,

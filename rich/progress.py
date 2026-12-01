@@ -811,7 +811,7 @@ class _ProgressTable(Table):
                 if is_flexible
             ]
             flex_minimum = [
-                (column.width or 1) + self._get_padding_width(column._index)
+                self._get_flex_minimum(column)
                 for column, is_flexible in zip(columns, flexible_columns)
                 if is_flexible
             ]

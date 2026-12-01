@@ -1848,7 +1848,7 @@ def _table_triggers_last_resort_reduce(
                 for _range, is_flexible in zip(initial_ranges, flexible_columns)
             ]
             flex_minimum = [
-                (column.width or 1) + table._get_padding_width(column._index)
+                table._get_flex_minimum(column)
                 for column, is_flexible in zip(columns, flexible_columns)
                 if is_flexible
             ]

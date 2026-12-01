@@ -6,10 +6,12 @@ from datetime import datetime
 
 import pytest
 
+from rich._log_render import LogRender
 from rich._unicode_data._versions import VERSIONS
 from rich.cells import cell_len
 from rich.console import Console
 from rich.logging import RichHandler
+from rich.table import Table
 from rich.text import Span, Text
 
 
@@ -346,3 +348,345 @@ def test_logging_alignment_across_all_unicode_versions(
     long_level_text = handler.get_level_text(long_record)
     assert long_level_text.plain == "超长中文级别"
     assert long_level_text.cell_len == 12
+
+
+_REPRO_TIME = datetime(2026, 12, 1, 8, 29, 58)
+_REPRO_TIME_FMT = "[%m/%d/%y %H:%M:%S]"
+_REPRO_MESSAGE = "你好世界🚀中文日志消息👍🏽"
+_REPRO_EXPECTED_TOKENS = (
+    "你",
+    "好",
+    "世",
+    "界",
+    "🚀",
+    "中",
+    "文",
+    "日",
+    "志",
+    "消",
+    "息",
+    "👍🏽",
+)
+
+
+def _make_narrow_console(width: int) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=width,
+        height=60,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=None,
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+
+
+def _make_narrow_record(
+    message: str,
+    *,
+    pathname: str = "<string>",
+    lineno: int = 78,
+    level: int = logging.INFO,
+    created: float | None = None,
+) -> logging.LogRecord:
+    record = logging.LogRecord(
+        name="test.wide_chars",
+        level=level,
+        pathname=pathname,
+        lineno=lineno,
+        msg=message,
+        args=(),
+        exc_info=None,
+    )
+    record.created = _REPRO_TIME.timestamp() if created is None else created
+    return record
+
+
+def _inner_column_widths(
+    console: Console,
+    log_render: LogRender,
+    *,
+    message: str,
+    path: str,
+    line_no: int,
+    level: Text = Text("INFO    "),
+) -> list[int]:
+    table = log_render(
+        console,
+        [Text(message)],
+        log_time=_REPRO_TIME,
+        time_format=_REPRO_TIME_FMT,
+        level=level,
+        path=path,
+        line_no=line_no,
+    )
+    widths = table._calculate_column_widths(console, console.options)
+    assert sum(widths) <= console.width
+    return [
+        width - table._get_padding_width(column._index)
+        for width, column in zip(widths, table.columns)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("console_width", "expected_inner"),
+    [
+        (36, [9, 8, 6, 10]),
+        (40, [12, 8, 6, 11]),
+        (42, [14, 8, 6, 11]),
+        (48, [19, 8, 7, 11]),
+        (60, [19, 8, 19, 11]),
+        (80, [19, 8, 39, 11]),
+    ],
+)
+def test_log_render_and_rich_handler_repro_column_widths_and_cjk_preservation(
+    console_width: int,
+    expected_inner: list[int],
+) -> None:
+    """Repro case keeps message inner width >= 6 at w=36..80 and preserves all CJK & emoji."""
+    console = _make_narrow_console(console_width)
+    log_render = LogRender(
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        time_format=_REPRO_TIME_FMT,
+        omit_repeated_times=True,
+        level_width=None,
+    )
+    inner = _inner_column_widths(
+        console,
+        log_render,
+        message=_REPRO_MESSAGE,
+        path="<string>",
+        line_no=78,
+    )
+    assert inner == expected_inner
+
+    handler_console = _make_narrow_console(console_width)
+    handler = RichHandler(
+        console=handler_console,
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        enable_link_path=False,
+        omit_repeated_times=True,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    handler.emit(_make_narrow_record(_REPRO_MESSAGE, pathname="<string>", lineno=78))
+    lines = handler_console.export_text(styles=False).splitlines()
+
+    assert lines
+    assert all(cell_len(line) == console_width for line in lines)
+    joined = "".join(lines)
+    for token in _REPRO_EXPECTED_TOKENS:
+        assert token in joined
+
+    if console_width == 36:
+        # Date portion stays intact on line 0 without splitting "[12/01/26", 3 wide chars/line
+        assert "[12/01/26" in lines[0]
+        assert "08:29:58]" in lines[1]
+        assert "你好世" in lines[0]
+        assert "界🚀中" in lines[1]
+        assert "文日志" in lines[2]
+        assert "消息👍🏽" in lines[3]
+    if console_width >= 40:
+        # "<string>:78" remains unbroken on the first line
+        assert "<string>:78" in lines[0]
+    if console_width >= 48:
+        # Full timestamp stays on a single line
+        assert "[12/01/26 08:29:58]" in lines[0]
+
+
+@pytest.mark.parametrize("console_width", [36, 40, 42, 48])
+def test_rich_handler_omit_repeated_times_vertical_alignment_and_cjk_intact(
+    console_width: int,
+) -> None:
+    """Record 1 and Record 2 with omit_repeated_times=True stay vertically aligned without CJK loss."""
+    msg1 = "第一条中文🚀"
+    msg2 = "第二条中文👍🏽"
+    rec1 = _make_narrow_record(msg1, pathname="<string>", lineno=78)
+    rec2 = _make_narrow_record(msg2, pathname="<string>", lineno=78)
+
+    console_render = _make_narrow_console(console_width)
+    handler_render = RichHandler(
+        console=console_render,
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        enable_link_path=False,
+        omit_repeated_times=True,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    table1 = handler_render.render(
+        record=rec1,
+        traceback=None,
+        message_renderable=handler_render.render_message(rec1, msg1),
+    )
+    table2 = handler_render.render(
+        record=rec2,
+        traceback=None,
+        message_renderable=handler_render.render_message(rec2, msg2),
+    )
+    assert isinstance(table1, Table)
+    assert isinstance(table2, Table)
+    assert table1._calculate_column_widths(
+        console_render, console_render.options
+    ) == table2._calculate_column_widths(console_render, console_render.options)
+
+    console = _make_narrow_console(console_width)
+    handler = RichHandler(
+        console=console,
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        enable_link_path=False,
+        omit_repeated_times=True,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    handler.emit(rec1)
+    lines1 = console.export_text(styles=False, clear=True).splitlines()
+    handler.emit(rec2)
+    lines2 = console.export_text(styles=False, clear=True).splitlines()
+
+    assert lines1
+    assert lines2
+    assert all(cell_len(line) == console_width for line in lines1 + lines2)
+
+    # Exact vertical alignment: INFO and message start at the exact same cell column on both records
+    info_col1 = cell_len(lines1[0].split("INFO", 1)[0])
+    info_col2 = cell_len(lines2[0].split("INFO", 1)[0])
+    assert info_col1 == info_col2
+
+    msg_col1 = cell_len(lines1[0].split("第", 1)[0])
+    msg_col2 = cell_len(lines2[0].split("第", 1)[0])
+    assert msg_col1 == msg_col2
+
+    # Repeated timestamp on Record 2 is omitted (spaces only before INFO)
+    assert lines2[0][:info_col2].strip() == ""
+    if console_width >= 40:
+        path_col1 = cell_len(lines1[0].split("<string>:78", 1)[0])
+        path_col2 = cell_len(lines2[0].split("<string>:78", 1)[0])
+        assert path_col1 == path_col2
+
+    joined1 = "".join(lines1)
+    joined2 = "".join(lines2)
+    for token in ("第", "一", "条", "中", "文", "🚀"):
+        assert token in joined1
+    for token in ("第", "二", "条", "中", "文", "👍🏽"):
+        assert token in joined2
+
+
+@pytest.mark.parametrize("console_width", [36, 40, 48, 60, 80])
+def test_rich_handler_realistic_filename_preserves_cjk_and_emoji(
+    console_width: int,
+) -> None:
+    """Realistic path 'order_service.py:142' keeps message inner_width >= 6 and preserves CJK/emoji."""
+    console = _make_narrow_console(console_width)
+    log_render = LogRender(
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        time_format=_REPRO_TIME_FMT,
+        omit_repeated_times=True,
+        level_width=None,
+    )
+    inner = _inner_column_widths(
+        console,
+        log_render,
+        message=_REPRO_MESSAGE,
+        path="order_service.py",
+        line_no=142,
+    )
+    assert inner[2] >= 6
+    if console_width == 60:
+        assert inner == [19, 8, 10, 20]
+    elif console_width == 80:
+        assert inner == [19, 8, 30, 20]
+
+    handler_console = _make_narrow_console(console_width)
+    handler = RichHandler(
+        console=handler_console,
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        enable_link_path=False,
+        omit_repeated_times=True,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    handler.emit(
+        _make_narrow_record(
+            _REPRO_MESSAGE,
+            pathname="/srv/app/order_service.py",
+            lineno=142,
+        )
+    )
+    lines = handler_console.export_text(styles=False).splitlines()
+    assert lines
+    assert all(cell_len(line) == console_width for line in lines)
+    joined = "".join(lines)
+    for token in _REPRO_EXPECTED_TOKENS:
+        assert token in joined
+
+
+def test_log_render_default_console_log_layout_narrow_cjk() -> None:
+    """LogRender with show_level=False (Console.log layout) preserves CJK/emoji on narrow widths."""
+    console = _make_narrow_console(36)
+    log_render = LogRender(
+        show_time=True,
+        show_level=False,
+        show_path=True,
+        time_format=_REPRO_TIME_FMT,
+        omit_repeated_times=True,
+    )
+    table = log_render(
+        console,
+        [Text(_REPRO_MESSAGE)],
+        log_time=_REPRO_TIME,
+        path="order_service.py",
+        line_no=142,
+    )
+    widths = table._calculate_column_widths(console, console.options)
+    inner = [
+        width - table._get_padding_width(col._index)
+        for width, col in zip(widths, table.columns)
+    ]
+    assert sum(widths) <= 36
+    assert inner[1] >= 6
+
+    console.print(table)
+    lines = console.export_text(styles=False).splitlines()
+    assert lines
+    assert all(cell_len(line) == 36 for line in lines)
+    joined = "".join(lines)
+    for token in _REPRO_EXPECTED_TOKENS:
+        assert token in joined
+
+
+@pytest.mark.parametrize("console_width", [15, 10])
+def test_rich_handler_ultra_narrow_terminal_never_crashes_or_overflows(
+    console_width: int,
+) -> None:
+    """Degenerate ultra-narrow widths (w=15, 10) never crash and keep every line <= width."""
+    console = _make_narrow_console(console_width)
+    handler = RichHandler(
+        console=console,
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        enable_link_path=False,
+        omit_repeated_times=True,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    handler.emit(
+        _make_narrow_record(
+            _REPRO_MESSAGE,
+            pathname="/srv/app/order_service.py",
+            lineno=142,
+        )
+    )
+    lines = console.export_text(styles=False).splitlines()
+    assert lines
+    assert all(cell_len(line) <= console_width for line in lines)

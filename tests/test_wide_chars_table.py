@@ -2419,3 +2419,157 @@ def test_table_rich_measure_plain_text_and_fixed_width_avoids_redundant_remeasur
     assert measured_ec == Measurement(44, 44)
     assert meas_get_ec == calc_get_ec
     assert meas_upd_ec == calc_upd_ec + 1
+
+
+def test_ratio_column_respects_min_width_with_cjk_and_emoji_when_fixed_exceeds_max() -> (
+    None
+):
+    """Table(expand=True) ratio column honors min_width instead of starving CJK/emoji to 1 cell."""
+    message = "你好世界🚀中文日志👍🏽"
+
+    # 1. Grid layout (like LogRender) where wrapable fixed columns exceed console width
+    grid = Table.grid(padding=(0, 1))
+    grid.expand = True
+    grid.add_column()
+    grid.add_column(ratio=1, min_width=6, overflow="fold")
+    grid.add_column()
+    grid.add_row("[12/01/26 08:29:58]", message, "<string>:78")
+
+    con = _make_console(32)
+    widths = grid._calculate_column_widths(con, con.options)
+    inner_widths = [
+        width - grid._get_padding_width(col._index)
+        for width, col in zip(widths, grid.columns)
+    ]
+    assert sum(widths) <= 32
+    assert inner_widths[1] >= 6
+
+    lines = _render_lines(grid, 32)
+    assert lines
+    assert all(cell_len(ln) == 32 for ln in lines)
+    joined = "".join(lines)
+    for ch in ("你", "好", "世", "界", "🚀", "中", "文", "日", "志", "👍🏽"):
+        assert ch in joined
+
+    # 2. Boxed table with borders where wrapable fixed columns exceed console width
+    boxed = Table(box=box.SQUARE, expand=True, padding=(0, 1))
+    boxed.add_column("时间戳")
+    boxed.add_column("消息内容", ratio=1, min_width=6, overflow="fold")
+    boxed.add_column("来源文件")
+    boxed.add_row("2026-12-01 08:29:58", message, "service.py:42")
+
+    con_box = _make_console(36)
+    avail = con_box.options.update_width(36 - boxed._extra_width)
+    box_widths = boxed._calculate_column_widths(con_box, avail)
+    box_inner = [
+        width - boxed._get_padding_width(col._index)
+        for width, col in zip(box_widths, boxed.columns)
+    ]
+    assert sum(box_widths) <= 36 - boxed._extra_width
+    assert box_inner[1] >= 6
+
+    box_lines = _render_lines(boxed, 36)
+    assert box_lines
+    assert all(cell_len(ln) == 36 for ln in box_lines)
+    box_joined = "".join(box_lines)
+    for ch in ("你", "好", "世", "界", "🚀", "中", "文", "日", "志", "👍🏽"):
+        assert ch in box_joined
+
+
+def test_ratio_column_min_width_clamped_by_max_width() -> None:
+    """ratio=1 with min_width > max_width clamps flex_minimum to max_width."""
+    table = Table(box=None, expand=True, padding=(0, 0), show_header=False)
+    table.add_column()
+    table.add_column(ratio=1, min_width=10, max_width=4, overflow="fold")
+    table.add_row("A" * 20, "中文测试🚀")
+
+    con = _make_console(16)
+    widths = table._calculate_column_widths(con, con.options)
+    assert widths == [12, 4]
+
+    lines = _render_lines(table, 16)
+    assert lines
+    assert all(cell_len(ln) == 16 for ln in lines)
+    joined = "".join(lines)
+    for ch in ("中", "文", "测", "试", "🚀"):
+        assert ch in joined
+
+
+@pytest.mark.parametrize("min_width", [2, 12])
+def test_ratio_column_explicit_width_takes_precedence_over_min_width(
+    min_width: int,
+) -> None:
+    """ratio=1 with explicit width=8 uses width=8 regardless of smaller or larger min_width."""
+    table = Table(box=None, expand=True, padding=(0, 0), show_header=False)
+    table.add_column()
+    table.add_column(ratio=1, width=8, min_width=min_width, overflow="fold")
+    table.add_row("A" * 20, "中文测试🚀")
+
+    con = _make_console(20)
+    widths = table._calculate_column_widths(con, con.options)
+    assert widths == [12, 8]
+
+    lines = _render_lines(table, 20)
+    assert lines
+    assert all(cell_len(ln) == 20 for ln in lines)
+    joined = "".join(lines)
+    for ch in ("中", "文", "测", "试", "🚀"):
+        assert ch in joined
+
+
+@pytest.mark.parametrize(
+    ("width_arg", "min_width", "max_width"),
+    [
+        (None, 0, None),
+        (None, -3, None),
+        (None, 6, 0),
+        (0, 6, None),
+    ],
+)
+def test_ratio_column_non_positive_min_or_width_floors_at_one(
+    width_arg: int | None,
+    min_width: int | None,
+    max_width: int | None,
+) -> None:
+    """Zero/negative min_width, max_width, or width on a ratio column floors flex_minimum at 1."""
+    table = Table(box=None, expand=True, padding=(0, 0), show_header=False)
+    table.add_column()
+    table.add_column(
+        ratio=1,
+        width=width_arg,
+        min_width=min_width,
+        max_width=max_width,
+        overflow="fold",
+    )
+    table.add_row("A" * 20, "ok")
+
+    con = _make_console(16)
+    widths = table._calculate_column_widths(con, con.options)
+    assert sum(widths) <= 16
+    if width_arg is None and max_width is None:
+        assert widths == [15, 1]
+
+    lines = _render_lines(table, 16)
+    assert lines
+    assert all(cell_len(ln) == 16 for ln in lines)
+
+
+@pytest.mark.parametrize("console_width", [15, 8, 4])
+def test_ratio_column_min_width_ultra_narrow_table_never_crashes(
+    console_width: int,
+) -> None:
+    """Degenerate ultra-narrow widths with ratio+min_width never crash or overflow console_width."""
+    table = Table(box=box.SQUARE, expand=True, padding=(0, 1))
+    table.add_column("时间")
+    table.add_column("消息", ratio=1, min_width=6, overflow="fold")
+    table.add_column("文件")
+    table.add_row("[12/01/26 08:29:58]", "你好世界🚀中文👍🏽", "order_service.py:142")
+
+    con = _make_console(console_width)
+    avail = con.options.update_width(max(0, console_width - table._extra_width))
+    widths = table._calculate_column_widths(con, avail)
+    assert sum(widths) <= max(0, console_width - table._extra_width)
+
+    lines = _render_lines(table, console_width)
+    assert lines
+    assert all(cell_len(ln) <= console_width for ln in lines)
