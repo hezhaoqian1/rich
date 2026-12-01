@@ -136,7 +136,8 @@ class ConsoleOptions:
     @property
     def ascii_only(self) -> bool:
         """Check if renderables should use ascii only."""
-        return not self.encoding.startswith("utf")
+        encoding = self.encoding.lower()
+        return not (encoding.startswith("utf") or encoding == "cp65001")
 
     def copy(self) -> "ConsoleOptions":
         """Return a copy of the options.
@@ -1004,7 +1005,7 @@ class Console:
         """
 
         if self._width is not None and self._height is not None:
-            return ConsoleDimensions(self._width - self.legacy_windows, self._height)
+            return ConsoleDimensions(self._width, self._height)
 
         if self.is_dumb_terminal:
             return ConsoleDimensions(80, 25)

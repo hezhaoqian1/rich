@@ -14,6 +14,7 @@ from rich._unicode_data._versions import VERSIONS
 from rich.cells import cell_len
 from rich.console import (
     Console,
+    ConsoleDimensions,
     ConsoleOptions,
     HighlighterType,
     JustifyMethod,
@@ -1208,3 +1209,236 @@ def test_export_svg_zero_width_non_newline_and_unicode_version_consistency(
         ]
         assert len(sample_hits) == 1
         assert sample_hits[0][1] == pytest.approx(expected_cells * char_width)
+
+
+class _EncodedStringIO(io.StringIO):
+    """StringIO subclass exposing a configurable encoding for Console tests."""
+
+    def __init__(self, encoding: str) -> None:
+        super().__init__()
+        self._encoding = encoding
+
+    @property
+    def encoding(self) -> str:
+        return self._encoding
+
+    @encoding.setter
+    def encoding(self, value: str) -> None:
+        self._encoding = value
+
+
+@pytest.mark.parametrize(
+    "encoding,expected_ascii_only",
+    [
+        ("cp65001", False),
+        ("CP65001", False),
+        ("Cp65001", False),
+        ("utf-8", False),
+        ("UTF-8", False),
+        ("utf-16", False),
+        ("gbk", True),
+        ("GBK", True),
+        ("cp936", True),
+        ("CP936", True),
+        ("cp1252", True),
+        ("ascii", True),
+        ("cp650010", True),
+        ("", True),
+    ],
+)
+def test_console_options_ascii_only_windows_cp65001_and_legacy_codepages(
+    encoding: str, expected_ascii_only: bool
+) -> None:
+    """ConsoleOptions.ascii_only treats cp65001 (case-insensitively) as UTF-8 while keeping legacy codepages ASCII-only."""
+    options = ConsoleOptions(
+        size=ConsoleDimensions(80, 25),
+        legacy_windows=False,
+        min_width=1,
+        max_width=80,
+        is_terminal=True,
+        encoding=encoding,
+        max_height=25,
+    )
+    assert options.ascii_only is expected_ascii_only
+
+
+@pytest.mark.parametrize("encoding", ["cp65001", "CP65001", "utf-8"])
+def test_cp65001_console_renders_unicode_borders_for_cjk_panel_and_table(
+    encoding: str,
+) -> None:
+    """Console on Windows cp65001 keeps Unicode box borders intact for Chinese Panel and Table."""
+    stream = _EncodedStringIO(encoding)
+    console = Console(
+        file=stream,
+        width=30,
+        height=20,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    assert console.options.ascii_only is False
+
+    console.print(Panel("你好世界", title="中文", expand=False))
+    panel_out = stream.getvalue()
+    assert "╭" in panel_out
+    assert "─" in panel_out
+    assert "╮" in panel_out
+    assert "╰" in panel_out
+    assert "╯" in panel_out
+    assert "你好世界" in panel_out
+    assert "+--" not in panel_out
+
+    table_stream = _EncodedStringIO(encoding)
+    table_console = Console(
+        file=table_stream,
+        width=30,
+        height=20,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    table = Table(title="状态")
+    table.add_column("模块")
+    table.add_column("结果")
+    table.add_row("支付", "正常")
+    table_console.print(table)
+    table_out = table_stream.getvalue()
+    assert "┏" in table_out
+    assert "━" in table_out
+    assert "┓" in table_out
+    assert "支付" in table_out
+    assert "+--" not in table_out
+
+
+@pytest.mark.parametrize("encoding", ["gbk", "cp936", "cp1252", "ascii"])
+def test_non_utf_codepages_remain_ascii_only_for_panel_and_table(
+    encoding: str,
+) -> None:
+    """Non-UTF codepages (gbk/cp936/cp1252/ascii) remain ascii_only=True and substitute ASCII borders."""
+    stream = _EncodedStringIO(encoding)
+    console = Console(
+        file=stream,
+        width=30,
+        height=20,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    assert console.options.ascii_only is True
+
+    console.print(Panel("hello", expand=False))
+    panel_out = stream.getvalue()
+    assert panel_out.isascii()
+    assert "hello" in panel_out
+    assert "╭" not in panel_out
+
+    table_stream = _EncodedStringIO(encoding)
+    table_console = Console(
+        file=table_stream,
+        width=30,
+        height=20,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    table = Table()
+    table.add_column("Name")
+    table.add_row("ok")
+    table_console.print(table)
+    table_out = table_stream.getvalue()
+    assert table_out.isascii()
+    assert "Name" in table_out and "ok" in table_out
+    assert "┏" not in table_out
+
+
+def test_legacy_windows_size_does_not_double_subtract_width() -> None:
+    """Console.size does not subtract legacy_windows twice when both width and height are known."""
+    # COLUMNS + LINES: __init__ already subtracts legacy_windows from COLUMNS once (80 -> 79)
+    env_both = Console(
+        file=io.StringIO(),
+        _environ={"COLUMNS": "80", "LINES": "25"},
+        legacy_windows=True,
+    )
+    assert env_both.size == ConsoleDimensions(79, 25)
+    assert env_both.width == 79
+    assert env_both.height == 25
+
+    # COLUMNS alone: must match COLUMNS + LINES (79)
+    env_cols_only = Console(
+        file=io.StringIO(),
+        _environ={"COLUMNS": "80"},
+        legacy_windows=True,
+    )
+    assert env_cols_only.width == 79
+
+    # Explicit width + height: must preserve exact requested width (80), matching width alone
+    explicit_both = Console(
+        file=io.StringIO(),
+        width=80,
+        height=25,
+        legacy_windows=True,
+        _environ={},
+    )
+    assert explicit_both.size == ConsoleDimensions(80, 25)
+    assert explicit_both.width == 80
+    assert explicit_both.height == 25
+
+    explicit_width_only = Console(
+        file=io.StringIO(),
+        width=80,
+        legacy_windows=True,
+        _environ={},
+    )
+    assert explicit_width_only.width == 80
+
+    # Explicit width/height take precedence over COLUMNS/LINES without subtracting legacy_windows
+    explicit_override = Console(
+        file=io.StringIO(),
+        width=80,
+        height=25,
+        legacy_windows=True,
+        _environ={"COLUMNS": "120", "LINES": "40"},
+    )
+    assert explicit_override.size == ConsoleDimensions(80, 25)
+
+    # Size and width setters preserve assigned dimensions on legacy_windows=True
+    explicit_both.size = (50, 20)
+    assert explicit_both.size == ConsoleDimensions(50, 20)
+    explicit_both.width = 40
+    assert explicit_both.size == ConsoleDimensions(40, 20)
+
+    # width=1, height=1 with legacy_windows=True must NOT collapse to width=0 and drop output
+    tiny_buf = io.StringIO()
+    tiny_console = Console(
+        file=tiny_buf,
+        width=1,
+        height=1,
+        legacy_windows=True,
+        force_terminal=False,
+        color_system=None,
+        _environ={},
+    )
+    assert tiny_console.size == ConsoleDimensions(1, 1)
+    assert tiny_console.width == 1
+    tiny_console.print("A")
+    assert tiny_buf.getvalue() == "A\n"
+
+    # Control: legacy_windows=False does not subtract from COLUMNS or explicit width
+    modern_env = Console(
+        file=io.StringIO(),
+        _environ={"COLUMNS": "80", "LINES": "25"},
+        legacy_windows=False,
+    )
+    assert modern_env.size == ConsoleDimensions(80, 25)
+    modern_explicit = Console(
+        file=io.StringIO(),
+        width=80,
+        height=25,
+        legacy_windows=False,
+        _environ={},
+    )
+    assert modern_explicit.size == ConsoleDimensions(80, 25)
