@@ -2215,13 +2215,22 @@ def test_per_version_char_size_cache_bounded_and_cleared_with_public_api() -> No
     assert get_character_cell_size.cache_info().currsize == 0
     assert get_char_size_for_version.cache_info().currsize == 0
 
-    # Exercise >4096 distinct CJK characters across all 21 Unicode versions
+    # Pure double-cell CJK bypasses _get_char_size_for_version entirely via _DOUBLE_CELL_RE
     wide_5000 = "".join(chr(0x4E00 + i) for i in range(5000))
     for version in UNICODE_VERSIONS:
         assert cell_len_resolved(wide_5000, version) == 10_000
         assert cell_len(wide_5000, version) == 10_000
         spans, total = split_graphemes(wide_5000[:100], version)
         assert total == 200 and len(spans) == 100
+    assert get_char_size_for_version.cache_info().currsize == 0
+
+    # Mixed string with >4096 distinct CJK characters exercises per-version char-size caches across all 21 versions
+    mixed_wide_5001 = "a" + wide_5000
+    for version in UNICODE_VERSIONS:
+        assert cell_len_resolved(mixed_wide_5001, version) == 10_001
+        assert cell_len(mixed_wide_5001, version) == 10_001
+        spans, total = split_graphemes(mixed_wide_5001[:101], version)
+        assert total == 201 and len(spans) == 101
 
     # Flood invalid version strings through public APIs: must canonicalize and never pollute per-version cache
     for i in range(200):
@@ -2406,3 +2415,165 @@ def test_single_char_and_box_drawing_fast_path_skips_resolver_across_all_21_vers
             assert _cell_len(ch, version) == expected
 
     assert resolve_calls == []
+
+
+def test_double_cell_re_exhaustive_21_versions_invariant() -> None:
+    """Every single codepoint matched by _DOUBLE_CELL_RE has width == 2 across all 21 Unicode versions."""
+    double_cell_re = cells_module._DOUBLE_CELL_RE
+    special_cell_re = cells_module._SPECIAL_CELL_RE
+    complex_grapheme_re = cells_module._COMPLEX_GRAPHEME_RE
+
+    assert double_cell_re.fullmatch("") is None
+
+    ranges = (
+        (0x3000, 0x3029),
+        (0x3041, 0x3096),
+        (0x309B, 0x30FF),
+        (0x3400, 0x4DB5),
+        (0x4E00, 0x9FBB),
+        (0xAC00, 0xD7A3),
+        (0xFF01, 0xFF60),
+        (0xFFE0, 0xFFE6),
+    )
+    all_chars = [chr(cp) for lo, hi in ranges for cp in range(lo, hi + 1)]
+    assert len(all_chars) == 39_010
+
+    for ch in all_chars:
+        assert double_cell_re.fullmatch(ch) is not None
+        assert special_cell_re.search(ch) is None
+        assert complex_grapheme_re.search(ch) is None
+
+    for version in UNICODE_VERSIONS:
+        cell_table = load_unicode_data(version)
+        narrow_to_wide = cell_table.narrow_to_wide
+        for ch in all_chars:
+            assert (
+                get_character_cell_size(ch, version) == 2
+            ), f"U+{ord(ch):04X} width != 2 in Unicode {version}"
+            assert (
+                ch not in narrow_to_wide
+            ), f"U+{ord(ch):04X} unexpectedly in narrow_to_wide in Unicode {version}"
+
+    excluded_codepoints = (
+        0x2FFF,
+        *range(0x302A, 0x3030),
+        0x3030,
+        0x303F,
+        0x3040,
+        0x3097,
+        0x3098,
+        0x3099,
+        0x309A,
+        0x3100,
+        0x33FF,
+        0x4DB6,
+        0x4DFF,
+        0x9FBC,
+        0x9FBD,
+        0x9FFF,
+        0xABFF,
+        0xD7A4,
+        0xFF00,
+        0xFF61,
+        0xFFDF,
+        0xFFE7,
+        0x200D,
+        0xFE0F,
+        0x1F3FB,
+        0x1F1E6,
+        0x1F680,
+    )
+    for cp in excluded_codepoints:
+        assert (
+            double_cell_re.fullmatch(chr(cp)) is None
+        ), f"Excluded U+{cp:04X} unexpectedly matched _DOUBLE_CELL_RE"
+
+
+def test_double_cell_fast_path_parity_all_21_versions() -> None:
+    """_DOUBLE_CELL_RE fast paths in _cell_len_resolved, split_graphemes, chop_cells match references."""
+    double_cell_re = cells_module._DOUBLE_CELL_RE
+    cell_len_resolved = cells_module._cell_len_resolved
+
+    pure_double_samples = (
+        "中",
+        "中文",
+        "中文测试",
+        "日本語のカタカナとひらがな。",
+        "한국어테스트",
+        "ＡＢＣＤＥＦＧ０１２３！＠＃￥",
+        "\u3000\u3029\u3041\u3096\u309b\u30ff\u3400\u4db5\u4e00\u9fbb\uac00\ud7a3\uff01\uff60\uffe0\uffe6",
+        "中文测试日本語한국어ＡＢＣ" * 60,  # > 512 chars: bypasses _cached_cell_len
+    )
+
+    for sample in pure_double_samples:
+        assert double_cell_re.fullmatch(sample) is not None
+
+    # Explicit chop_cells edge cases
+    assert chop_cells("中文", -1) == []
+    assert chop_cells("中文", 0) == []
+    assert chop_cells("中文", 1) == ["中", "文"]
+    assert chop_cells("中文测试", 2) == ["中", "文", "测", "试"]
+    assert chop_cells("中文测试", 3) == ["中", "文", "测", "试"]
+    assert chop_cells("中文测试", 4) == ["中文", "测试"]
+    assert chop_cells("中文测试", 5) == ["中文", "测试"]
+    assert chop_cells("中文测试", 6) == ["中文测", "试"]
+
+    for version in UNICODE_VERSIONS:
+        for sample in pure_double_samples:
+            expected_len = len(sample) * 2
+            assert cell_len_resolved(sample, version) == expected_len
+            assert cell_len(sample, version) == expected_len
+            assert _cell_len(sample, version) == expected_len
+            if len(sample) < 512:
+                assert cached_cell_len(sample, version) == expected_len
+            assert expected_len == _ref_cell_len_char_by_char(sample, version)
+
+            expected_spans = [(i, i + 1, 2) for i in range(len(sample))]
+            assert split_graphemes(sample, version) == (expected_spans, expected_len)
+            if len(sample) <= 64:
+                assert split_graphemes(sample, version) == (
+                    _ref_split_graphemes_char_by_char(sample, version)
+                )
+
+        # Differential chop_cells across widths against reference grapheme chopping
+        for sample in pure_double_samples[:6]:
+            ref_spans, _ = _ref_split_graphemes_char_by_char(sample, version)
+            for width in (-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 20):
+                if width <= 0:
+                    expected_lines: list[str] = []
+                else:
+                    expected_lines = []
+                    line_size = 0
+                    line_offset = 0
+                    for start, _end, cell_size in ref_spans:
+                        if line_size and line_size + cell_size > width:
+                            expected_lines.append(sample[line_offset:start])
+                            line_offset = start
+                            line_size = 0
+                        line_size += cell_size
+                    if line_size:
+                        expected_lines.append(sample[line_offset:])
+                assert chop_cells(sample, width, version) == expected_lines
+
+    # Mixed/excluded boundary strings MUST NOT take _DOUBLE_CELL_RE fast path
+    excluded_samples = (
+        "\u9fbc",
+        "中\u9fbc",
+        "中\u3099",
+        "中\u302a",
+        "中\ufe0f",
+        "中\u200d文",
+        "中abc",
+        "中🚀",
+    )
+    for sample in excluded_samples:
+        assert double_cell_re.fullmatch(sample) is None
+        for version in ("4.1.0", "5.0.0", "8.0.0", "17.0.0"):
+            expected_len = _ref_cell_len_char_by_char(sample, version)
+            assert cell_len_resolved(sample, version) == expected_len
+            assert cell_len(sample, version) == expected_len
+            assert split_graphemes(sample, version) == (
+                _ref_split_graphemes_char_by_char(sample, version)
+            )
+    assert cell_len("\u9fbc", "4.1.0") == 1
+    assert cell_len("\u9fbc", "17.0.0") == 2

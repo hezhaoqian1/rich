@@ -4,8 +4,9 @@ import re
 from typing import Callable, Iterable
 
 from ._loop import loop_last
+from ._unicode_data import VERSION_SET as _UNICODE_VERSION_SET
 from ._unicode_data import _resolve_version
-from .cells import CellSpan, cell_len, chop_cells, split_graphemes
+from .cells import _DOUBLE_CELL_RE, CellSpan, cell_len, chop_cells, split_graphemes
 
 re_word = re.compile(r"\s*\S+\s*")
 
@@ -16,6 +17,19 @@ _NO_BREAK_AFTER = frozenset("（【《「『〔〖〈｛［“‘￥＄([{")
 _STRAIGHT_QUOTES = frozenset("\"'")
 _RELAXABLE_CJK_PUNCT = frozenset("“”‘’")
 _CJK_PAIR_CHARS = frozenset("—…")
+
+_CJK_CHAR_RE = re.compile(
+    r"[\u1100-\u115f\u2e80-\u9fff\ua960-\ua97c\uac00-\ud7af"
+    r"\uf900-\ufaff\ufe10-\ufe1f\ufe30-\ufe4f\uff01-\uff60\uffe0-\uffe6"
+    r"\U00020000-\U0003ffff]"
+)
+_CJK_NON_HANGUL_RE = re.compile(
+    r"[\u2e80-\u312f\u3190-\u9fff\uf900-\ufaff\ufe10-\ufe1f"
+    r"\ufe30-\ufe4f\uff01-\uff60\uffe0-\uffe6\U00020000-\U0003ffff]"
+)
+_DOUBLE_CELL_NON_HANGUL_RE = re.compile(
+    r"[\u3000-\u3029\u3041-\u3096\u309b-\u30ff\u3400-\u4db5\u4e00-\u9fbb\uff01-\uff60\uffe0-\uffe6]+"
+)
 
 
 def _is_hangul_char(character: str) -> bool:
@@ -756,6 +770,56 @@ def _pack_cjk_word(
 
     has_content = cell_offset > 0
     leading_len = len(stripped_word) - len(core)
+    if (
+        not leading_len
+        and width >= 2
+        and (
+            (is_cjk is _is_cjk_char and _DOUBLE_CELL_RE.fullmatch(core) is not None)
+            or (
+                is_cjk is _is_cjk_non_hangul
+                and _DOUBLE_CELL_NON_HANGUL_RE.fullmatch(core) is not None
+            )
+        )
+    ):
+        no_break_before = _NO_BREAK_BEFORE
+        no_break_after = _NO_BREAK_AFTER
+        chars_per_line = width >> 1
+        u_start = 0
+        prev_ch = core[0]
+        core_len = len(core)
+        for idx in range(1, core_len):
+            curr_ch = core[idx]
+            if prev_ch not in no_break_after and curr_ch not in no_break_before:
+                u_width = (idx - u_start) * 2
+                if cell_offset + u_width <= width:
+                    cell_offset += u_width
+                elif u_width <= width:
+                    emit_break(start + u_start)
+                    cell_offset = u_width
+                else:
+                    if cell_offset > 0:
+                        emit_break(start + u_start)
+                    for pos in range(u_start + chars_per_line, idx, chars_per_line):
+                        emit_break(start + pos)
+                    cell_offset = (
+                        (idx - u_start) % chars_per_line or chars_per_line
+                    ) * 2
+                u_start = idx
+            prev_ch = curr_ch
+        u_width = (core_len - u_start) * 2
+        if cell_offset + u_width <= width:
+            cell_offset += u_width
+        elif u_width <= width:
+            emit_break(start + u_start)
+            cell_offset = u_width
+        else:
+            if cell_offset > 0:
+                emit_break(start + u_start)
+            for pos in range(u_start + chars_per_line, core_len, chars_per_line):
+                emit_break(start + pos)
+            cell_offset = ((core_len - u_start) % chars_per_line or chars_per_line) * 2
+        return cell_offset + trailing_width, open_double, open_single
+
     ws_offset = start
     if leading_len:
         leading_ws = stripped_word[:leading_len]
@@ -876,7 +940,9 @@ def words(text: str) -> Iterable[tuple[int, int, str]]:
         word_match = re_word.match(text, end)
 
 
-def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
+def divide_line(
+    text: str, width: int, fold: bool = True, unicode_version: str = "auto"
+) -> list[int]:
     """Given a string of text, and a width (measured in cells), return a list
     of cell offsets which the string should be split at in order for it to fit
     within the given width.
@@ -885,6 +951,7 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
         text: The text to examine.
         width: The available cell width.
         fold: If True, words longer than `width` will be folded onto a new line.
+        unicode_version: Unicode version, `"auto"` to auto detect, `"latest"` for the latest unicode version.
 
     Returns:
         A list of indices to break the line at.
@@ -895,22 +962,26 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
     append = break_positions.append
     cell_offset = 0
     _cell_len = cell_len
-    unicode_version: str | None = None
+    resolved_version: str | None = (
+        unicode_version if unicode_version in _UNICODE_VERSION_SET else None
+    )
     quote_scan_pos = 0
     open_double = 0
     open_single = 0
 
-    for start, _end, word in words(text):
+    for word_match in re_word.finditer(text):
+        start = word_match.start()
+        word = word_match.group(0)
         stripped_word = word.rstrip()
         word_is_ascii = word.isascii()
         if word_is_ascii and word.isprintable():
             word_length = len(stripped_word)
             trailing_width = len(word) - word_length
-            version = "auto"
-        else:
-            if unicode_version is None:
-                unicode_version = _resolve_version("auto")
             version = unicode_version
+        else:
+            if resolved_version is None:
+                resolved_version = _resolve_version(unicode_version)
+            version = resolved_version
             word_length = (
                 len(stripped_word)
                 if stripped_word.isascii() and stripped_word.isprintable()
@@ -942,7 +1013,7 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
                 # place it on the next line...
                 if width >= 2 and not word_is_ascii:
                     core = stripped_word.lstrip()
-                    if not core.isascii() and any(map(_is_cjk_char, core)):
+                    if not core.isascii() and _CJK_CHAR_RE.search(core) is not None:
                         if quote_scan_pos < start:
                             open_double, open_single = _scan_quote_state(
                                 text,
@@ -965,7 +1036,7 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
                             open_single=open_single,
                             unicode_version=version,
                         )
-                        quote_scan_pos = _end
+                        quote_scan_pos = word_match.end()
                         continue
                 if fold:
                     # Fold the word across multiple lines.
@@ -991,7 +1062,10 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
                 # line, but it *can* fit on to the next (empty) line.
                 if width >= 2 and remaining_space >= 4 and not word_is_ascii:
                     core = stripped_word.lstrip()
-                    if not core.isascii() and any(map(_is_cjk_non_hangul, core)):
+                    if (
+                        not core.isascii()
+                        and _CJK_NON_HANGUL_RE.search(core) is not None
+                    ):
                         if quote_scan_pos < start:
                             open_double, open_single = _scan_quote_state(
                                 text,
@@ -1015,7 +1089,7 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
                             open_single=open_single,
                             unicode_version=version,
                         )
-                        quote_scan_pos = _end
+                        quote_scan_pos = word_match.end()
                         continue
                 append(start)
                 cell_offset = word_full_length

@@ -97,6 +97,18 @@ _COMPLEX_GRAPHEME_RE = re.compile(
     r"[\u200d\ufe0f\U0001f1e6-\U0001f1ff\U0001f3fb-\U0001f3ff]"
 )
 
+# Provably width == 2 across ALL 21 Unicode versions (4.1.0..17.0.0), disjoint from
+# zero-width, combining, ZWJ, VS16, RI, skin-tone, and narrow_to_wide codepoints:
+# - 0x3000..0x3029 (excludes 0x302A..0x302F width-0 tone marks)
+# - 0x3041..0x3096, 0x309B..0x30FF (excludes 0x3099..0x309A combining dakuten)
+# - 0x3400..0x4DB5 (CJK Ext-A)
+# - 0x4E00..0x9FBB (excludes 0x9FBC..0x9FFF which is width-1 in Unicode 4.1.0!)
+# - 0xAC00..0xD7A3 (Hangul syllables)
+# - 0xFF01..0xFF60, 0xFFE0..0xFFE6 (Fullwidth forms)
+_DOUBLE_CELL_RE = re.compile(
+    r"[\u3000-\u3029\u3041-\u3096\u309b-\u30ff\u3400-\u4db5\u4e00-\u9fbb\uac00-\ud7a3\uff01-\uff60\uffe0-\uffe6]+"
+)
+
 
 class CellTable(NamedTuple):
     """Contains unicode data required to measure the cell widths of glyphs."""
@@ -300,6 +312,8 @@ def _zwj_widen_and_vs16_character(
 
 def _cell_len_resolved(text: str, resolved_version: str) -> int:
     """Measure cell length for a resolved Unicode version, chunk-jumping between special modifiers."""
+    if _DOUBLE_CELL_RE.fullmatch(text) is not None:
+        return len(text) * 2
     get_char_size = _get_char_size_for_version(resolved_version)
     first_match = _SPECIAL_CELL_RE.search(text)
     if first_match is None:
@@ -445,6 +459,9 @@ def split_graphemes(
     if text.isascii() and text.isprintable():
         length = len(text)
         return ([(index, index + 1, 1) for index in range(length)], length)
+    if _DOUBLE_CELL_RE.fullmatch(text) is not None:
+        length = len(text)
+        return ([(index, index + 1, 2) for index in range(length)], length * 2)
 
     resolved_version = (
         unicode_version
@@ -781,6 +798,9 @@ def chop_cells(text: str, width: int, unicode_version: str = "auto") -> list[str
         return []
     if (text.isascii() and text.isprintable()) or _is_single_cell_widths(text):
         return [text[index : index + width] for index in range(0, len(text), width)]
+    if _DOUBLE_CELL_RE.fullmatch(text) is not None:
+        step = (width >> 1) or 1
+        return [text[index : index + step] for index in range(0, len(text), step)]
     spans, _ = split_graphemes(text, unicode_version)
     line_size = 0  # Size of line in cells
     lines: list[str] = []

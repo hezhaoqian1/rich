@@ -2686,3 +2686,247 @@ def test_adjacent_straight_quotes_from_ascii_to_cjk_split_cleanly(
     assert {cell_len(line) for line in panel_lines} == {13}
     panel_inner = [line[2:-2].rstrip() for line in panel_lines[1:-1]]
     assert panel_inner == ['节点"BJ"', '"上海"超', "时"]
+
+
+def test_cjk_compiled_regexes_match_predicates_exhaustively() -> None:
+    """_CJK_CHAR_RE, _CJK_NON_HANGUL_RE, and _DOUBLE_CELL_NON_HANGUL_RE match predicate functions identically."""
+    import rich._wrap as wrap_module
+    from rich.cells import _DOUBLE_CELL_RE
+
+    cjk_char_re = wrap_module._CJK_CHAR_RE
+    cjk_non_hangul_re = wrap_module._CJK_NON_HANGUL_RE
+    double_cell_non_hangul_re = wrap_module._DOUBLE_CELL_NON_HANGUL_RE
+    is_cjk_char = wrap_module._is_cjk_char
+    is_cjk_non_hangul = wrap_module._is_cjk_non_hangul
+    is_hangul_char = wrap_module._is_hangul_char
+
+    # Exhaustive check across all 65,536 BMP codepoints + astral boundaries
+    codepoints = list(range(0x10000)) + [
+        0x10000,
+        0x1F600,
+        0x1FFFF,
+        0x20000,
+        0x20001,
+        0x2A6DF,
+        0x2F800,
+        0x2FFFF,
+        0x30000,
+        0x3134A,
+        0x3FFFF,
+        0x40000,
+        0x10FFFF,
+    ]
+    for cp in codepoints:
+        ch = chr(cp)
+        assert (cjk_char_re.search(ch) is not None) == is_cjk_char(
+            ch
+        ), f"Mismatch in _CJK_CHAR_RE at U+{cp:04X}"
+        assert (cjk_non_hangul_re.search(ch) is not None) == is_cjk_non_hangul(
+            ch
+        ), f"Mismatch in _CJK_NON_HANGUL_RE at U+{cp:04X}"
+        assert (double_cell_non_hangul_re.fullmatch(ch) is not None) == (
+            _DOUBLE_CELL_RE.fullmatch(ch) is not None and not is_hangul_char(ch)
+        ), f"Mismatch in _DOUBLE_CELL_NON_HANGUL_RE at U+{cp:04X}"
+
+
+def test_pack_cjk_word_single_pass_fast_path_differential_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-pass pure-CJK fast path in _pack_cjk_word matches general path bit-for-bit."""
+    import rich._wrap as wrap_module
+
+    pack_cjk_word = wrap_module._pack_cjk_word
+    is_cjk_char = wrap_module._is_cjk_char
+    is_cjk_non_hangul = wrap_module._is_cjk_non_hangul
+
+    # Verify the fast path truly skips split_graphemes for pure double-cell CJK
+    def fail_split_graphemes(*args: object, **kwargs: object) -> object:
+        raise AssertionError("split_graphemes should be bypassed by pure-CJK fast path")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(wrap_module, "split_graphemes", fail_split_graphemes)
+        fast_only_breaks: list[int] = []
+        assert pack_cjk_word(
+            "中文测试，标点处理。",
+            "中文测试，标点处理。",
+            0,
+            0,
+            6,
+            True,
+            0,
+            fast_only_breaks,
+            is_cjk=is_cjk_char,
+            unicode_version="17.0.0",
+        ) == (4, 0, 0)
+        assert fast_only_breaks == [3, 6, 8]
+        fast_non_hangul_breaks: list[int] = []
+        assert pack_cjk_word(
+            "中文测试，标点处理。",
+            "中文测试，标点处理。",
+            0,
+            0,
+            6,
+            True,
+            0,
+            fast_non_hangul_breaks,
+            is_cjk=is_cjk_non_hangul,
+            unicode_version="17.0.0",
+        ) == (4, 0, 0)
+        assert fast_non_hangul_breaks == [3, 6, 8]
+
+    # Wrapper lambdas fail `is _is_cjk_char` / `is _is_cjk_non_hangul` identity checks,
+    # forcing execution of the general split_graphemes + _segment_cjk_units path.
+    def general_is_cjk(ch: str) -> bool:
+        return is_cjk_char(ch)
+
+    def general_is_cjk_non_hangul(ch: str) -> bool:
+        return is_cjk_non_hangul(ch)
+
+    cores = (
+        "中",
+        "中文",
+        "中文测试字符串，包含标点！",
+        "现代终端排版系统需要精确处理简体中文、繁體中文、日本語、한국어。",
+        "アプリケーション開発フレームワークです",
+        "현대터미널조판시스템한글테스트",
+        "ＡＢＣＤＥＦＧ０１２３４５６７８９",
+        "中。。。。",
+        "（（（中）））",
+        "中、。！？；：）】》」』",
+        "（【《「『中）",
+        "（）",
+        "中）（文",
+        "（中）（文）",
+        "中。。。。（（（文）））。。。。",
+        "（中）文（测）试，标点：处理！",
+    )
+
+    for core in cores:
+        for width in (1, 2, 3, 4, 5, 6, 7, 10, 20):
+            for fold in (True, False):
+                for start, cell_offset, trailing_width in (
+                    (0, 0, 0),
+                    (0, 0, 1),
+                    (5, 2, 0),
+                    (5, 4, 1),
+                    (12, 3, 2),
+                ):
+                    for fast_fn, ref_fn in (
+                        (is_cjk_char, general_is_cjk),
+                        (is_cjk_non_hangul, general_is_cjk_non_hangul),
+                    ):
+                        fast_breaks: list[int] = []
+                        ref_breaks: list[int] = []
+                        fast_res = pack_cjk_word(
+                            core,
+                            core,
+                            trailing_width,
+                            start,
+                            width,
+                            fold,
+                            cell_offset,
+                            fast_breaks,
+                            is_cjk=fast_fn,
+                            open_double=1,
+                            open_single=1,
+                            unicode_version="17.0.0",
+                        )
+                        ref_res = pack_cjk_word(
+                            core,
+                            core,
+                            trailing_width,
+                            start,
+                            width,
+                            fold,
+                            cell_offset,
+                            ref_breaks,
+                            is_cjk=ref_fn,
+                            open_double=1,
+                            open_single=1,
+                            unicode_version="17.0.0",
+                        )
+                        assert fast_res == ref_res, (
+                            f"Result mismatch core={core!r} w={width} fold={fold} "
+                            f"start={start} off={cell_offset} fn={fast_fn.__name__}: "
+                            f"{fast_res} != {ref_res}"
+                        )
+                        assert fast_breaks == ref_breaks, (
+                            f"Breaks mismatch core={core!r} w={width} fold={fold} "
+                            f"start={start} off={cell_offset} fn={fast_fn.__name__}: "
+                            f"{fast_breaks} != {ref_breaks}"
+                        )
+
+    # Also test end-to-end divide_line on mixed spaces + pure CJK, Hangul, kinsoku runs
+    sentences = (
+        "中文测试 现代终端排版系统需要精确处理简体中文。",
+        "hello 中文测试，标点处理！ world",
+        "한국어 테스트 현대터미널조판시스템한글테스트",
+        "prefix 中。。。。 （（（文））） suffix",
+        "  leading  中文测试  ",
+        "",
+        "   ",
+    )
+    for sentence in sentences:
+        for width in (1, 2, 3, 4, 5, 6, 10, 20):
+            for fold in (True, False):
+                breaks = divide_line(sentence, width, fold=fold)
+                _assert_strictly_monotonic(breaks, len(sentence))
+
+
+def test_divide_line_unicode_version_parameter_and_env_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """divide_line(..., unicode_version=canonical) skips _resolve_version while 'auto' tracks UNICODE_VERSION."""
+    import rich._wrap as wrap_module
+    from rich._unicode_data import _resolve_version
+
+    resolve_calls: list[str] = []
+
+    def spy_resolve(version: str) -> str:
+        resolve_calls.append(version)
+        return _resolve_version(version)
+
+    monkeypatch.setattr(wrap_module, "_resolve_version", spy_resolve)
+
+    # Canonical version skips _resolve_version completely
+    assert divide_line("中文测试，标点处理。", 6, unicode_version="17.0.0") == [
+        3,
+        6,
+        8,
+    ]
+    assert divide_line("中文测试，标点处理。", 6, unicode_version="4.1.0") == [
+        3,
+        6,
+        8,
+    ]
+    assert resolve_calls == []
+
+    # Pure ASCII with default "auto" also skips _resolve_version completely
+    assert divide_line("hello world foo bar", 6, unicode_version="auto") == [6, 12, 16]
+    assert resolve_calls == []
+
+    # Live env changes are reflected when unicode_version="auto"
+    rockets = "🚀" * 4
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    assert divide_line(rockets, 4, unicode_version="auto") == []
+    assert resolve_calls == ["auto"]
+
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert divide_line(rockets, 4, unicode_version="auto") == [2]
+    assert resolve_calls == ["auto", "auto"]
+
+    # Explicit canonical unicode_version ignores UNICODE_VERSION env and skips _resolve_version
+    resolve_calls.clear()
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert divide_line(rockets, 4, unicode_version="8.0.0") == []
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    assert divide_line(rockets, 4, unicode_version="17.0.0") == [2]
+    assert resolve_calls == []
+
+    # re_word.finditer matches words() across tricky whitespace cases
+    for sample in ("", "   ", "  hello  world  ", "\u3000中文\u3000测试\u3000"):
+        from_finditer = [
+            (m.start(), m.end(), m.group(0))
+            for m in wrap_module.re_word.finditer(sample)
+        ]
+        assert from_finditer == list(wrap_module.words(sample))
