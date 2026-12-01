@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+from ast import literal_eval
 import io
+from operator import attrgetter
+import re
 import time
 
 import pytest
 
+import rich.markup as markup_module
+from rich._emoji_replace import _emoji_replace
 from rich.cells import cell_len
 from rich.console import Console
 from rich.emoji import EmojiVariant
-from rich.markup import RE_TAGS, _parse, _ReSubCallable, escape, render
+from rich.errors import MarkupError
+from rich.markup import RE_HANDLER, RE_TAGS, Tag, _parse, _ReSubCallable, escape, render
+from rich.style import Style
 from rich.table import Table
 from rich.text import Span, Text
 
@@ -413,3 +420,434 @@ def test_table_console_emoji_variant_aligns_chinese_rows() -> None:
     ]
     assert border_positions[0] == border_positions[1] == border_positions[2]
     assert len(border_positions[0]) == 3
+
+
+def _reference_render(
+    markup: str,
+    style: str | Style = "",
+    emoji: bool = True,
+    emoji_variant: EmojiVariant | None = None,
+) -> Text:
+    """Reference _parse()-based render implementation for differential parity tests."""
+    if "[" not in markup:
+        return Text(
+            _emoji_replace(markup, default_variant=emoji_variant) if emoji else markup,
+            style=style,
+        )
+    text = Text(style=style)
+    append = text.append
+    normalize = Style.normalize
+    style_stack: list[tuple[int, Tag]] = []
+    spans: list[Span] = []
+
+    def pop_style(style_name: str) -> tuple[int, Tag]:
+        for index, (_, tag) in enumerate(reversed(style_stack), 1):
+            if tag.name == style_name:
+                return style_stack.pop(-index)
+        raise KeyError(style_name)
+
+    for position, plain_text, tag in _parse(markup):
+        if plain_text is not None:
+            plain_text = plain_text.replace("\\[", "[")
+            append(
+                _emoji_replace(plain_text, default_variant=emoji_variant)
+                if emoji
+                else plain_text
+            )
+        elif tag is not None:
+            if tag.name.startswith("/"):
+                style_name = tag.name[1:].strip()
+                if style_name:
+                    style_name = normalize(style_name)
+                    try:
+                        start, open_tag = pop_style(style_name)
+                    except KeyError:
+                        raise MarkupError(
+                            f"closing tag '{tag.markup}' at position {position} doesn't match any open tag"
+                        ) from None
+                else:
+                    try:
+                        start, open_tag = style_stack.pop()
+                    except IndexError:
+                        raise MarkupError(
+                            f"closing tag '[/]' at position {position} has nothing to close"
+                        ) from None
+
+                if open_tag.name.startswith("@"):
+                    meta_params: object
+                    if open_tag.parameters:
+                        handler_name = ""
+                        parameters = open_tag.parameters.strip()
+                        handler_match = RE_HANDLER.match(parameters)
+                        if handler_match is not None:
+                            handler_name, match_parameters = handler_match.groups()
+                            parameters = (
+                                "()" if match_parameters is None else match_parameters
+                            )
+                        try:
+                            meta_params = literal_eval(parameters)
+                        except SyntaxError as error:
+                            raise MarkupError(
+                                f"error parsing {parameters!r} in {open_tag.parameters!r}; {error.msg}"
+                            )
+                        except Exception as error:
+                            raise MarkupError(
+                                f"error parsing {open_tag.parameters!r}; {error}"
+                            ) from None
+                        if handler_name:
+                            meta_params = (
+                                handler_name,
+                                (
+                                    meta_params
+                                    if isinstance(meta_params, tuple)
+                                    else (meta_params,)
+                                ),
+                            )
+                    else:
+                        meta_params = ()
+                    spans.append(
+                        Span(start, len(text), Style(meta={open_tag.name: meta_params}))
+                    )
+                else:
+                    spans.append(Span(start, len(text), str(open_tag)))
+            else:
+                style_stack.append(
+                    (len(text), Tag(normalize(tag.name), tag.parameters))
+                )
+
+    text_length = len(text)
+    while style_stack:
+        start, tag = style_stack.pop()
+        unclosed_style = str(tag)
+        if unclosed_style:
+            spans.append(Span(start, text_length, unclosed_style))
+
+    text.spans = sorted(spans[::-1], key=attrgetter("start"))
+    return text
+
+
+def test_render_inlines_tag_scan_without_calling_parse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """render() uses an inline RE_TAGS.finditer loop while keeping _parse() intact."""
+    # _parse() remains publicly intact and functional
+    assert list(_parse("[bold]hi[/bold]")) == [
+        (0, None, Tag("bold", None)),
+        (8, "hi", None),
+        (8, None, Tag("/bold", None)),
+    ]
+
+    def fail_parse(_markup: str) -> list[tuple[int, str | None, Tag | None]]:
+        raise AssertionError("render() should not invoke _parse()")
+
+    monkeypatch.setattr(markup_module, "_parse", fail_parse)
+    rendered = render("[bold]16:00:05[/] [green]INFO[/] 节点[cyan](東京 🚀)[/]")
+    assert rendered.plain == "16:00:05 INFO 节点(東京 🚀)"
+    assert rendered.spans == [
+        Span(0, 8, "bold"),
+        Span(9, 13, "green"),
+        Span(16, 22, "cyan"),
+    ]
+
+
+def test_render_unclosed_tag_preserves_base_style() -> None:
+    """Trap #1: unclosed tags must not shadow or clobber render()'s base style parameter."""
+    with_str_style = render("[bold]hello", style="red")
+    assert with_str_style.style == "red"
+    assert with_str_style.plain == "hello"
+    assert len(with_str_style) == 5
+    assert with_str_style.spans == [Span(0, 5, "bold")]
+
+    base_style = Style(color="red", italic=True)
+    with_obj_style = render("[bold]hello", style=base_style)
+    assert with_obj_style.style == base_style
+    assert with_obj_style.plain == "hello"
+    assert with_obj_style.spans == [Span(0, 5, "bold")]
+
+    multi_unclosed = render("[red][bold]hello", style="green")
+    assert multi_unclosed.style == "green"
+    assert multi_unclosed.spans == [Span(0, 5, "red"), Span(0, 5, "bold")]
+
+    unclosed_meta = render("[@click=close]hello", style="red")
+    assert unclosed_meta.style == "red"
+    assert unclosed_meta.spans == [Span(0, 5, "@click close")]
+
+
+def test_render_escaped_tags_emoji_control_codes_and_backslashes() -> None:
+    """Traps #2, #3, #4: escaped tags run emoji + control stripping while preserving backslash parity."""
+    # Escaped tags containing emoji codes
+    smile = render(r"\[a:smile:]")
+    assert smile.plain == "[a\U0001f604]"
+    assert smile.spans == []
+
+    warn_emoji = render(r"\[a:warning-emoji:]")
+    assert warn_emoji.plain == "[a\u26a0\ufe0f]"
+    assert warn_emoji.spans == []
+
+    warn_variant = render(r"\[a:warning:]", emoji_variant="emoji")
+    assert warn_variant.plain == "[a\u26a0\ufe0f]"
+    assert render(r"\[a:warning:]", emoji=False).plain == "[a:warning:]"
+
+    # Control codes stripped in plain and escaped chunks, while \t and \n are preserved
+    escaped_ctrl = render("\\[a\rb]")
+    assert escaped_ctrl.plain == "[ab]"
+    assert len(escaped_ctrl) == 4
+    assert escaped_ctrl.spans == []
+
+    all_stripped_ctrl = render("\\[a\x07\x08\x0b\x0c\rb]")
+    assert all_stripped_ctrl.plain == "[ab]"
+
+    styled_ctrl = render("[bold]a\rb[/bold]")
+    assert styled_ctrl.plain == "ab"
+    assert len(styled_ctrl) == 2
+    assert styled_ctrl.spans == [Span(0, 2, "bold")]
+
+    only_ctrl = render("[bold]\r[/bold]")
+    assert only_ctrl.plain == ""
+    assert len(only_ctrl) == 0
+    assert only_ctrl.spans == [Span(0, 0, "bold")]
+
+    kept_ws = render("[bold]a\tb\nc[/bold]")
+    assert kept_ws.plain == "a\tb\nc"
+    assert len(kept_ws) == 5
+    assert kept_ws.spans == [Span(0, 5, "bold")]
+
+    # Triple backslashes keep "\" separate from escaped tag so "\[" is not collapsed
+    triple = render(r"\\\[bold]")
+    assert triple.plain == r"\[bold]"
+    assert triple.spans == []
+
+    triple_emoji = render(r"\\\[a:smile:]")
+    assert triple_emoji.plain == "\\[a\U0001f604]"
+    assert triple_emoji.spans == []
+
+    triple_ctrl = render("\\\\\\[a\rb]")
+    assert triple_ctrl.plain == r"\[ab]"
+    assert triple_ctrl.spans == []
+
+
+@pytest.mark.parametrize(
+    ("markup", "expected_message"),
+    [
+        ("a\r[/]", "closing tag '[/]' at position 2 has nothing to close"),
+        ("a\x07[/]", "closing tag '[/]' at position 2 has nothing to close"),
+        (r"\\[/]", "closing tag '[/]' at position 2 has nothing to close"),
+        (
+            r"foo\\[/bar]",
+            "closing tag '[/bar]' at position 5 doesn't match any open tag",
+        ),
+        (
+            "[/bar=baz]",
+            "closing tag '[/bar=baz]' at position 0 doesn't match any open tag",
+        ),
+        (
+            "[bold]x[/bar=]",
+            "closing tag '[/bar=]' at position 7 doesn't match any open tag",
+        ),
+        ("a\r[/ ]", "closing tag '[/]' at position 2 has nothing to close"),
+        ("a\r[/=foo]", "closing tag '[/]' at position 2 has nothing to close"),
+    ],
+)
+def test_render_markup_error_exact_messages_and_positions(
+    markup: str, expected_message: str
+) -> None:
+    """Traps #2, #3, #5: exact MarkupError messages and raw source positions."""
+    with pytest.raises(MarkupError) as exc_info:
+        render(markup)
+    assert str(exc_info.value) == expected_message
+
+
+def test_render_meta_handler_error_chaining_parity() -> None:
+    """SyntaxError in @ meta parameters preserves context; other exceptions suppress context."""
+    with pytest.raises(MarkupError) as syntax_exc:
+        render("[@click='view.toggle]foo[/]")
+    assert isinstance(syntax_exc.value.__context__, SyntaxError)
+    assert syntax_exc.value.__suppress_context__ is False
+    assert 'in "\'view.toggle"' in str(syntax_exc.value)
+
+    with pytest.raises(MarkupError) as value_exc:
+        render("[@click=sdfwer(sfs)]foo[/]")
+    assert value_exc.value.__suppress_context__ is True
+    assert str(value_exc.value).startswith("error parsing 'sdfwer(sfs)'; ")
+
+
+def test_render_implicit_closes_with_whitespace_and_params() -> None:
+    """Trap #5: closing tags with empty name after '/' (e.g. '[/ ]', '[/=foo]') perform implicit close."""
+    space_close = render("[bold]hi[/ ]")
+    assert space_close.plain == "hi"
+    assert space_close.spans == [Span(0, 2, "bold")]
+
+    param_close = render("[bold]hi[/=foo]")
+    assert param_close.plain == "hi"
+    assert param_close.spans == [Span(0, 2, "bold")]
+
+    nested = render("[green]a[bold]b[/ ]c[/=x]")
+    assert nested.plain == "abc"
+    assert nested.spans == [Span(0, 3, "green"), Span(1, 2, "bold")]
+
+
+def test_render_empty_equals_parameters() -> None:
+    """Trap #6: empty '=' parameters distinguish '' from None."""
+    closed_link = render("[link=]foo[/link]")
+    assert closed_link.plain == "foo"
+    assert closed_link.spans == [Span(0, 3, "link ")]
+
+    unclosed_link = render("[link=]foo", style="cyan")
+    assert unclosed_link.style == "cyan"
+    assert unclosed_link.plain == "foo"
+    assert unclosed_link.spans == [Span(0, 3, "link ")]
+
+    meta_empty = render("[@click=]foo[/]")
+    assert meta_empty.plain == "foo"
+    assert len(meta_empty.spans) == 1
+    assert isinstance(meta_empty.spans[0].style, Style)
+    assert meta_empty.spans[0].style.meta == {"@click": ()}
+
+    meta_spaces = render("[@click=   ]foo[/]")
+    assert meta_spaces.plain == "foo"
+    assert len(meta_spaces.spans) == 1
+    assert isinstance(meta_spaces.spans[0].style, Style)
+    assert meta_spaces.spans[0].style.meta == {"@click": ()}
+
+
+def test_render_span_ordering_zero_length_nested_adjacent_and_unclosed() -> None:
+    """Trap #7: zero-length, nested, adjacent, overlapping, and unclosed span ordering."""
+    zero_len = render("[red][/red][blue]B[/blue]")
+    assert zero_len.plain == "B"
+    assert zero_len.spans == [Span(0, 1, "blue"), Span(0, 0, "red")]
+
+    unclosed_nested = render("[red][blue]AB")
+    assert unclosed_nested.plain == "AB"
+    assert unclosed_nested.spans == [Span(0, 2, "red"), Span(0, 2, "blue")]
+
+    nested_adj = render("[red][blue]A[/blue][green]B[/green][/red]")
+    assert nested_adj.plain == "AB"
+    assert nested_adj.spans == [
+        Span(0, 2, "red"),
+        Span(0, 1, "blue"),
+        Span(1, 2, "green"),
+    ]
+
+    overlapping = render("[red]a[bold]b[/red]c[/bold]")
+    assert overlapping.plain == "abc"
+    assert overlapping.spans == [Span(0, 2, "red"), Span(1, 3, "bold")]
+
+    lifo = render("[red]a[red]b[/red]c[/red]")
+    assert lifo.plain == "abc"
+    assert lifo.spans == [Span(0, 3, "red"), Span(1, 2, "red")]
+
+
+def test_render_chinese_emoji_markup_log() -> None:
+    """Chinese + emoji + markup log line renders exact text, spans, and emoji variants."""
+    line = (
+        "[bold]16:00:05[/] [green]INFO[/] "
+        "节点[cyan](東京 🚀)[/]: 状态:正常:white_check_mark:"
+    )
+    rendered = render(line)
+    assert rendered.plain == "16:00:05 INFO 节点(東京 🚀): 状态:正常\u2705"
+    assert len(rendered) == len(rendered.plain)
+    assert rendered.spans == [
+        Span(0, 8, "bold"),
+        Span(9, 13, "green"),
+        Span(16, 22, "cyan"),
+    ]
+
+    no_emoji = render(line, emoji=False)
+    assert no_emoji.plain == "16:00:05 INFO 节点(東京 🚀): 状态:正常:white_check_mark:"
+    assert no_emoji.spans == rendered.spans
+
+
+def test_render_differential_parity_against_reference_parse() -> None:
+    """Differential parity check of render() against _parse()-based reference across tricky cases."""
+    cases = [
+        "",
+        "plain ascii",
+        "plain:smile:no-brackets",
+        "single:colon no-brackets",
+        "a\rb\x07c\td\ne",
+        "[bold]hello",
+        "[red][blue]AB",
+        "[red][/red][blue]B[/blue]",
+        "[bold]a\rb[/bold]",
+        "[bold]\r[/bold]",
+        "[bold]a\tb\nc[/bold]",
+        r"\[a:smile:]",
+        r"\[a:warning-emoji:]",
+        r"\[a:warning:]",
+        "\\[a\rb]",
+        r"\\\[bold]",
+        r"\\\[a:smile:]",
+        "\\\\\\[a\rb]",
+        r"\\[bold]FOO",
+        r"\\[bold]some text[/]",
+        r"\\\[bold]some text\[/]",
+        r"prefix \[1] and \[not a tag] suffix",
+        "[bold]hi[/ ]",
+        "[bold]hi[/=foo]",
+        "[link=]foo[/link]",
+        "[link=]foo",
+        "[link=https://example.com?a=1&b=2]click[/link]",
+        "[@click]Hello[/@click] [@click='view.toggle', 'left']World[/]",
+        "[@click=]foo[/]",
+        "[@click=close]bar[/]",
+        "[@click=close('dialog', 3)]bar[/]",
+        "[@click=(1, 2, 3)]bar[/]",
+        "[@click=close]unclosed",
+        ":foo[bold]bar:",
+        "[bold]16:00:05[/] [green]INFO[/] 节点[cyan](東京 🚀)[/]: 状态:正常:white_check_mark:",
+        r"[red]中\\[/red][blue]文\\\[green][/blue]",
+        "[bold]X[italic]Y[/bold]Z[/italic]",
+        "[red]a[red]b[/red]c[/red]",
+        "节点[1]: :information: 同步中",
+        "a\r[/]",
+        r"\\[/]",
+        r"foo\\[/bar]",
+        "[/bar=baz]",
+        "[@click='view.toggle]foo[/]",
+        "[@click=sdfwer(sfs)]foo[/]",
+    ]
+    configs: list[tuple[str | Style, bool, EmojiVariant | None]] = [
+        ("", True, None),
+        ("red", True, "emoji"),
+        (Style(color="green", bold=True), True, "text"),
+        ("blue", False, "emoji"),
+    ]
+    for markup in cases:
+        for base_style, emoji_flag, variant in configs:
+            ref_error: MarkupError | None = None
+            ref_result: Text | None = None
+            try:
+                ref_result = _reference_render(
+                    markup, style=base_style, emoji=emoji_flag, emoji_variant=variant
+                )
+            except MarkupError as err:
+                ref_error = err
+
+            if ref_error is not None:
+                with pytest.raises(MarkupError) as actual_exc:
+                    render(
+                        markup,
+                        style=base_style,
+                        emoji=emoji_flag,
+                        emoji_variant=variant,
+                    )
+                assert re.sub(
+                    r"0x[0-9a-fA-F]+", "0xADDR", str(actual_exc.value)
+                ) == re.sub(r"0x[0-9a-fA-F]+", "0xADDR", str(ref_error))
+                assert (
+                    actual_exc.value.__suppress_context__
+                    is ref_error.__suppress_context__
+                )
+                if not ref_error.__suppress_context__:
+                    assert type(actual_exc.value.__context__) is type(
+                        ref_error.__context__
+                    )
+            else:
+                assert ref_result is not None
+                actual = render(
+                    markup, style=base_style, emoji=emoji_flag, emoji_variant=variant
+                )
+                assert actual.plain == ref_result.plain
+                assert len(actual) == len(ref_result)
+                assert actual.spans == ref_result.spans
+                assert actual.style == ref_result.style
