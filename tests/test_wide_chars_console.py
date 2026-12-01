@@ -34,6 +34,7 @@ from rich.panel import Panel
 from rich.segment import ControlCode, ControlType, Segment, Segments
 from rich.style import Style, StyleType
 from rich.table import Table
+from rich.terminal_theme import DEFAULT_TERMINAL_THEME, MONOKAI
 from rich.text import Span, Text
 from rich.theme import Theme
 
@@ -3111,3 +3112,120 @@ def test_console_render_lazy_reset_height_skipped_for_leaf_renderables(
     assert reset_calls == 1
     assert seen_child_heights == [None, None]
     assert nested_segs == list(slow.render(_ParentNested(), opts))
+
+
+def test_style_get_html_style_reverse_resolves_theme_defaults() -> None:
+    """Style.get_html_style resolves unset/default colors against theme when reverse=True."""
+    # Both unset: reverse swaps theme foreground and background colors
+    assert (
+        Style(reverse=True).get_html_style()
+        == "color: #ffffff; text-decoration-color: #ffffff; background-color: #000000"
+    )
+    assert (
+        Style(reverse=True).get_html_style(DEFAULT_TERMINAL_THEME)
+        == "color: #ffffff; text-decoration-color: #ffffff; background-color: #000000"
+    )
+    assert (
+        Style(reverse=True).get_html_style(MONOKAI)
+        == "color: #0c0c0c; text-decoration-color: #0c0c0c; background-color: #d9d9d9"
+    )
+
+    # Only foreground specified: reversed foreground becomes theme background
+    assert (
+        Style(color="red", reverse=True).get_html_style()
+        == "color: #ffffff; text-decoration-color: #ffffff; background-color: #800000"
+    )
+    assert (
+        Style(color="red", reverse=True).get_html_style(MONOKAI)
+        == "color: #0c0c0c; text-decoration-color: #0c0c0c; background-color: #f4005f"
+    )
+
+    # Only background specified: reversed background becomes theme foreground
+    assert (
+        Style(bgcolor="yellow", reverse=True).get_html_style()
+        == "color: #808000; text-decoration-color: #808000; background-color: #000000"
+    )
+    assert (
+        Style(bgcolor="yellow", reverse=True).get_html_style(MONOKAI)
+        == "color: #fd971f; text-decoration-color: #fd971f; background-color: #d9d9d9"
+    )
+
+    # Explicit Color.default() preserves pre-reverse polarity when swapped
+    assert (
+        Style(color="default", bgcolor="blue", reverse=True).get_html_style()
+        == "color: #000080; text-decoration-color: #000080; background-color: #000000"
+    )
+    assert (
+        Style(color="red", bgcolor="default", reverse=True).get_html_style()
+        == "color: #ffffff; text-decoration-color: #ffffff; background-color: #800000"
+    )
+    assert (
+        Style(color="default", bgcolor="default", reverse=True).get_html_style()
+        == "color: #ffffff; text-decoration-color: #ffffff; background-color: #000000"
+    )
+
+    # Controls: explicit non-default reverse+dim unchanged; reverse=False unchanged
+    assert (
+        Style(color="red", bgcolor="blue", reverse=True, dim=True).get_html_style()
+        == "color: #7f7fbf; text-decoration-color: #7f7fbf; background-color: #800000"
+    )
+    assert Style(reverse=False).get_html_style() == ""
+
+
+def test_export_html_and_jupyter_reverse_theme_colors() -> None:
+    """Console.export_html and rich.jupyter._render_segments emit reversed theme CSS for CJK/emoji."""
+    sample = "[reverse]中文选中项 🚀[/] [yellow reverse]⚠️告警[/]"
+    console = Console(
+        file=io.StringIO(),
+        width=40,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        record=True,
+        _environ={},
+    )
+    console.print(sample, end="")
+
+    expected_default_rev = (
+        "color: #ffffff; text-decoration-color: #ffffff; background-color: #000000"
+    )
+    expected_default_yellow_rev = (
+        "color: #ffffff; text-decoration-color: #ffffff; background-color: #808000"
+    )
+
+    html_inline = console.export_html(inline_styles=True, clear=False)
+    assert f'<span style="{expected_default_rev}">中文选中项 🚀</span>' in html_inline
+    assert f'<span style="{expected_default_yellow_rev}">⚠️告警</span>' in html_inline
+
+    html_sheet = console.export_html(inline_styles=False, clear=False)
+    assert f".r1 {{{expected_default_rev}}}" in html_sheet
+    assert f".r2 {{{expected_default_yellow_rev}}}" in html_sheet
+    assert (
+        '<span class="r1">中文选中项 🚀</span> <span class="r2">⚠️告警</span>'
+        in html_sheet
+    )
+
+    expected_monokai_rev = (
+        "color: #0c0c0c; text-decoration-color: #0c0c0c; background-color: #d9d9d9"
+    )
+    expected_monokai_yellow_rev = (
+        "color: #0c0c0c; text-decoration-color: #0c0c0c; background-color: #fd971f"
+    )
+
+    monokai_inline = console.export_html(theme=MONOKAI, inline_styles=True, clear=False)
+    assert (
+        f'<span style="{expected_monokai_rev}">中文选中项 🚀</span>' in monokai_inline
+    )
+    assert (
+        f'<span style="{expected_monokai_yellow_rev}">⚠️告警</span>' in monokai_inline
+    )
+
+    monokai_sheet = console.export_html(theme=MONOKAI, inline_styles=False, clear=True)
+    assert f".r1 {{{expected_monokai_rev}}}" in monokai_sheet
+    assert f".r2 {{{expected_monokai_yellow_rev}}}" in monokai_sheet
+
+    segments = console.render(sample, console.options)
+    jupyter_html = rich_jupyter._render_segments(segments)
+    assert f'<span style="{expected_default_rev}">中文选中项 🚀</span>' in jupyter_html
+    assert f'<span style="{expected_default_yellow_rev}">⚠️告警</span>' in jupyter_html

@@ -570,6 +570,16 @@ class Style:
         color = self.color
         bgcolor = self.bgcolor
         if self.reverse:
+            color = (
+                Color.from_triplet(theme.foreground_color)
+                if color is None or color.is_default
+                else color
+            )
+            bgcolor = (
+                Color.from_triplet(theme.background_color)
+                if bgcolor is None or bgcolor.is_default
+                else bgcolor
+            )
             color, bgcolor = bgcolor, color
         if self.dim:
             foreground_color = (
