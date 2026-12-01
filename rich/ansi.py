@@ -178,7 +178,11 @@ class AnsiDecoder:
                 for code in iter_codes:
                     if code == 0:
                         # reset
-                        self.style = _Style.null()
+                        self.style = (
+                            _Style(link=self.style._link)
+                            if self.style._link
+                            else _Style.null()
+                        )
                     elif code in SGR_STYLE_MAP:
                         # styles
                         self.style += _Style.parse(SGR_STYLE_MAP[code])

@@ -1,7 +1,10 @@
+import io
+
 import pytest
 
 from rich.ansi import AnsiDecoder
 from rich.color import Color
+from rich.console import Console
 from rich.control import Control
 from rich.style import Style
 from rich.text import Span, Text
@@ -203,3 +206,139 @@ def test_style_update_link_preserves_meta_attributes_and_bgcolor() -> None:
     assert bool(cleared_bg) is True
     assert cleared_bg._null is False
     assert str(cleared_bg) == "on blue"
+
+
+def test_from_ansi_sgr_reset_preserves_st_osc8_hyperlink() -> None:
+    text = Text.from_ansi(
+        "\x1b]8;;https://example.com/文档\x1b\\\x1b[1;34m中文报告\x1b[0m 🚀\x1b]8;;\x1b\\"
+    )
+    assert text.plain == "中文报告 🚀"
+    assert text.spans == [
+        Span(0, 4, Style.parse("bold color(4) link https://example.com/文档")),
+        Span(4, 6, Style(link="https://example.com/文档")),
+    ]
+    for span in text.spans:
+        assert isinstance(span.style, Style)
+        assert span.style.link == "https://example.com/文档"
+        assert span.style.link_id != ""
+
+
+def test_from_ansi_compound_sgr_reset_preserves_bel_osc8_hyperlink() -> None:
+    text = Text.from_ansi(
+        "\x1b]8;;file:///tmp/中文报告.txt\x07\x1b[1;34m中文报告\x1b[0;32m.txt\x1b[0m\x1b]8;;\x07"
+    )
+    assert text.plain == "中文报告.txt"
+    assert text.spans == [
+        Span(0, 4, Style.parse("bold color(4) link file:///tmp/中文报告.txt")),
+        Span(4, 8, Style.parse("color(2) link file:///tmp/中文报告.txt")),
+    ]
+    suffix_style = text.spans[1].style
+    assert isinstance(suffix_style, Style)
+    assert suffix_style.bold is None
+    assert suffix_style.color == Color.parse("color(2)")
+    assert suffix_style.link == "file:///tmp/中文报告.txt"
+
+
+def test_from_ansi_bare_sgr_reset_preserves_osc8_hyperlink() -> None:
+    text = Text.from_ansi(
+        "\x1b]8;;https://example.com/文档\x1b\\\x1b[31m标题\x1b[m 正文\x1b]8;;\x1b\\"
+    )
+    assert text.plain == "标题 正文"
+    assert text.spans == [
+        Span(0, 2, Style.parse("color(1) link https://example.com/文档")),
+        Span(2, 5, Style(link="https://example.com/文档")),
+    ]
+
+
+@pytest.mark.parametrize("terminator", ["\x1b\\", "\x07"])
+def test_from_ansi_osc8_close_after_sgr_reset_terminates_link(
+    terminator: str,
+) -> None:
+    decoder = AnsiDecoder()
+    line = decoder.decode_line(
+        f"\x1b]8;;https://example.com/文档{terminator}"
+        f"\x1b[1;34m中文\x1b[0m链接\x1b]8;;{terminator}普通文本"
+    )
+    assert line.plain == "中文链接普通文本"
+    assert line.spans == [
+        Span(0, 2, Style.parse("bold color(4) link https://example.com/文档")),
+        Span(2, 4, Style(link="https://example.com/文档")),
+    ]
+    assert decoder.style is Style.null()
+    assert line.get_style_at_offset(Console(), 4).link is None
+
+    compound = Text.from_ansi(
+        f"\x1b]8;;https://example.com/文档{terminator}"
+        f"\x1b[1;34mA\x1b[0;32mB\x1b]8;;{terminator}C\x1b[0mD"
+    )
+    assert compound.plain == "ABCD"
+    assert compound.spans == [
+        Span(0, 1, Style.parse("bold color(4) link https://example.com/文档")),
+        Span(1, 2, Style.parse("color(2) link https://example.com/文档")),
+        Span(2, 3, Style.parse("color(2)")),
+    ]
+    assert compound.get_style_at_offset(Console(), 2).link is None
+    assert compound.get_style_at_offset(Console(), 3) == Style.null()
+
+
+def test_ansi_decoder_multiline_osc8_hyperlink_survives_sgr_reset() -> None:
+    decoder = AnsiDecoder()
+    lines = list(
+        decoder.decode(
+            "\x1b]8;;https://example.com/文档\x1b\\\x1b[1;34m第一行\x1b[0m续\n"
+            "第二行🚀\x1b]8;;\x1b\\结束"
+        )
+    )
+    assert lines == [
+        Text(
+            "第一行续",
+            spans=[
+                Span(0, 3, Style.parse("bold color(4) link https://example.com/文档")),
+                Span(3, 4, Style(link="https://example.com/文档")),
+            ],
+        ),
+        Text(
+            "第二行🚀结束",
+            spans=[Span(0, 4, Style(link="https://example.com/文档"))],
+        ),
+    ]
+    assert decoder.style is Style.null()
+
+
+def test_ansi_decoder_sgr_reset_without_osc8_returns_null_style() -> None:
+    decoder = AnsiDecoder()
+    line1 = decoder.decode_line("\x1b[1;31m红字\x1b[0m普通")
+    assert decoder.style is Style.null()
+    assert line1.plain == "红字普通"
+    assert line1.spans == [Span(0, 2, Style.parse("bold color(1)"))]
+
+    line2 = decoder.decode_line("\x1b[32m绿字\x1b[m普通")
+    assert decoder.style is Style.null()
+    assert line2.plain == "绿字普通"
+    assert line2.spans == [Span(0, 2, Style.parse("color(2)"))]
+
+
+def test_from_ansi_sgr_reset_inside_osc8_renders_valid_console_and_html() -> None:
+    text = Text.from_ansi(
+        "\x1b]8;;https://example.com/文档\x1b\\\x1b[1;34m中文报告\x1b[0m 🚀\x1b]8;;\x1b\\"
+    )
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        record=True,
+    )
+    console.print(text, end="")
+    rendered = buf.getvalue()
+    assert rendered.count(";https://example.com/文档\x1b\\") == 2
+    assert rendered.count("\x1b]8;;\x1b\\") == 2
+
+    roundtripped = Text.from_ansi(rendered)
+    assert roundtripped.plain == "中文报告 🚀"
+    assert roundtripped.spans == text.spans
+
+    html = console.export_html()
+    assert 'href="https://example.com/文档">中文报告</a>' in html
+    assert 'href="https://example.com/文档"> 🚀</a>' in html
