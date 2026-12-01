@@ -344,7 +344,18 @@ class Segment(NamedTuple):
         Returns:
             list[Segment]: A line of segments with the desired length.
         """
-        line_length = sum(segment.cell_length for segment in line)
+        _cell_len = cell_len
+        unicode_version: str | None = None
+        line_length = 0
+        for text, _style, control in line:
+            if control is None:
+                if text.isascii() and text.isprintable():
+                    line_length += len(text)
+                else:
+                    if unicode_version is None:
+                        unicode_version = _resolve_version("auto")
+                    line_length += _cell_len(text, unicode_version)
+
         new_line: list[Segment]
 
         if line_length < length:
@@ -357,15 +368,41 @@ class Segment(NamedTuple):
             append = new_line.append
             line_length = 0
             for segment in line:
-                segment_length = segment.cell_length
-                if line_length + segment_length < length or segment.control is not None:
+                text, segment_style, control = segment
+                if control is not None:
                     append(segment)
-                    line_length += segment_length
+                    continue
+                if text.isascii() and text.isprintable():
+                    segment_length = len(text)
+                    if line_length + segment_length < length:
+                        append(segment)
+                        line_length += segment_length
+                    else:
+                        remaining = length - line_length
+                        append(
+                            cls(
+                                text[:remaining] if remaining > 0 else "",
+                                segment_style,
+                            )
+                        )
+                        break
                 else:
-                    text, segment_style, _ = segment
-                    text = set_cell_size(text, length - line_length)
-                    append(cls(text, segment_style))
-                    break
+                    if unicode_version is None:
+                        unicode_version = _resolve_version("auto")
+                    segment_length = _cell_len(text, unicode_version)
+                    if line_length + segment_length < length:
+                        append(segment)
+                        line_length += segment_length
+                    else:
+                        append(
+                            cls(
+                                set_cell_size(
+                                    text, length - line_length, unicode_version
+                                ),
+                                segment_style,
+                            )
+                        )
+                        break
         else:
             new_line = line[:]
         return new_line

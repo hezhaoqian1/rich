@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import time
 from typing import Literal
 
@@ -25,6 +26,8 @@ from rich.progress import (
     TimeElapsedColumn,
     TimeRemainingColumn,
 )
+from rich.segment import ControlType, Segment
+from rich.style import Style
 from rich.syntax import Syntax
 from rich.table import Column, Table
 from rich.text import Text
@@ -2099,3 +2102,277 @@ def test_opening_straight_quote_after_ascii_punctuation_before_cjk(
         line.plain
         for line in Text('状态 = "正常"和"异常"').wrap(console, 13, overflow=overflow)
     ] == ['状态 = "正常"', '和"异常"']
+
+
+@pytest.mark.parametrize("unicode_version", ["4.1.0", "8.0.0", "17.0.0"])
+def test_divide_line_trailing_whitespace_equivalence_across_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Trailing whitespace widths match full-word cell_len across Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+
+    tokens = [
+        "中文 ",
+        "中文  ",
+        "中文\u3000",
+        "中文\t",
+        "abc\t",
+        "abc  ",
+        "❤\u200d ",
+        "❤\u200d\u3000",
+        "ℹ\ufe0f ",
+        "ℹ\ufe0f  ",
+        "ℹ\ufe0f\u3000",
+        "👍🏽 ",
+        "☝\U0001f3fd ",
+        "🇨🇳 ",
+        "状态=ℹ\ufe0f，正在重试 ",
+        "状态=ℹ\ufe0f，正在重试\u3000",
+        "状态=ℹ\ufe0f，正在重试\t",
+    ]
+    for token in tokens:
+        stripped = token.rstrip()
+        trailing = token[len(stripped) :]
+        assert cell_len(token) == cell_len(stripped) + cell_len(trailing)
+
+    # Tab has 0 cell width so next word still fits on the same line; fullwidth space has width 2.
+    assert divide_line("中文\t甲乙", 8, fold=True) == []
+    assert divide_line("中文\t甲乙", 8, fold=False) == []
+    assert divide_line("中文\u3000甲乙", 8, fold=True) == [3]
+    assert divide_line("中文\u3000甲乙", 8, fold=False) == [3]
+
+    # Single and double ASCII spaces, fullwidth space, ZWJ/VS16 + space wrap cleanly.
+    samples = [
+        "中文  下一段测试文本 ",
+        "中文\u3000下一段测试文本\u3000尾",
+        "abc\t中文测试很长的一句话\t结束",
+        "❤\u200d 中文测试很长的一句话 ℹ\ufe0f 结束",
+        "ℹ\ufe0f  状态=ℹ\ufe0f，正在重试  后续内容",
+        "prefix  中文测试很长的一句话   suffix",
+    ]
+    for sample in samples:
+        for width in (6, 8, 10, 14):
+            for fold in (False, True):
+                breaks = divide_line(sample, width, fold=fold)
+                _assert_strictly_monotonic(breaks, len(sample))
+                slices = _slice_by_breaks(sample, breaks)
+                assert "".join(slices) == sample
+                if fold:
+                    for part in slices:
+                        assert cell_len(part.rstrip()) <= width
+
+
+@pytest.mark.parametrize("unicode_version", ["4.1.0", "17.0.0"])
+def test_segment_adjust_line_length_ascii_and_wide_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Segment.adjust_line_length handles ASCII, mixed CJK/ZWJ/emoji, and controls across versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    bold = Style(bold=True)
+    red = Style(color="red")
+    pad_style = Style(bgcolor="blue")
+    ctrl_home = Segment("", None, [(ControlType.HOME,)])
+    ctrl_empty = Segment("ignored", None, ())
+
+    # Pure printable ASCII line (pad, exact, crop, crop to 0, with controls).
+    ascii_line = [
+        ctrl_home,
+        Segment("hello", bold),
+        ctrl_empty,
+        Segment(" world", red),
+    ]
+    assert Segment.adjust_line_length(ascii_line, 15, style=pad_style, pad=True) == [
+        *ascii_line,
+        Segment("    ", pad_style),
+    ]
+    assert (
+        Segment.adjust_line_length(ascii_line, 15, style=pad_style, pad=False)
+        == ascii_line
+    )
+    assert Segment.adjust_line_length(ascii_line, 11) == ascii_line
+    assert Segment.adjust_line_length(ascii_line, 8) == [
+        ctrl_home,
+        Segment("hello", bold),
+        ctrl_empty,
+        Segment(" wo", red),
+    ]
+    assert Segment.adjust_line_length(ascii_line, 0) == [
+        ctrl_home,
+        Segment("", bold),
+    ]
+
+    # Mixed ASCII + CJK + ZWJ + VS16 + skin-tone + regional indicator + control.
+    wide_line = [
+        ctrl_home,
+        Segment("ab", bold),
+        Segment("中文", red),
+        ctrl_empty,
+        Segment("❤\u200d🔥", bold),
+        Segment("🚀", red),
+        Segment("ℹ\ufe0f", bold),
+        Segment("☝\U0001f3fd", red),
+        Segment("🇨🇳", bold),
+        Segment("ok"),
+    ]
+    total = sum(seg.cell_length for seg in wide_line)
+    # Version-specific widths: 🚀 and ❤\u200d🔥 widen in Unicode 17.0.0 vs 4.1.0.
+    if unicode_version == "4.1.0":
+        assert cell_len("🚀") == 1
+        assert cell_len("❤\u200d🔥") == 1
+    else:
+        assert cell_len("🚀") == 2
+        assert cell_len("❤\u200d🔥") == 2
+
+    for target_length in range(0, total + 4):
+        for pad in (False, True):
+            adjusted = Segment.adjust_line_length(
+                wide_line, target_length, style=pad_style, pad=pad
+            )
+            adjusted_width = sum(seg.cell_length for seg in adjusted)
+            if target_length < total or pad:
+                assert adjusted_width == target_length
+            else:
+                assert adjusted_width == total
+            # Leading control segment is always preserved.
+            assert adjusted[0] == ctrl_home
+
+    # Cropping in the middle of a 2-cell CJK character replaces it with a space.
+    assert Segment.adjust_line_length(
+        [Segment("ab", bold), Segment("中文", red)], 3
+    ) == [
+        Segment("ab", bold),
+        Segment(" ", red),
+    ]
+    # Cropping a version-dependent emoji ("🚀") at width 1 behaves per UNICODE_VERSION.
+    rocket_crop = Segment.adjust_line_length([Segment("🚀", red), Segment("z")], 1)
+    if unicode_version == "4.1.0":
+        assert rocket_crop == [Segment("🚀", red)]
+    else:
+        assert rocket_crop == [Segment(" ", red)]
+
+
+@pytest.mark.parametrize("fold", [False, True])
+def test_unquoted_vs_quoted_cjk_word_wrapping_parity(fold: bool) -> None:
+    """Unquoted CJK fast path matches quoted CJK behavior and preserves cross-word quote state."""
+    console = _make_console(width=40)
+    overflow: Literal["fold", "ellipsis"] = "fold" if fold else "ellipsis"
+
+    # Unquoted CJK with smart quotes, brackets, ellipsis, and ASCII identifiers.
+    assert [
+        line.plain
+        for line in Text("调用OrderService(“中文说明”)结束").wrap(
+            console, 14, overflow=overflow
+        )
+    ] == ["调用", "OrderService", "(“中文说明”)结", "束"]
+    assert [
+        line.plain
+        for line in Text("节点“北京”OrderService超时").wrap(
+            console, 16, overflow=overflow
+        )
+    ] == ["节点“北京”", "OrderService超时"]
+
+    # Non-Hangul packing branch (remaining_space >= 4, word fits on next line):
+    # Han/Kana packs into remaining space, while pure Hangul moves intact to next line.
+    assert [
+        line.plain for line in Text("ab 中文测试").wrap(console, 8, overflow=overflow)
+    ] == ["ab 中文", "测试"]
+    assert [
+        line.plain
+        for line in Text("ab 한국어테스트").wrap(console, 14, overflow=overflow)
+    ] == ["ab ", "한국어테스트"]
+    assert [
+        line.plain
+        for line in Text("ab 한국어中文").wrap(console, 12, overflow=overflow)
+    ] == ["ab 한국어中", "文"]
+    assert [
+        line.plain
+        for line in Text("abcd 한국어中文").wrap(console, 10, overflow=overflow)
+    ] == ["abcd ", "한국어中文"]
+
+    # Open straight quote carried across an unquoted CJK word still closes properly on the later word.
+    assert [
+        line.plain
+        for line in Text('节点"北京 中间无引号测试 机房"OrderService').wrap(
+            console, 14, overflow=overflow
+        )
+    ] == ['节点"北京 中间', "无引号测试 机", '房"', "OrderService"]
+    assert [
+        line.plain
+        for line in Text("提示：'开端 毫无引号的一段长中文 结尾'结束").wrap(
+            console, 14, overflow=overflow
+        )
+    ] == ["提示：'开端 毫", "无引号的一段长", "中文 结尾'结束"]
+
+
+def test_lazy_single_unicode_version_resolution_in_wrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """divide_line does 0 UNICODE_VERSION lookups on ASCII and 1 on multi-word CJK/emoji."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    real_get = os.environ.get
+    lookups = 0
+
+    def counting_get(key: str, default: str | None = None) -> str | None:
+        nonlocal lookups
+        if key == "UNICODE_VERSION":
+            lookups += 1
+        return real_get(key, default)
+
+    monkeypatch.setattr(os.environ, "get", counting_get)
+
+    # Pure ASCII divide_line (fits, wraps, folds) performs 0 UNICODE_VERSION lookups.
+    lookups = 0
+    divide_line(
+        "the quick brown fox jumps over the lazy dog superlongasciiword", 12, fold=True
+    )
+    divide_line(
+        "the quick brown fox jumps over the lazy dog superlongasciiword", 12, fold=False
+    )
+    assert lookups == 0
+
+    # Multi-word CJK + emoji + ZWJ + quoted divide_line resolves UNICODE_VERSION exactly once.
+    lookups = 0
+    divide_line(
+        'Err: 状态=ℹ\ufe0f，正在重试 "北京 机房状态" 中文测试很长的一句话 ab 中文测试 🚀🔥',
+        12,
+        fold=True,
+    )
+    assert lookups == 1
+
+
+def test_lazy_single_unicode_version_resolution_in_adjust_line_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Segment.adjust_line_length does 0 lookups on ASCII and 1 per non-ASCII line."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    real_get = os.environ.get
+    lookups = 0
+
+    def counting_get(key: str, default: str | None = None) -> str | None:
+        nonlocal lookups
+        if key == "UNICODE_VERSION":
+            lookups += 1
+        return real_get(key, default)
+
+    monkeypatch.setattr(os.environ, "get", counting_get)
+
+    # Pure ASCII Segment.adjust_line_length (pad, exact, crop) performs 0 lookups.
+    ascii_line = [Segment("hello "), Segment("world "), Segment("rich")]
+    lookups = 0
+    Segment.adjust_line_length(ascii_line, 24, pad=True)
+    Segment.adjust_line_length(ascii_line, 16, pad=True)
+    Segment.adjust_line_length(ascii_line, 9, pad=True)
+    assert lookups == 0
+
+    # Multi-segment CJK/ZWJ/emoji Segment.adjust_line_length resolves once per call.
+    wide_line = [
+        Segment("中文"),
+        Segment("テスト"),
+        Segment("❤\u200d🔥"),
+        Segment("🚀"),
+        Segment("你好"),
+    ]
+    for target in (20, 14, 7):
+        lookups = 0
+        Segment.adjust_line_length(wide_line, target, pad=True)
+        assert lookups == 1

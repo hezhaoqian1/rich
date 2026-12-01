@@ -4,6 +4,7 @@ import re
 from typing import Callable, Iterable
 
 from ._loop import loop_last
+from ._unicode_data import _resolve_version
 from .cells import CellSpan, cell_len, chop_cells, split_graphemes
 
 re_word = re.compile(r"\s*\S+\s*")
@@ -48,9 +49,15 @@ def _is_breakable_span(
     character: str, span_width: int, is_cjk: Callable[[str], bool]
 ) -> bool:
     """Return True if a grapheme span can serve as a soft-wrap break boundary."""
+    if span_width >= 2:
+        if is_cjk is _is_cjk_char or character < "\u1100":
+            return True
+        if is_cjk is _is_cjk_non_hangul:
+            return not _is_hangul_char(character)
+        return not _is_hangul_char(character) or is_cjk(character)
     if character < "\u1100":
-        return span_width >= 2
-    return is_cjk(character) or (span_width >= 2 and not _is_hangul_char(character))
+        return False
+    return is_cjk(character)
 
 
 def _scan_quote_state(
@@ -59,6 +66,7 @@ def _scan_quote_state(
     scan_end: int,
     open_double: int,
     open_single: int,
+    unicode_version: str = "auto",
 ) -> tuple[int, int]:
     """Advance straight-quote open counts across ``text[scan_start:scan_end]``."""
     next_dq = text.find('"', scan_start, scan_end)
@@ -88,7 +96,7 @@ def _scan_quote_state(
                 if (look_ch >= " " and look_ch != "\x7f") or look_ch.isspace():
                     next_ch = look_ch
                     break
-            elif _cell_len(look_ch) > 0 or look_ch.isspace():
+            elif _cell_len(look_ch, unicode_version) > 0 or look_ch.isspace():
                 next_ch = look_ch
                 break
             look += 1
@@ -104,7 +112,7 @@ def _scan_quote_state(
                     ) or candidate.isspace():
                         is_apostrophe = candidate.isalnum()
                         break
-                elif _cell_len(candidate) > 0 or candidate.isspace():
+                elif _cell_len(candidate, unicode_version) > 0 or candidate.isspace():
                     break
                 prev_idx -= 1
 
@@ -131,6 +139,101 @@ def _scan_quote_state(
     return open_double, open_single
 
 
+def _segment_cjk_units_unquoted(
+    core: str,
+    spans: list[CellSpan],
+    is_cjk: Callable[[str], bool],
+) -> list[tuple[int, int, int, bool, int, int]]:
+    """Fast path for ``_segment_cjk_units`` when ``core`` contains no straight quotes."""
+    units: list[tuple[int, int, int, bool, int, int]] = []
+    append = units.append
+    no_break_before = _NO_BREAK_BEFORE
+    no_break_after = _NO_BREAK_AFTER
+    span_count = len(spans)
+    all_wide_breakable = is_cjk is _is_cjk_char
+    is_non_hangul = is_cjk is _is_cjk_non_hangul
+    is_hangul = _is_hangul_char
+
+    open_look_end = -1
+    open_look_breakable = False
+
+    u_start, u_end, u_width = spans[0]
+    prev_ch = core[u_start]
+    prev_w = u_width
+    prev_is_breakable = _is_breakable_span(prev_ch, u_width, is_cjk)
+    u_all_breakable = prev_w == 0 or prev_is_breakable
+    span_start = 0
+
+    for idx in range(1, span_count):
+        g_start, g_end, g_width = spans[idx]
+        curr_ch = core[g_start]
+        if g_width >= 2:
+            if all_wide_breakable or curr_ch < "\u1100":
+                curr_is_breakable = True
+            elif is_non_hangul:
+                curr_is_breakable = not is_hangul(curr_ch)
+            else:
+                curr_is_breakable = not is_hangul(curr_ch) or is_cjk(curr_ch)
+        elif curr_ch < "\u1100":
+            curr_is_breakable = False
+        else:
+            curr_is_breakable = is_cjk(curr_ch)
+
+        should_break = False
+        if prev_w > 0 and prev_ch not in no_break_after:
+            if (
+                prev_is_breakable or curr_is_breakable
+            ) and curr_ch not in no_break_before:
+                should_break = True
+            elif (
+                not prev_is_breakable
+                and not curr_is_breakable
+                and curr_ch in no_break_after
+            ):
+                if idx < open_look_end:
+                    should_break = open_look_breakable
+                else:
+                    look = idx + 1
+                    open_look_breakable = False
+                    while look < span_count:
+                        look_start, _look_end, look_w = spans[look]
+                        if look_w == 0:
+                            look += 1
+                            continue
+                        look_ch = core[look_start]
+                        if _is_breakable_span(look_ch, look_w, is_cjk):
+                            open_look_breakable = True
+                            break
+                        if look_ch in no_break_after:
+                            look += 1
+                            continue
+                        break
+                    open_look_end = look
+                    should_break = open_look_breakable
+
+        if should_break:
+            append((u_start, u_end, u_width, u_all_breakable, span_start, idx))
+            u_start = g_start
+            u_end = g_end
+            u_width = g_width
+            u_all_breakable = g_width == 0 or curr_is_breakable
+            span_start = idx
+        else:
+            if prev_is_breakable and curr_ch in no_break_before:
+                curr_is_breakable = True
+            u_end = g_end
+            u_width += g_width
+            if g_width > 0 and not curr_is_breakable:
+                u_all_breakable = False
+
+        prev_ch = curr_ch
+        prev_w = g_width
+        prev_is_breakable = curr_is_breakable
+
+    append((u_start, u_end, u_width, u_all_breakable, span_start, span_count))
+    return units
+
+
 def _segment_cjk_units(
     core: str,
     spans: list[CellSpan],
@@ -143,14 +246,24 @@ def _segment_cjk_units(
     Returns ``(units, open_double, open_single)`` where each unit is
     ``(start, end, cell_width, is_all_breakable, span_start, span_end)``.
     """
-    units: list[tuple[int, int, int, bool, int, int]] = []
     if not spans:
-        return units, open_double, open_single
+        return [], open_double, open_single
+    if '"' not in core and "'" not in core:
+        return (
+            _segment_cjk_units_unquoted(core, spans, is_cjk),
+            open_double,
+            open_single,
+        )
 
+    units: list[tuple[int, int, int, bool, int, int]] = []
+    append = units.append
     no_break_before = _NO_BREAK_BEFORE
     no_break_after = _NO_BREAK_AFTER
     straight_quotes = _STRAIGHT_QUOTES
     span_count = len(spans)
+    all_wide_breakable = is_cjk is _is_cjk_char
+    is_non_hangul = is_cjk is _is_cjk_non_hangul
+    is_hangul = _is_hangul_char
 
     closing_quote_end = -1
     fallback_closing_end = -1
@@ -244,11 +357,17 @@ def _segment_cjk_units(
     for idx in range(1, span_count):
         g_start, g_end, g_width = spans[idx]
         curr_ch = core[g_start]
-        curr_is_breakable = (
-            g_width >= 2
-            if curr_ch < "\u1100"
-            else _is_breakable_span(curr_ch, g_width, is_cjk)
-        )
+        if g_width >= 2:
+            if all_wide_breakable or curr_ch < "\u1100":
+                curr_is_breakable = True
+            elif is_non_hangul:
+                curr_is_breakable = not is_hangul(curr_ch)
+            else:
+                curr_is_breakable = not is_hangul(curr_ch) or is_cjk(curr_ch)
+        elif curr_ch < "\u1100":
+            curr_is_breakable = False
+        else:
+            curr_is_breakable = is_cjk(curr_ch)
 
         is_closing_quote = False
         if (
@@ -349,11 +468,7 @@ def _segment_cjk_units(
                                 look += 1
                                 continue
                             look_ch = core[look_start]
-                            if (
-                                look_w >= 2
-                                if look_ch < "\u1100"
-                                else _is_breakable_span(look_ch, look_w, is_cjk)
-                            ):
+                            if _is_breakable_span(look_ch, look_w, is_cjk):
                                 open_look_breakable = True
                                 break
                             if look_ch in no_break_after or look_ch in straight_quotes:
@@ -364,7 +479,7 @@ def _segment_cjk_units(
                         should_break = open_look_breakable
 
         if should_break:
-            units.append((u_start, u_end, u_width, u_all_breakable, span_start, idx))
+            append((u_start, u_end, u_width, u_all_breakable, span_start, idx))
             u_start = g_start
             u_end = g_end
             u_width = g_width
@@ -396,7 +511,7 @@ def _segment_cjk_units(
         if g_width > 0:
             prev_nz_ch = curr_ch
 
-    units.append((u_start, u_end, u_width, u_all_breakable, span_start, span_count))
+    append((u_start, u_end, u_width, u_all_breakable, span_start, span_count))
     return units, open_double, open_single
 
 
@@ -443,14 +558,19 @@ def _relaxed_cjk_pieces(
     return pieces
 
 
-def _is_opening_piece(core: str, start: int, end: int) -> bool:
+def _is_opening_piece(
+    core: str,
+    start: int,
+    end: int,
+    unicode_version: str = "auto",
+) -> bool:
     """Return True if a relaxed piece consists only of opening punctuation."""
     no_break_after = _NO_BREAK_AFTER
     if core[start] not in no_break_after:
         return False
     for idx in range(start + 1, end):
         character = core[idx]
-        if character not in no_break_after and cell_len(character) > 0:
+        if character not in no_break_after and cell_len(character, unicode_version) > 0:
             return False
     return True
 
@@ -461,6 +581,7 @@ def _should_flush_before_relaxed(
     relaxed: list[tuple[int, int]],
     cell_offset: int,
     width: int,
+    unicode_version: str = "auto",
 ) -> bool:
     """Return True if flushing before a relaxed unit is needed or keeps opening brackets attached."""
     piece_count = len(relaxed)
@@ -469,7 +590,7 @@ def _should_flush_before_relaxed(
     while open_count < piece_count:
         p_start, p_width = relaxed[open_count]
         p_end = relaxed[open_count + 1][0] if open_count + 1 < piece_count else u_end
-        if _is_opening_piece(core, p_start, p_end):
+        if _is_opening_piece(core, p_start, p_end, unicode_version):
             opening_width += p_width
             open_count += 1
         else:
@@ -484,10 +605,9 @@ def _should_flush_before_relaxed(
 
 
 def _pack_cjk_word(
-    word: str,
     stripped_word: str,
     core: str,
-    word_length: int,
+    trailing_width: int,
     start: int,
     width: int,
     fold: bool,
@@ -496,6 +616,7 @@ def _pack_cjk_word(
     is_cjk: Callable[[str], bool] = _is_cjk_char,
     open_double: int = 0,
     open_single: int = 0,
+    unicode_version: str = "auto",
 ) -> tuple[int, int, int]:
     """Pack a CJK/mixed word into lines, returning ``(cell_offset, open_double, open_single)``."""
     _cell_len = cell_len
@@ -510,13 +631,19 @@ def _pack_cjk_word(
     ws_offset = start
     if leading_len:
         leading_ws = stripped_word[:leading_len]
-        leading_ws_width = _cell_len(leading_ws)
+        leading_ws_width = (
+            leading_len
+            if leading_ws.isascii() and leading_ws.isprintable()
+            else _cell_len(leading_ws, unicode_version)
+        )
         if leading_ws_width <= width:
             cell_offset += leading_ws_width
         elif fold:
-            for last, chunk in loop_last(chop_cells(leading_ws, width=width)):
+            for last, chunk in loop_last(
+                chop_cells(leading_ws, width, unicode_version)
+            ):
                 if last:
-                    cell_offset = _cell_len(chunk)
+                    cell_offset = _cell_len(chunk, unicode_version)
                 else:
                     ws_offset += len(chunk)
                     emit_break(ws_offset)
@@ -524,7 +651,7 @@ def _pack_cjk_word(
             cell_offset += leading_ws_width
 
     base_offset = start + leading_len
-    spans, _ = split_graphemes(core)
+    spans, _ = split_graphemes(core, unicode_version)
     units, open_double, open_single = _segment_cjk_units(
         core,
         spans,
@@ -543,11 +670,12 @@ def _pack_cjk_word(
                 for last, chunk in loop_last(
                     chop_cells(
                         stripped_word[ws_offset - start : leading_len + u_end],
-                        width=width,
+                        width,
+                        unicode_version,
                     )
                 ):
                     if last:
-                        cell_offset = _cell_len(chunk)
+                        cell_offset = _cell_len(chunk, unicode_version)
                     else:
                         chunk_offset += len(chunk)
                         emit_break(chunk_offset)
@@ -574,10 +702,10 @@ def _pack_cjk_word(
                     cell_offset = 0
                 chunk_offset = abs_start
                 for last, chunk in loop_last(
-                    chop_cells(core[u_start:u_end], width=width)
+                    chop_cells(core[u_start:u_end], width, unicode_version)
                 ):
                     if last:
-                        cell_offset = _cell_len(chunk)
+                        cell_offset = _cell_len(chunk, unicode_version)
                     else:
                         chunk_offset += len(chunk)
                         emit_break(chunk_offset)
@@ -587,7 +715,7 @@ def _pack_cjk_word(
                 )
                 if relaxed is not None:
                     if cell_offset > 0 and _should_flush_before_relaxed(
-                        core, u_end, relaxed, cell_offset, width
+                        core, u_end, relaxed, cell_offset, width, unicode_version
                     ):
                         emit_break(abs_start)
                         cell_offset = 0
@@ -603,8 +731,7 @@ def _pack_cjk_word(
                     cell_offset = u_width
         has_content = True
 
-    trailing_ws_width = _cell_len(word) - word_length
-    return cell_offset + trailing_ws_width, open_double, open_single
+    return cell_offset + trailing_width, open_double, open_single
 
 
 def words(text: str) -> Iterable[tuple[int, int, str]]:
@@ -640,25 +767,52 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
     append = break_positions.append
     cell_offset = 0
     _cell_len = cell_len
+    unicode_version: str | None = None
     quote_scan_pos = 0
     open_double = 0
     open_single = 0
 
     for start, _end, word in words(text):
         stripped_word = word.rstrip()
-        word_length = _cell_len(stripped_word)
+        word_is_ascii = word.isascii()
+        if word_is_ascii and word.isprintable():
+            word_length = len(stripped_word)
+            trailing_width = len(word) - word_length
+            version = "auto"
+        else:
+            if unicode_version is None:
+                unicode_version = _resolve_version("auto")
+            version = unicode_version
+            word_length = (
+                len(stripped_word)
+                if stripped_word.isascii() and stripped_word.isprintable()
+                else _cell_len(stripped_word, version)
+            )
+            trailing_len = len(word) - len(stripped_word)
+            if not trailing_len:
+                trailing_width = 0
+            elif trailing_len == 1 and word[-1] == " ":
+                trailing_width = 1
+            else:
+                trailing = word[len(stripped_word) :]
+                trailing_width = (
+                    trailing_len
+                    if trailing.isascii() and trailing.isprintable()
+                    else _cell_len(trailing, version)
+                )
+        word_full_length = word_length + trailing_width
         remaining_space = width - cell_offset
         word_fits_remaining_space = remaining_space >= word_length
 
         if word_fits_remaining_space:
             # Simplest case - the word fits within the remaining width for this line.
-            cell_offset += _cell_len(word)
+            cell_offset += word_full_length
         else:
             # Not enough space remaining for this word on the current line.
             if word_length > width:
                 # The word doesn't fit on any line, so we can't simply
                 # place it on the next line...
-                if width >= 2 and not word.isascii():
+                if width >= 2 and not word_is_ascii:
                     core = stripped_word.lstrip()
                     if not core.isascii() and any(map(_is_cjk_char, core)):
                         if quote_scan_pos < start:
@@ -668,12 +822,12 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
                                 start,
                                 open_double,
                                 open_single,
+                                version,
                             )
                         cell_offset, open_double, open_single = _pack_cjk_word(
-                            word,
                             stripped_word,
                             core,
-                            word_length,
+                            trailing_width,
                             start,
                             width,
                             fold,
@@ -681,29 +835,33 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
                             break_positions,
                             open_double=open_double,
                             open_single=open_single,
+                            unicode_version=version,
                         )
                         quote_scan_pos = _end
                         continue
                 if fold:
                     # Fold the word across multiple lines.
-                    folded_word = chop_cells(stripped_word, width=width)
-                    trailing_whitespace = _cell_len(word) - word_length
+                    folded_word = chop_cells(stripped_word, width, version)
                     for last, line in loop_last(folded_word):
                         if start:
                             append(start)
                         if last:
-                            cell_offset = _cell_len(line) + trailing_whitespace
+                            cell_offset = (
+                                len(line)
+                                if word_is_ascii and word.isprintable()
+                                else _cell_len(line, version)
+                            ) + trailing_width
                         else:
                             start += len(line)
                 else:
                     # Folding isn't allowed, so crop the word.
                     if start:
                         append(start)
-                    cell_offset = _cell_len(word)
+                    cell_offset = word_full_length
             elif cell_offset and start:
                 # The word doesn't fit within the remaining space on the current
                 # line, but it *can* fit on to the next (empty) line.
-                if width >= 2 and remaining_space >= 4 and not word.isascii():
+                if width >= 2 and remaining_space >= 4 and not word_is_ascii:
                     core = stripped_word.lstrip()
                     if not core.isascii() and any(map(_is_cjk_non_hangul, core)):
                         if quote_scan_pos < start:
@@ -713,12 +871,12 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
                                 start,
                                 open_double,
                                 open_single,
+                                version,
                             )
                         cell_offset, open_double, open_single = _pack_cjk_word(
-                            word,
                             stripped_word,
                             core,
-                            word_length,
+                            trailing_width,
                             start,
                             width,
                             fold,
@@ -727,11 +885,12 @@ def divide_line(text: str, width: int, fold: bool = True) -> list[int]:
                             is_cjk=_is_cjk_non_hangul,
                             open_double=open_double,
                             open_single=open_single,
+                            unicode_version=version,
                         )
                         quote_scan_pos = _end
                         continue
                 append(start)
-                cell_offset = _cell_len(word)
+                cell_offset = word_full_length
 
     return break_positions
 
