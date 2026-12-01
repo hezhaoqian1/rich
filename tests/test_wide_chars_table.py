@@ -5,11 +5,14 @@ from __future__ import annotations
 import io
 import random
 import re
+import sys
 from collections.abc import Callable, Iterable
+from types import FrameType, FunctionType, MethodType
 
 import pytest
 
 from rich import box
+from rich._unicode_data._versions import VERSIONS
 from rich.align import Align, VerticalAlignMethod
 from rich.cells import cell_len, split_graphemes
 from rich.columns import Columns
@@ -2573,3 +2576,232 @@ def test_ratio_column_min_width_ultra_narrow_table_never_crashes(
     lines = _render_lines(table, console_width)
     assert lines
     assert all(cell_len(ln) <= console_width for ln in lines)
+
+
+# ---------------------------------------------------------------------------
+# Non-ASCII Table._measure_column fast-path activation & differential tests
+# ---------------------------------------------------------------------------
+
+
+class _ForcedSlowTableConsole(Console):
+    """Exact Console subclass that disables ``type(console) is Console`` fast paths."""
+
+
+def _make_table_console(
+    width: int, *, markup: bool = True, emoji: bool = True
+) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=width,
+        height=60,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=markup,
+        emoji=emoji,
+        highlight=False,
+        _environ={},
+    )
+
+
+def _make_slow_table_console(
+    width: int, *, markup: bool = True, emoji: bool = True
+) -> _ForcedSlowTableConsole:
+    return _ForcedSlowTableConsole(
+        file=io.StringIO(),
+        width=width,
+        height=60,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=markup,
+        emoji=emoji,
+        highlight=False,
+        _environ={},
+    )
+
+
+_MEASURE_EDGE_SAMPLES: tuple[str, ...] = (
+    "",
+    "   ",
+    "中文",
+    "中文 世界",
+    "中文\u3000世界",
+    "  中文  ",
+    "\u3000\u3000",
+    "\u200b",
+    "\u200b \u200b",
+    "\u200b\x00",
+    " \u200d🚀",
+    " \u200d🚀 ",
+    "\u200d🚀",
+    "\u200b\u200d🚀",
+    "👨‍👩‍👧‍👦  ",
+    "👍🏽",
+    "🇨🇳",
+    "1\ufe0f\u20e3",
+    "cafe\u0301",
+    "中文\n世界",
+    "中文\t世界",
+    "中文\r世界",
+    "中文\x07世界",
+    "中文\x08世界",
+    "中文\x0b世界",
+    "中文\x0c世界",
+    "中文\x1c世界",
+    "中文\x1d世界",
+    "中文\x1e世界",
+    "中文\x1f世界",
+    "中文\x85世界",
+    "中文\u2028世界",
+    "中文\u2029世界",
+    "中文\x1b[31m",
+    "a:b",
+    "中文:测试",
+    "a:b:c",
+    "中文:smile:",
+    "[bold]中[/]",
+)
+
+
+def test_table_measure_column_non_ascii_fast_path_skips_measurement_get() -> None:
+    """Table._measure_column measures plain non-ASCII strings without calling Measurement.get."""
+    bound_get = Measurement.get
+    assert isinstance(bound_get, MethodType)
+    assert isinstance(bound_get.__func__, FunctionType)
+    measurement_get_code = bound_get.__func__.__code__
+    console = _make_table_console(width=80, markup=True, emoji=True)
+
+    table = Table(box=box.SQUARE, padding=(0, 1))
+    table.add_column("中文列")
+    table.add_column("状态 🚀")
+    plain_non_ascii = (
+        ("简体中文测试", "東京 🇯🇵"),
+        ("中文\u3000间距", "👨‍👩‍👧‍👦"),
+        ("cafe\u0301 咖啡", "👍🏽 正常"),
+        ("中文:状态", "1\ufe0f\u20e3 🇨🇳"),
+        ("\u200b", " \u200d🚀"),
+    )
+    for col_a, col_b in plain_non_ascii:
+        table.add_row(col_a, col_b)
+
+    get_calls = 0
+
+    def _profiler(frame: FrameType, event: str, arg: object) -> None:
+        nonlocal get_calls
+        if event == "call" and frame.f_code is measurement_get_code:
+            get_calls += 1
+
+    sys.setprofile(_profiler)
+    try:
+        for col in table.columns:
+            table._measure_column(console, console.options, col)
+    finally:
+        sys.setprofile(None)
+
+    assert get_calls == 0
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_table_measure_column_non_ascii_differential_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Table._measure_column fast path matches forced slow path across all 21 Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    fast = _make_table_console(width=40, markup=True, emoji=True)
+    slow = _make_slow_table_console(width=40, markup=True, emoji=True)
+
+    for padding in ((0, 0), (0, 1)):
+        for max_width in (0, 1, 4, 20):
+            opts = fast.options.update_width(max_width)
+            for sample in _MEASURE_EDGE_SAMPLES:
+                table = Table(box=box.SQUARE, padding=padding, show_header=False)
+                table.add_column("H")
+                table.add_row(sample)
+                col = table.columns[0]
+                fast_m = table._measure_column(fast, opts, col)
+                slow_m = table._measure_column(slow, opts, col)
+                assert fast_m == slow_m, (
+                    f"measure mismatch v={unicode_version} pad={padding} "
+                    f"max_w={max_width} s={sample!r}: {fast_m} != {slow_m}"
+                )
+
+
+def test_table_measure_column_non_ascii_clamps_and_options_differential() -> None:
+    """Table._measure_column matches slow path across column clamps, header/footer, markup, and emoji flags."""
+    for markup in (False, True):
+        for emoji in (False, True):
+            fast = _make_table_console(width=30, markup=markup, emoji=emoji)
+            slow = _make_slow_table_console(width=30, markup=markup, emoji=emoji)
+            for min_w, max_w in ((None, None), (2, None), (None, 6), (4, 8), (10, 4)):
+                table = Table(
+                    box=box.SQUARE,
+                    padding=(0, 1),
+                    show_header=True,
+                    show_footer=True,
+                )
+                table.add_column(
+                    "标题 🚀",
+                    footer="尾注:ok",
+                    min_width=min_w,
+                    max_width=max_w,
+                )
+                for sample in _MEASURE_EDGE_SAMPLES:
+                    table.add_row(sample)
+                col = table.columns[0]
+                for avail in (0, 2, 5, 12, 30):
+                    opts = fast.options.update_width(avail)
+                    assert table._measure_column(
+                        fast, opts, col
+                    ) == table._measure_column(slow, opts, col)
+
+
+@pytest.mark.parametrize("justify", ["left", "center", "right", "full"])
+@pytest.mark.parametrize("overflow", ["fold", "crop", "ellipsis"])
+@pytest.mark.parametrize("no_wrap", [False, True])
+def test_table_end_to_end_cjk_emoji_fast_vs_slow_console_identical(
+    justify: JustifyMethod, overflow: OverflowMethod, no_wrap: bool
+) -> None:
+    """Full Table rendering with CJK/emoji/ZWJ/control/markup cells is byte-identical on fast vs slow Console."""
+    table = Table(title="混合表格 🚀", box=box.ROUNDED, padding=(0, 1))
+    table.add_column("编号", justify="right", style="cyan", no_wrap=True)
+    table.add_column("内容", justify=justify, overflow=overflow, no_wrap=no_wrap)
+    table.add_column("备注", justify="center", style="magenta", overflow=overflow)
+
+    for idx, sample in enumerate(_MEASURE_EDGE_SAMPLES):
+        table.add_row(
+            f"#{idx:02d}",
+            sample,
+            _MEASURE_EDGE_SAMPLES[(idx * 5 + 3) % len(_MEASURE_EDGE_SAMPLES)],
+        )
+
+    for width in (24, 60):
+        fast_buf = io.StringIO()
+        slow_buf = io.StringIO()
+        fast_con = Console(
+            file=fast_buf,
+            width=width,
+            height=120,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=True,
+            emoji=True,
+            highlight=False,
+            _environ={},
+        )
+        slow_con = _ForcedSlowTableConsole(
+            file=slow_buf,
+            width=width,
+            height=120,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=True,
+            emoji=True,
+            highlight=False,
+            _environ={},
+        )
+        fast_con.print(table)
+        slow_con.print(table)
+        assert fast_buf.getvalue() == slow_buf.getvalue()

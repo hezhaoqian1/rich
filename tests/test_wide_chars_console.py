@@ -270,14 +270,14 @@ def test_render_and_render_lines_match_render_str_for_colons_markup_and_highligh
 
 
 def test_console_fast_path_rejects_ansi_escape_sequences() -> None:
-    """Console ASCII fast path strictly rejects ANSI escape sequences and preserves cell padding."""
+    """Console plain-line fast path strictly rejects ANSI escape sequences and preserves cell padding."""
     console = _make_console(width=20, highlight=False, markup=False)
     sample = "\x1b[31mhi\x1b[0m"
     opts = console.options.update(
         width=20, height=None, justify="left", overflow="fold"
     )
 
-    assert console._try_render_ascii_line(sample, opts) is None
+    assert console._try_render_plain_line(sample, opts) is None
     rendered_text = console.render_str(sample, markup=False, highlight=False)
     assert list(console.render(sample, opts)) == list(
         console.render(rendered_text, opts)
@@ -288,14 +288,14 @@ def test_console_fast_path_rejects_ansi_escape_sequences() -> None:
 
 
 def test_console_fast_path_rejects_tab_characters() -> None:
-    """Console ASCII fast path strictly rejects tab characters so tabs expand to tab stops."""
+    """Console plain-line fast path strictly rejects tab characters so tabs expand to tab stops."""
     console = _make_console(width=12, highlight=False)
     sample = "a\tb"
     opts = console.options.update(
         width=12, height=None, justify="left", overflow="fold"
     )
 
-    assert console._try_render_ascii_line(sample, opts) is None
+    assert console._try_render_plain_line(sample, opts) is None
     rendered_text = console.render_str(sample, highlight=False)
     assert list(console.render(sample, opts)) == list(
         console.render(rendered_text, opts)
@@ -308,24 +308,28 @@ def test_console_fast_path_rejects_tab_characters() -> None:
 
 
 @pytest.mark.parametrize(
-    "sample,expected_cell_len",
+    "sample,expected_cell_len,expect_fast_path",
     [
-        ("a\u200bb", 2),  # ZWSP
-        ("a\u200db", 1),  # ZWJ
-        ("e\u0301", 1),  # combining acute
-        ("a\x00b", 2),  # NUL
+        ("a\u200bb", 2, True),  # ZWSP (non-ASCII plain line)
+        ("a\u200db", 1, True),  # ZWJ (non-ASCII plain line)
+        ("e\u0301", 1, True),  # combining acute (non-ASCII plain line)
+        ("a\x00b", 2, False),  # NUL (non-printable ASCII rejected)
     ],
 )
-def test_console_fast_path_rejects_zero_width_and_combining_chars(
-    sample: str, expected_cell_len: int
+def test_console_fast_path_handles_zero_width_combining_and_nul_chars(
+    sample: str, expected_cell_len: int, expect_fast_path: bool
 ) -> None:
-    """Console ASCII fast path strictly rejects zero-width, combining, and NUL codepoints."""
+    """Console plain-line fast path pads zero-width/combining non-ASCII by cell_len and rejects NUL."""
     console = _make_console(width=10, highlight=False)
     opts = console.options.update(
         width=10, height=None, justify="left", overflow="fold"
     )
 
-    assert console._try_render_ascii_line(sample, opts) is None
+    expected_padded = sample + " " * (10 - expected_cell_len)
+    if expect_fast_path:
+        assert console._try_render_plain_line(sample, opts) == (expected_padded, 10)
+    else:
+        assert console._try_render_plain_line(sample, opts) is None
     rendered_text = console.render_str(sample, highlight=False)
     assert list(console.render(sample, opts)) == list(
         console.render(rendered_text, opts)
@@ -334,21 +338,24 @@ def test_console_fast_path_rejects_zero_width_and_combining_chars(
     assert lines == console.render_lines(rendered_text, opts, pad=True)
     joined = "".join(seg.text for seg in lines[0])
     assert cell_len(joined) == 10
-    assert joined == sample + " " * (10 - expected_cell_len)
+    assert joined == expected_padded
 
 
 def test_console_fast_path_rejects_markup_and_highlighted_strings() -> None:
-    """Console ASCII fast path rejects markup strings and highlight=True strings while accepting plain ASCII."""
+    """Console plain-line fast path rejects markup strings and highlight=True strings while accepting plain ASCII."""
     # Positive control confirming the fast-path gate is active for plain fitting ASCII
     plain_console = _make_console(width=10, highlight=False, markup=True)
     plain_opts = plain_console.options.update(
         width=10, height=None, justify="left", overflow="fold"
     )
-    assert plain_console._try_render_ascii_line("hello", plain_opts) == "hello     "
+    assert plain_console._try_render_plain_line("hello", plain_opts) == (
+        "hello     ",
+        10,
+    )
 
     # Markup string must be rejected by fast path and parsed into bold red style
     markup_sample = "[bold red]hello[/]"
-    assert plain_console._try_render_ascii_line(markup_sample, plain_opts) is None
+    assert plain_console._try_render_plain_line(markup_sample, plain_opts) is None
     expected_markup = plain_console.render_str(markup_sample, highlight=False)
     assert list(plain_console.render(markup_sample, plain_opts)) == list(
         plain_console.render(expected_markup, plain_opts)
@@ -366,7 +373,7 @@ def test_console_fast_path_rejects_markup_and_highlighted_strings() -> None:
         width=12, height=None, justify="left", overflow="fold", highlight=True
     )
     hl_sample = "value=42"
-    assert hl_console._try_render_ascii_line(hl_sample, hl_opts) is None
+    assert hl_console._try_render_plain_line(hl_sample, hl_opts) is None
     expected_hl = hl_console.render_str(hl_sample, markup=False, highlight=True)
     assert list(hl_console.render(hl_sample, hl_opts)) == list(
         hl_console.render(expected_hl, hl_opts)
@@ -387,14 +394,14 @@ def test_console_fast_path_rejects_markup_and_highlighted_strings() -> None:
 def test_console_fast_path_rejects_overflowing_strings(
     overflow: OverflowMethod, expected_lines: list[str]
 ) -> None:
-    """Console ASCII fast path strictly rejects strings with len(s) > max_width."""
+    """Console plain-line fast path strictly rejects strings with cell_len(s) > max_width."""
     console = _make_console(width=5, highlight=False)
     sample = "abcdefghij"
     opts = console.options.update(
         width=5, height=None, justify="left", overflow=overflow
     )
 
-    assert console._try_render_ascii_line(sample, opts) is None
+    assert console._try_render_plain_line(sample, opts) is None
     rendered_text = console.render_str(sample, highlight=False)
     assert list(console.render(sample, opts)) == list(
         console.render(rendered_text, opts)
@@ -925,7 +932,7 @@ def test_render_buffer_legacy_windows_meta_falsy_and_capture_edge_cases(
 
 
 # ---------------------------------------------------------------------------
-# Audit Bug #11: Console._try_render_ascii_line NullHighlighter / Console guards
+# Audit Bug #11: Console._try_render_plain_line NullHighlighter / Console guards
 # ---------------------------------------------------------------------------
 
 
@@ -957,8 +964,8 @@ def _stylize_bold_red(text: Text) -> None:
 
 
 def test_unmodified_null_highlighter_still_takes_ascii_fast_path() -> None:
-    """Unmodified NullHighlighter, highlighter=None, and highlight=False still use _try_render_ascii_line with 0 render_str calls."""
-    fast_path_code = Console._try_render_ascii_line.__code__
+    """Unmodified NullHighlighter, highlighter=None, and highlight=False still use _try_render_plain_line with 0 render_str calls."""
+    fast_path_code = Console._try_render_plain_line.__code__
     render_str_code = Console.render_str.__code__
 
     def _run_and_count(
@@ -988,7 +995,7 @@ def test_unmodified_null_highlighter_still_takes_ascii_fast_path() -> None:
     nh = NullHighlighter()
     con_nh = _make_hl_console(nh, width=20, highlight=True)
     opts_nh = con_nh.options.update(width=20, height=None, highlight=True)
-    assert con_nh._try_render_ascii_line("hello", opts_nh) == "hello"
+    assert con_nh._try_render_plain_line("hello", opts_nh) == ("hello", 5)
     fast_n, rstr_n, rendered, lines = _run_and_count(con_nh, opts_nh)
     assert fast_n == 2
     assert rstr_n == 0
@@ -1016,7 +1023,7 @@ def test_unmodified_null_highlighter_still_takes_ascii_fast_path() -> None:
 
     con_no_hl = _make_hl_console(_MutatingHighlighter(), width=20, highlight=False)
     opts_no_hl = con_no_hl.options.update(width=20, height=None, highlight=False)
-    assert con_no_hl._try_render_ascii_line("hello", opts_no_hl) == "hello"
+    assert con_no_hl._try_render_plain_line("hello", opts_no_hl) == ("hello", 5)
     fast_n, rstr_n, rendered, lines = _run_and_count(con_no_hl, opts_no_hl)
     assert fast_n == 2
     assert rstr_n == 0
@@ -1080,7 +1087,7 @@ def test_null_highlighter_subclasses_bypass_fast_path() -> None:
     for sub_hl, expected_render, expected_lines in cases:
         con = _make_hl_console(sub_hl, width=20, highlight=True)
         opts = con.options.update(width=20, height=None, highlight=True)
-        assert con._try_render_ascii_line("hi", opts) is None
+        assert con._try_render_plain_line("hi", opts) is None
         assert list(con.render("hi", opts)) == expected_render
         assert con.render_lines("hi", opts, pad=False) == expected_lines
 
@@ -1685,3 +1692,295 @@ def test_windows_mocked_merged_stderr_to_stdout_uses_actual_fd_handle(
     assert probed[-1] == -11
     Console(stderr=True, _environ={})
     assert probed[-1] == -12
+
+
+# ---------------------------------------------------------------------------
+# Non-ASCII plain-line fast-path activation & exhaustive differential tests
+# ---------------------------------------------------------------------------
+
+
+class _ForcedSlowConsole(Console):
+    """Exact Console subclass that bypasses ``type(self) is Console`` fast paths."""
+
+
+def _make_slow_console(
+    width: int = 12,
+    *,
+    highlight: bool = False,
+    markup: bool = True,
+    emoji: bool = True,
+) -> _ForcedSlowConsole:
+    return _ForcedSlowConsole(
+        file=io.StringIO(),
+        width=width,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=highlight,
+        markup=markup,
+        emoji=emoji,
+        _environ={},
+    )
+
+
+_PLAIN_LINE_EDGE_SAMPLES: tuple[str, ...] = (
+    "",
+    "   ",
+    "中文",
+    "中文  ",
+    "中文\u3000",
+    "\u3000\u3000",
+    "👨‍👩‍👧‍👦",
+    "👨‍👩‍👧‍👦  ",
+    "\u200d🚀",
+    "\u200b\u200d🚀",
+    "\u0301\u200d🚀",
+    "\x1b\u200d🚀",
+    "\u200b",
+    "\u2028",
+    "中文\u2028",
+    "中文\x85",
+    "\x1b[31mhi\x1b[0m",
+    "\x1b[31m中\x1b[0m",
+    "中文\x00",
+    "a\x00b",
+    "中文\x07",
+    "中文\x08",
+    "中文\t测试",
+    "中文\n测试",
+    "中文\x0b测试",
+    "中文\x0c测试",
+    "中文\r测试",
+    "中文\x1f测试",
+    "👍🏽",
+    "🇨🇳",
+    "1\ufe0f\u20e3",
+    "cafe\u0301",
+    "🚀\u200d",
+    "a:b",
+    "中文:测试",
+    "a:b:c",
+    "中文:smile:",
+    "[bold]中[/]",
+)
+
+
+def test_non_ascii_plain_line_fast_path_activates_without_render_str() -> None:
+    """Fitting non-ASCII plain lines use _try_render_plain_line with zero render_str calls."""
+    fast_path_code = Console._try_render_plain_line.__code__
+    render_str_code = Console.render_str.__code__
+    console = _make_console(width=12, highlight=False, markup=True, emoji=True)
+
+    fitting_samples = (
+        "中文",
+        "中文  ",
+        "中文\u3000",
+        "東京 🇯🇵",
+        "👨‍👩‍👧‍👦",
+        "👍🏽",
+        "🇨🇳",
+        "1\ufe0f\u20e3",
+        "cafe\u0301",
+        "\u200b",
+        "中文:测试",
+    )
+
+    for justify in ("default", "left", "center", "right", "full"):
+        opts = console.options.update(
+            width=12, height=None, justify=justify, overflow="fold"
+        )
+        for sample in fitting_samples:
+            assert console._try_render_plain_line(sample, opts) is not None
+            fast_calls = 0
+            render_str_calls = 0
+
+            def _profiler(frame: FrameType, event: str, arg: object) -> None:
+                nonlocal fast_calls, render_str_calls
+                if event == "call":
+                    code = frame.f_code
+                    if code is fast_path_code:
+                        fast_calls += 1
+                    elif code is render_str_code:
+                        render_str_calls += 1
+
+            sys.setprofile(_profiler)
+            try:
+                list(console.render(sample, opts))
+                console.render_lines(sample, opts, pad=True)
+            finally:
+                sys.setprofile(None)
+
+            assert fast_calls == 2
+            assert render_str_calls == 0
+
+
+def test_non_ascii_plain_line_fallback_guards_exact_behavior() -> None:
+    """Leading-ZWJ right/center, rstrip_end len>width trailing space, control chars, and overflow fall back safely."""
+    console = _make_console(width=10, highlight=False, markup=True, emoji=True)
+    slow = _make_slow_console(width=10, highlight=False, markup=True, emoji=True)
+
+    # 1. Leading ZWJ (or zero-width prefix + ZWJ) falls back on right/center, matches slow path
+    right_center: tuple[JustifyMethod, ...] = ("right", "center")
+    for sample in ("\u200d🚀", "\u200b\u200d🚀", "\u0301\u200d🚀", "\x1b\u200d🚀"):
+        for rc_justify in right_center:
+            opts = console.options.update(
+                width=6, height=None, justify=rc_justify, overflow="fold"
+            )
+            assert console._try_render_plain_line(sample, opts) is None
+            assert list(console.render(sample, opts)) == list(slow.render(sample, opts))
+            for pad in (False, True):
+                assert console.render_lines(sample, opts, pad=pad) == slow.render_lines(
+                    sample, opts, pad=pad
+                )
+
+    # 2. Text.rstrip_end(width) edge case: len("👨‍👩‍👧‍👦  ") == 9 > width=4, cell_len == 4
+    zwj_spaces = "👨‍👩‍👧‍👦  "
+    all_justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+    for justify in all_justifies:
+        opts_wrap = console.options.update(
+            width=4, height=None, justify=justify, overflow="fold", no_wrap=False
+        )
+        assert console._try_render_plain_line(zwj_spaces, opts_wrap) is None
+        assert list(console.render(zwj_spaces, opts_wrap)) == list(
+            slow.render(zwj_spaces, opts_wrap)
+        )
+        assert console.render_lines(
+            zwj_spaces, opts_wrap, pad=True
+        ) == slow.render_lines(zwj_spaces, opts_wrap, pad=True)
+
+        # With no_wrap=True or overflow="ignore", rstrip_end is skipped -> fast path activates
+        opts_nowrap = console.options.update(
+            width=4, height=None, justify=justify, overflow="fold", no_wrap=True
+        )
+        assert console._try_render_plain_line(zwj_spaces, opts_nowrap) is not None
+        assert list(console.render(zwj_spaces, opts_nowrap)) == list(
+            slow.render(zwj_spaces, opts_nowrap)
+        )
+        assert console.render_lines(
+            zwj_spaces, opts_nowrap, pad=True
+        ) == slow.render_lines(zwj_spaces, opts_nowrap, pad=True)
+
+        opts_ignore = console.options.update(
+            width=4, height=None, justify=justify, overflow="ignore", no_wrap=False
+        )
+        assert console._try_render_plain_line(zwj_spaces, opts_ignore) is not None
+        assert list(console.render(zwj_spaces, opts_ignore)) == list(
+            slow.render(zwj_spaces, opts_ignore)
+        )
+        assert console.render_lines(
+            zwj_spaces, opts_ignore, pad=True
+        ) == slow.render_lines(zwj_spaces, opts_ignore, pad=True)
+
+    # 3. Control chars [\x07-\x0d] and overflowing non-ASCII return None
+    opts6 = console.options.update(
+        width=6, height=None, justify="left", overflow="fold"
+    )
+    for ctrl in ("\x07", "\x08", "\t", "\n", "\x0b", "\x0c", "\r"):
+        assert console._try_render_plain_line(f"中{ctrl}文", opts6) is None
+    assert console._try_render_plain_line("中文测试", opts6) is None  # cell_len=8 > 6
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_non_ascii_plain_line_differential_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Fast path matches forced slow path identically across all 21 Unicode versions and justify/overflow/pad modes."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    fast = _make_console(width=12, highlight=False, markup=True, emoji=True)
+    slow = _make_slow_console(width=12, highlight=False, markup=True, emoji=True)
+
+    justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+    overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+
+    for width in (4, 8):
+        for justify in justifies:
+            for overflow in overflows:
+                opts = fast.options.update(
+                    width=width, height=None, justify=justify, overflow=overflow
+                )
+                for sample in _PLAIN_LINE_EDGE_SAMPLES:
+                    assert list(fast.render(sample, opts)) == list(
+                        slow.render(sample, opts)
+                    ), (
+                        f"render mismatch v={unicode_version} w={width} "
+                        f"j={justify} o={overflow} s={sample!r}"
+                    )
+                    for pad in (False, True):
+                        assert fast.render_lines(
+                            sample, opts, pad=pad, new_lines=False
+                        ) == slow.render_lines(
+                            sample, opts, pad=pad, new_lines=False
+                        ), (
+                            f"render_lines mismatch v={unicode_version} w={width} "
+                            f"j={justify} o={overflow} pad={pad} s={sample!r}"
+                        )
+
+
+@pytest.mark.parametrize(
+    "style",
+    [
+        None,
+        Style.null(),
+        Style(color="cyan", bold=True),
+        Style(color="cyan", link="https://example.com"),
+    ],
+)
+@pytest.mark.parametrize("pad", [False, True])
+@pytest.mark.parametrize("new_lines", [False, True])
+@pytest.mark.parametrize("no_wrap", [False, True])
+def test_non_ascii_plain_line_render_lines_style_pad_newlines_differential(
+    style: Style | None, pad: bool, new_lines: bool, no_wrap: bool
+) -> None:
+    """render_lines fast path matches forced slow path across styles, pad, new_lines, and no_wrap."""
+    fast = _make_console(width=10, highlight=False, markup=True, emoji=True)
+    slow = _make_slow_console(width=10, highlight=False, markup=True, emoji=True)
+
+    for justify in ("default", "left", "center", "right", "full"):
+        for overflow in ("fold", "ignore"):
+            opts = fast.options.update(
+                width=6,
+                height=None,
+                justify=justify,
+                overflow=overflow,
+                no_wrap=no_wrap,
+            )
+            for sample in _PLAIN_LINE_EDGE_SAMPLES:
+                fast_lines = fast.render_lines(
+                    sample, opts, style=style, pad=pad, new_lines=new_lines
+                )
+                slow_lines = slow.render_lines(
+                    sample, opts, style=style, pad=pad, new_lines=new_lines
+                )
+                if style is not None and style.link:
+                    # Linked styles allocate distinct per-call _link_id; compare text & link URL
+                    assert [
+                        [
+                            (seg.text, seg.style.link if seg.style else None)
+                            for seg in ln
+                        ]
+                        for ln in fast_lines
+                    ] == [
+                        [
+                            (seg.text, seg.style.link if seg.style else None)
+                            for seg in ln
+                        ]
+                        for ln in slow_lines
+                    ]
+                else:
+                    assert fast_lines == slow_lines
+                    for f_line, s_line in zip(fast_lines, slow_lines):
+                        for f_seg, s_seg in zip(f_line, s_line):
+                            assert (f_seg.style is None) == (s_seg.style is None)

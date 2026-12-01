@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import threading
 from abc import ABC, abstractmethod
@@ -32,7 +33,9 @@ from ._emoji_replace import _emoji_replace
 from ._export_format import CONSOLE_HTML_FORMAT, CONSOLE_SVG_FORMAT
 from ._fileno import get_fileno
 from ._log_render import FormatTimeCallable, LogRender
+from ._unicode_data import _resolve_version as _resolve_unicode_version
 from .align import Align, AlignMethod
+from .cells import cell_len, get_character_cell_size
 from .color import ColorSystem, blend_rgb
 from .control import Control
 from .emoji import EmojiVariant
@@ -92,6 +95,8 @@ _TERM_COLORS = {
     "256color": ColorSystem.EIGHT_BIT,
     "16color": ColorSystem.STANDARD,
 }
+
+_PLAIN_LINE_EXCLUDE_RE = re.compile(r"[\x07-\x0d]")
 
 
 class ConsoleDimensions(NamedTuple):
@@ -1326,10 +1331,10 @@ class Console:
         measurement = Measurement.get(self, options or self.options, renderable)
         return measurement
 
-    def _try_render_ascii_line(
+    def _try_render_plain_line(
         self, renderable: str, options: ConsoleOptions
-    ) -> str | None:
-        """Render a single-line fitting printable ASCII string without Text allocation."""
+    ) -> tuple[str, int] | None:
+        """Render a single-line fitting plain string without Text allocation."""
         width = options.max_width
         if (
             width >= 1
@@ -1346,25 +1351,76 @@ class Console:
                 or "[" not in renderable
             )
             and (not self._emoji or ":" not in renderable or renderable.count(":") < 2)
-            and len(renderable) <= width
-            and renderable.isascii()
-            and renderable.isprintable()
         ):
+            if renderable.isascii():
+                if len(renderable) > width or not renderable.isprintable():
+                    return None
+                overflow = options.overflow or "fold"
+                justify = options.justify or "default"
+                if overflow == "ignore" or justify == "default" or justify == "full":
+                    return renderable, len(renderable)
+                if justify == "left":
+                    return renderable + " " * (width - len(renderable)), width
+                if justify == "right":
+                    stripped = renderable.rstrip()
+                    return " " * (width - len(stripped)) + stripped, width
+                if justify == "center":
+                    stripped = renderable.rstrip()
+                    excess = width - len(stripped)
+                    left = excess // 2
+                    return " " * left + stripped + " " * (excess - left), width
+                return renderable, len(renderable)
+
+            if _PLAIN_LINE_EXCLUDE_RE.search(renderable) is not None:
+                return None
+            unicode_version = _resolve_unicode_version("auto")
+            s_width = cell_len(renderable, unicode_version)
+            if s_width > width:
+                return None
             overflow = options.overflow or "fold"
+            if not (
+                options.no_wrap
+                or overflow == "ignore"
+                or len(renderable) <= width
+                or not renderable[-1].isspace()
+            ):
+                return None
             justify = options.justify or "default"
             if overflow == "ignore" or justify == "default" or justify == "full":
-                return renderable
+                return renderable, s_width
             if justify == "left":
-                return renderable + " " * (width - len(renderable))
+                return renderable + " " * (width - s_width), width
             if justify == "right":
                 stripped = renderable.rstrip()
-                return " " * (width - len(stripped)) + stripped
+                stripped_width = (
+                    s_width
+                    if len(stripped) == len(renderable)
+                    else cell_len(stripped, unicode_version)
+                )
+                if (
+                    stripped
+                    and "\u200d" in stripped
+                    and get_character_cell_size(stripped[0], unicode_version) == 0
+                ):
+                    return None
+                return " " * (width - stripped_width) + stripped, width
             if justify == "center":
                 stripped = renderable.rstrip()
-                excess = width - len(stripped)
+                stripped_width = (
+                    s_width
+                    if len(stripped) == len(renderable)
+                    else cell_len(stripped, unicode_version)
+                )
+                if (
+                    stripped
+                    and "\u200d" in stripped
+                    and get_character_cell_size(stripped[0], unicode_version) == 0
+                ):
+                    return None
+                excess = width - stripped_width
                 left = excess // 2
-                return " " * left + stripped + " " * (excess - left)
-            return renderable
+                return " " * left + stripped + " " * (excess - left), width
+            return renderable, s_width
         return None
 
     def render(
@@ -1390,9 +1446,10 @@ class Console:
             return
         if (
             type(renderable) is str
-            and (out := self._try_render_ascii_line(renderable, _options)) is not None
+            and (result := self._try_render_plain_line(renderable, _options))
+            is not None
         ):
-            yield Segment(out)
+            yield Segment(result[0])
             yield Segment("\n")
             return
         render_iterable: RenderResult
@@ -1456,14 +1513,15 @@ class Console:
                 and render_options.height is None
                 and type(self) is Console
                 and (style is None or not style.link)
-                and (out := self._try_render_ascii_line(renderable, render_options))
+                and (result := self._try_render_plain_line(renderable, render_options))
                 is not None
             ):
+                out, out_width = result
                 width = render_options.max_width
                 seg_style = style if style else None
                 line_segs = [Segment(out, seg_style)]
-                if len(out) < width and pad:
-                    line_segs.append(Segment(" " * (width - len(out)), style))
+                if out_width < width and pad:
+                    line_segs.append(Segment(" " * (width - out_width), style))
                 if new_lines:
                     line_segs.append(Segment("\n"))
                 return [line_segs]

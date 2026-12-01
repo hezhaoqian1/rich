@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Iterable, NamedTuple, Sequence
 
@@ -5,7 +6,9 @@ from . import box, errors
 from ._loop import loop_first_last
 from ._pick import pick_bool
 from ._ratio import ratio_distribute, ratio_reduce
+from ._unicode_data import _resolve_version as _resolve_unicode_version
 from .align import VerticalAlignMethod
+from .cells import cell_len
 from .jupyter import JupyterMixin
 from .measure import Measurement
 from .padding import Padding, PaddingDimensions
@@ -23,6 +26,8 @@ if TYPE_CHECKING:
         RenderableType,
         RenderResult,
     )
+
+_PLAIN_MEASURE_EXCLUDE_RE = re.compile(r"[\x07-\x0d\x1c-\x1e\x85\u2028\u2029]")
 
 
 @dataclass
@@ -910,10 +915,13 @@ class Table(JupyterMixin):
             else False
         )
         emoji_enabled = console._emoji if use_str_fast_path else False
+        resolved_version: str | None = None
         cell_options: "ConsoleOptions | None" = None
         min_width = 0
         max_width_found = 0
         has_cells = False
+        _cell_len = cell_len
+        _exclude_search = _PLAIN_MEASURE_EXCLUDE_RE.search
 
         for group in cell_groups:
             for renderable in group:
@@ -923,11 +931,10 @@ class Table(JupyterMixin):
                         min_width = max(0, effective_max)
                         max_width_found = min_width
                         break
+                measured = False
                 if (
                     use_str_fast_path
                     and type(renderable) is str
-                    and renderable.isascii()
-                    and renderable.isprintable()
                     and (not markup_enabled or "[" not in renderable)
                     and (
                         not emoji_enabled
@@ -935,13 +942,36 @@ class Table(JupyterMixin):
                         or renderable.count(":") < 2
                     )
                 ):
-                    _max = len(renderable)
-                    if " " not in renderable:
-                        _min = _max
-                    else:
-                        words = renderable.split()
-                        _min = max(map(len, words)) if words else _max
-                else:
+                    if renderable.isascii():
+                        if renderable.isprintable():
+                            _max = len(renderable)
+                            if " " not in renderable:
+                                _min = _max
+                            else:
+                                words = renderable.split()
+                                _min = max(map(len, words)) if words else _max
+                            measured = True
+                    elif _exclude_search(renderable) is None:
+                        if resolved_version is None:
+                            resolved_version = _resolve_unicode_version("auto")
+                        _max = _cell_len(renderable, resolved_version)
+                        if _max < 1:
+                            _min = 0
+                            _max = 0
+                        else:
+                            words = renderable.split()
+                            if not words or (
+                                len(words) == 1 and len(words[0]) == len(renderable)
+                            ):
+                                _min = _max
+                            else:
+                                _min = max(
+                                    _cell_len(word, resolved_version) for word in words
+                                )
+                                if _min > _max:
+                                    _min = _max
+                        measured = True
+                if not measured:
                     if cell_options is None:
                         cell_options = (
                             options
