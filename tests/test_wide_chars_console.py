@@ -5,12 +5,14 @@ from __future__ import annotations
 import io
 import re
 import sys
+from html.parser import HTMLParser
 from types import FrameType
 from typing import Any, Callable, Iterable, Literal, Sequence
 
 import pytest
 
-from rich import _windows, console as rich_console
+from rich import _windows, console as rich_console, jupyter as rich_jupyter
+from rich._log_render import LogRender, _file_link_uri
 from rich._unicode_data._versions import VERSIONS
 from rich._windows import WindowsConsoleFeatures
 from rich.cells import cell_len
@@ -2455,3 +2457,244 @@ def test_single_str_fast_path_skips_text_join_in_collect_renderables() -> None:
         )
         == 1
     )
+
+
+class _AnchorCollector(HTMLParser):
+    """Collect HTML tags and <a> attributes/text with character refs decoded."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tags: list[tuple[str, list[tuple[str, str | None]]]] = []
+        self.anchors: list[tuple[list[tuple[str, str | None]], str]] = []
+        self._in_anchor = False
+        self._current_attrs: list[tuple[str, str | None]] = []
+        self._current_text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.append((tag, list(attrs)))
+        if tag == "a":
+            self._in_anchor = True
+            self._current_attrs = list(attrs)
+            self._current_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_anchor:
+            self._current_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._in_anchor:
+            self.anchors.append((self._current_attrs, "".join(self._current_text)))
+            self._in_anchor = False
+
+
+def _parse_html(rendered: str) -> _AnchorCollector:
+    collector = _AnchorCollector()
+    collector.feed(rendered)
+    collector.close()
+    return collector
+
+
+def _make_recording_console(width: int = 120) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=width,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        _environ={},
+    )
+
+
+@pytest.mark.parametrize("inline_styles", [False, True])
+def test_export_html_escapes_link_attributes(inline_styles: bool) -> None:
+    """Console.export_html escapes style.link in href attributes in both style modes."""
+    query_url = "https://example.com/path?q=中文&reg_id=3&copy=1"
+    console = _make_recording_console()
+    console.print(f"[bold][link={query_url}]文档 🚀[/link][/bold]")
+    html_query = console.export_html(inline_styles=inline_styles)
+    assert (
+        'href="https://example.com/path?q=中文&amp;reg_id=3&amp;copy=1"' in html_query
+    )
+    assert "&reg_id=3" not in html_query
+    parsed_query = _parse_html(html_query)
+    assert len(parsed_query.anchors) == 1
+    query_attrs, query_text = parsed_query.anchors[0]
+    assert dict(query_attrs)["href"] == query_url
+    assert query_text == "文档 🚀"
+
+    xss_url = 'https://example.com/a" onclick="alert(1)'
+    console = _make_recording_console()
+    console.print(Text("点击 🔒", style=Style(color="blue", link=xss_url)))
+    html_xss = console.export_html(inline_styles=inline_styles)
+    assert 'href="https://example.com/a&quot; onclick=&quot;alert(1)"' in html_xss
+    parsed_xss = _parse_html(html_xss)
+    assert len(parsed_xss.anchors) == 1
+    xss_attrs_dict = dict(parsed_xss.anchors[0][0])
+    assert xss_attrs_dict["href"] == xss_url
+    assert "onclick" not in xss_attrs_dict
+    assert set(xss_attrs_dict) == ({"href"} if inline_styles else {"class", "href"})
+    assert parsed_xss.anchors[0][1] == "点击 🔒"
+
+    special_url = "https://example.com/q?x='1'&y=<tag>&z=\"><img src=x>"
+    console = _make_recording_console()
+    console.print(Text("链接", style=Style(link=special_url)))
+    html_special = console.export_html(inline_styles=inline_styles)
+    assert (
+        'href="https://example.com/q?x=&#x27;1&#x27;&amp;y=&lt;tag&gt;&amp;z=&quot;&gt;&lt;img src=x&gt;"'
+        in html_special
+    )
+    parsed_special = _parse_html(html_special)
+    assert len(parsed_special.anchors) == 1
+    assert dict(parsed_special.anchors[0][0])["href"] == special_url
+    assert parsed_special.anchors[0][1] == "链接"
+    assert not any(tag == "img" for tag, _ in parsed_special.tags)
+
+    clean_url = "https://example.org"
+    console = _make_recording_console()
+    console.print(f"[link={clean_url}]Clean[/link]")
+    html_clean = console.export_html(inline_styles=inline_styles)
+    assert 'href="https://example.org"' in html_clean
+    parsed_clean = _parse_html(html_clean)
+    assert len(parsed_clean.anchors) == 1
+    assert dict(parsed_clean.anchors[0][0])["href"] == clean_url
+    assert parsed_clean.anchors[0][1] == "Clean"
+
+
+@pytest.mark.parametrize("inline_styles", [False, True])
+def test_export_html_log_render_file_uri(inline_styles: bool) -> None:
+    """Console.export_html preserves file:// URIs emitted by LogRender cleanly."""
+    link_path = "/tmp/a&b/模块.py"
+    expected_uri = _file_link_uri(link_path)
+    console = _make_recording_console()
+    log_render = LogRender(show_time=False, show_path=True)
+    table = log_render(
+        console,
+        [Text("日志消息 🚀")],
+        path="模块&报告.py",
+        line_no=42,
+        link_path=link_path,
+    )
+    console.print(table)
+    rendered_html = console.export_html(inline_styles=inline_styles)
+    assert "模块&amp;报告.py" in rendered_html
+    parsed = _parse_html(rendered_html)
+    assert [(dict(attrs)["href"], text) for attrs, text in parsed.anchors] == [
+        (expected_uri, "模块&报告.py"),
+        (f"{expected_uri}#42", "42"),
+    ]
+
+
+def test_jupyter_render_segments_escapes_link_attributes_and_preserves_body_quotes() -> (
+    None
+):
+    """rich.jupyter._render_segments escapes href attributes without altering body quote behavior."""
+    query_url = "https://example.com/path?q=中文&reg_id=3&copy=1"
+    html_query = rich_jupyter._render_segments(
+        [Segment("文档 🚀", Style(bold=True, color="red", link=query_url))]
+    )
+    assert (
+        'href="https://example.com/path?q=中文&amp;reg_id=3&amp;copy=1" target="_blank"'
+        in html_query
+    )
+    assert "&reg_id=3" not in html_query
+    parsed_query = _parse_html(html_query)
+    assert len(parsed_query.anchors) == 1
+    assert dict(parsed_query.anchors[0][0]) == {
+        "href": query_url,
+        "target": "_blank",
+    }
+    assert parsed_query.anchors[0][1] == "文档 🚀"
+
+    xss_url = 'https://example.com/a" onclick="alert(1)'
+    html_xss = rich_jupyter._render_segments([Segment("点击 🔒", Style(link=xss_url))])
+    assert (
+        'href="https://example.com/a&quot; onclick=&quot;alert(1)" target="_blank"'
+        in html_xss
+    )
+    parsed_xss = _parse_html(html_xss)
+    assert len(parsed_xss.anchors) == 1
+    xss_attrs = dict(parsed_xss.anchors[0][0])
+    assert xss_attrs == {"href": xss_url, "target": "_blank"}
+    assert "onclick" not in xss_attrs
+    assert parsed_xss.anchors[0][1] == "点击 🔒"
+
+    special_url = "https://example.com/q?x='1'&y=<tag>&z=\"><img src=x>"
+    html_special = rich_jupyter._render_segments(
+        [Segment("链接", Style(link=special_url))]
+    )
+    assert (
+        'href="https://example.com/q?x=&#x27;1&#x27;&amp;y=&lt;tag&gt;&amp;z=&quot;&gt;&lt;img src=x&gt;" target="_blank"'
+        in html_special
+    )
+    parsed_special = _parse_html(html_special)
+    assert len(parsed_special.anchors) == 1
+    assert dict(parsed_special.anchors[0][0]) == {
+        "href": special_url,
+        "target": "_blank",
+    }
+    assert not any(tag == "img" for tag, _ in parsed_special.tags)
+
+    clean_url = "https://example.org"
+    html_clean = rich_jupyter._render_segments(
+        [Segment("Clean", Style(link=clean_url))]
+    )
+    assert 'href="https://example.org" target="_blank"' in html_clean
+    parsed_clean = _parse_html(html_clean)
+    assert dict(parsed_clean.anchors[0][0]) == {
+        "href": clean_url,
+        "target": "_blank",
+    }
+
+    quoted_url = 'https://example.com/?a=1&b="2"'
+    body_text = "He said \"hi\" & 'bye' <ok>"
+    html_body = rich_jupyter._render_segments(
+        [Segment(body_text, Style(link=quoted_url))]
+    )
+    assert (
+        '<a href="https://example.com/?a=1&amp;b=&quot;2&quot;" target="_blank">'
+        "He said \"hi\" &amp; 'bye' &lt;ok&gt;</a>" in html_body
+    )
+    parsed_body = _parse_html(html_body)
+    assert len(parsed_body.anchors) == 1
+    assert dict(parsed_body.anchors[0][0]) == {
+        "href": quoted_url,
+        "target": "_blank",
+    }
+    assert parsed_body.anchors[0][1] == body_text
+
+
+def test_jupyter_mixin_repr_mimebundle_escapes_link_attributes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """JupyterMixin._repr_mimebundle_ escapes style.link without IPython installed."""
+    monkeypatch.setattr(rich_jupyter, "get_console", lambda: _make_console(width=120))
+
+    query_url = "https://example.com/path?q=中文&reg_id=3&copy=1"
+    xss_url = 'https://example.com/a" onclick="alert(1)'
+    text = Text()
+    text.append("文档 🚀", style=Style(link=query_url))
+    text.append(" quote \"and\" 'apos' ")
+    text.append("点击", style=Style(color="green", link=xss_url))
+
+    bundle = text._repr_mimebundle_(include=[], exclude=[])
+    assert set(bundle) == {"text/plain", "text/html"}
+    rendered_html = bundle["text/html"]
+    assert (
+        'href="https://example.com/path?q=中文&amp;reg_id=3&amp;copy=1" target="_blank"'
+        in rendered_html
+    )
+    assert (
+        'href="https://example.com/a&quot; onclick=&quot;alert(1)" target="_blank"'
+        in rendered_html
+    )
+    assert " quote \"and\" 'apos' " in rendered_html
+
+    parsed = _parse_html(rendered_html)
+    assert [(dict(attrs), label) for attrs, label in parsed.anchors] == [
+        ({"href": query_url, "target": "_blank"}, "文档 🚀"),
+        ({"href": xss_url, "target": "_blank"}, "点击"),
+    ]
+    assert all("onclick" not in dict(attrs) for attrs, _ in parsed.anchors)

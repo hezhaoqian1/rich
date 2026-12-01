@@ -2510,7 +2510,7 @@ class Console:
                     if style:
                         rule = style.get_html_style(_theme)
                         if style.link:
-                            text = f'<a href="{style.link}">{text}</a>'
+                            text = f'<a href="{escape(style.link)}">{text}</a>'
                         text = f'<span style="{rule}">{text}</span>' if rule else text
                     append(text)
             else:
@@ -2523,7 +2523,7 @@ class Console:
                         rule = style.get_html_style(_theme)
                         style_number = styles.setdefault(rule, len(styles) + 1)
                         if style.link:
-                            text = f'<a class="r{style_number}" href="{style.link}">{text}</a>'
+                            text = f'<a class="r{style_number}" href="{escape(style.link)}">{text}</a>'
                         else:
                             text = f'<span class="r{style_number}">{text}</span>'
                     append(text)
