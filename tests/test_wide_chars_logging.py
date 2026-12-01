@@ -12,6 +12,7 @@ from rich._log_render import LogRender
 from rich._unicode_data._versions import VERSIONS
 from rich.cells import cell_len
 from rich.console import Console
+from rich.emoji import EmojiVariant
 from rich.logging import RichHandler
 from rich.style import Style
 from rich.table import Table
@@ -948,3 +949,246 @@ def test_log_render_does_not_pollute_style_parse_cache() -> None:
     cache_after = Style.parse.cache_info()
     assert cache_after.misses == cache_before.misses
     assert cache_after.currsize == cache_before.currsize
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_plain", "expected_emoji", "bare_char"),
+    [
+        (":warning: 请检查配置", "\u26a0\ufe0f 请检查配置", "\u26a0\ufe0f", "\u26a0"),
+        (
+            "[bold yellow]:information: 同步中[/]",
+            "\u2139\ufe0f 同步中",
+            "\u2139\ufe0f",
+            "\u2139",
+        ),
+    ],
+)
+def test_rich_handler_markup_respects_console_emoji_variant_emoji(
+    message: str,
+    expected_plain: str,
+    expected_emoji: str,
+    bare_char: str,
+) -> None:
+    """RichHandler(markup=True) honors Console(emoji_variant='emoji'), matching console.print."""
+    handler_buf = io.StringIO()
+    handler_console = Console(
+        file=handler_buf,
+        width=80,
+        color_system=None,
+        emoji_variant="emoji",
+    )
+    handler = RichHandler(
+        console=handler_console,
+        markup=True,
+        enable_link_path=False,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    record = _make_narrow_record(message, pathname="config.py", lineno=12)
+
+    rendered_message = handler.render_message(record, message)
+    assert isinstance(rendered_message, Text)
+    assert rendered_message.plain == expected_plain
+    assert cell_len(expected_emoji) == 2
+
+    handler.emit(record)
+    emitted = handler_buf.getvalue()
+    assert expected_plain in emitted
+    assert f"{bare_char} " not in emitted
+
+    print_buf = io.StringIO()
+    print_console = Console(
+        file=print_buf,
+        width=80,
+        color_system=None,
+        emoji_variant="emoji",
+    )
+    print_console.print(message)
+    assert print_buf.getvalue().strip() == expected_plain
+
+
+def test_rich_handler_markup_respects_console_emoji_variant_text() -> None:
+    """RichHandler(markup=True) honors Console(emoji_variant='text') (width-1 text presentation)."""
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        width=80,
+        color_system=None,
+        emoji_variant="text",
+    )
+    handler = RichHandler(
+        console=console,
+        markup=True,
+        enable_link_path=False,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    message = ":warning: 告警"
+    record = _make_narrow_record(message, pathname="alert.py", lineno=7)
+
+    rendered_message = handler.render_message(record, message)
+    assert isinstance(rendered_message, Text)
+    assert rendered_message.plain == "\u26a0\ufe0e 告警"
+    assert cell_len("\u26a0\ufe0e") == 1
+
+    handler.emit(record)
+    emitted = buffer.getvalue()
+    assert "\u26a0\ufe0e 告警" in emitted
+    assert "\u26a0\ufe0f" not in emitted
+
+
+def test_rich_handler_markup_respects_console_emoji_disabled() -> None:
+    """RichHandler(markup=True) leaves emoji shortcodes literal when Console(emoji=False)."""
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        width=80,
+        color_system=None,
+        emoji=False,
+    )
+    handler = RichHandler(
+        console=console,
+        markup=True,
+        enable_link_path=False,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    message = "[bold]状态[/bold] :ok: :100:"
+    record = _make_narrow_record(message, pathname="status.py", lineno=19)
+
+    rendered_message = handler.render_message(record, message)
+    assert isinstance(rendered_message, Text)
+    assert rendered_message.plain == "状态 :ok: :100:"
+    assert Span(0, 2, "bold") in rendered_message.spans
+
+    handler.emit(record)
+    emitted = buffer.getvalue()
+    assert "状态 :ok: :100:" in emitted
+    assert "[bold]" not in emitted
+    assert "🆗" not in emitted
+    assert "💯" not in emitted
+
+
+@pytest.mark.parametrize(
+    ("emoji", "emoji_variant", "message", "expected_plain"),
+    [
+        (True, "emoji", ":warning: 请检查配置", "\u26a0\ufe0f 请检查配置"),
+        (
+            True,
+            "emoji",
+            "[bold yellow]:information: 同步中[/]",
+            "\u2139\ufe0f 同步中",
+        ),
+        (True, "text", ":warning: 告警", "\u26a0\ufe0e 告警"),
+        (False, None, "[bold]状态[/bold] :ok: :100:", "状态 :ok: :100:"),
+    ],
+)
+def test_rich_handler_record_markup_override_respects_console_emoji_settings(
+    emoji: bool,
+    emoji_variant: EmojiVariant | None,
+    message: str,
+    expected_plain: str,
+) -> None:
+    """record.markup=True on a markup=False handler still honors Console._emoji/_emoji_variant."""
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        width=80,
+        color_system=None,
+        emoji=emoji,
+        emoji_variant=emoji_variant,
+    )
+    handler = RichHandler(
+        console=console,
+        markup=False,
+        enable_link_path=False,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    record = _make_narrow_record(message, pathname="override.py", lineno=23)
+    setattr(record, "markup", True)
+
+    rendered_message = handler.render_message(record, message)
+    assert isinstance(rendered_message, Text)
+    assert rendered_message.plain == expected_plain
+
+    handler.emit(record)
+    assert expected_plain in buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    "pathname",
+    [
+        "<string>",
+        "<stdin>",
+        "<frozen importlib._bootstrap>",
+    ],
+)
+def test_rich_handler_synthetic_pathname_emits_no_osc8_hyperlink(
+    pathname: str,
+) -> None:
+    """Synthetic '<...>' pathnames emit plain path:lineno with zero OSC-8 hyperlinks."""
+    console, buffer = _make_osc8_console(width=120)
+    handler = RichHandler(
+        console=console,
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        enable_link_path=True,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    record = _make_narrow_record("来自合成源码的日志", pathname=pathname, lineno=1)
+    handler.emit(record)
+
+    rendered = buffer.getvalue()
+    assert "\x1b]8;" not in rendered
+    assert _OSC8_LINK_RE.findall(rendered) == []
+    assert f"{pathname}:1" in rendered
+
+
+def test_rich_handler_real_cjk_posix_and_windows_paths_emit_osc8_hyperlinks() -> None:
+    """Real CJK POSIX and Windows paths still emit valid OSC-8 file:// hyperlinks."""
+    posix_console, posix_buf = _make_osc8_console(width=120)
+    posix_handler = RichHandler(
+        console=posix_console,
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        enable_link_path=True,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    posix_handler.emit(
+        _make_narrow_record("POSIX 路径日志", pathname="/home/dev/订单#1.py", lineno=15)
+    )
+    posix_rendered = posix_buf.getvalue()
+    assert "\x1b]8;" in posix_rendered
+    posix_links = _OSC8_LINK_RE.findall(posix_rendered)
+    assert len(posix_links) == 2
+    assert posix_links[0][0] == "file:///home/dev/%E8%AE%A2%E5%8D%95%231.py"
+    assert "订单#1.py" in posix_links[0][1]
+    assert posix_links[1][0] == "file:///home/dev/%E8%AE%A2%E5%8D%95%231.py#15"
+    assert "15" in posix_links[1][1]
+
+    win_console, win_buf = _make_osc8_console(width=120)
+    win_handler = RichHandler(
+        console=win_console,
+        show_time=True,
+        show_level=True,
+        show_path=True,
+        enable_link_path=True,
+        log_time_format=_REPRO_TIME_FMT,
+    )
+    win_handler.emit(
+        _make_narrow_record("Windows 路径日志", pathname=r"D:\项目\订单.py", lineno=27)
+    )
+    win_rendered = win_buf.getvalue()
+    assert "\x1b]8;" in win_rendered
+    win_links = _OSC8_LINK_RE.findall(win_rendered)
+    assert len(win_links) == 2
+    win_path_uri, win_path_label = win_links[0]
+    win_line_uri, win_line_label = win_links[1]
+    assert "订单.py" in win_path_label
+    assert "27" in win_line_label
+    assert win_path_uri.startswith("file://")
+    assert "%E9%A1%B9%E7%9B%AE" in win_path_uri
+    assert "%E8%AE%A2%E5%8D%95.py" in win_path_uri
+    assert "\\" not in win_path_uri
+    assert win_line_uri == f"{win_path_uri}#27"
+    if os.name == "nt":
+        assert win_path_uri == "file:///D:/%E9%A1%B9%E7%9B%AE/%E8%AE%A2%E5%8D%95.py"

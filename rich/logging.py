@@ -200,7 +200,15 @@ class RichHandler(Handler):
             ConsoleRenderable: Renderable to display log message.
         """
         use_markup = getattr(record, "markup", self.markup)
-        message_text = Text.from_markup(message) if use_markup else Text(message)
+        message_text = (
+            Text.from_markup(
+                message,
+                emoji=self.console._emoji,
+                emoji_variant=self.console._emoji_variant,
+            )
+            if use_markup
+            else Text(message)
+        )
 
         highlighter = getattr(record, "highlighter", self.highlighter)
         if highlighter:
@@ -244,7 +252,11 @@ class RichHandler(Handler):
             level=level,
             path=path,
             line_no=record.lineno,
-            link_path=record.pathname if self.enable_link_path else None,
+            link_path=(
+                record.pathname
+                if self.enable_link_path and not record.pathname.startswith("<")
+                else None
+            ),
         )
         return log_renderable
 
