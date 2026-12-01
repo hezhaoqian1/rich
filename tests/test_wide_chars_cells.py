@@ -2248,3 +2248,161 @@ def test_per_version_char_size_cache_bounded_and_cleared_with_public_api() -> No
     assert public_info.maxsize == 4096
     assert public_info.currsize == 1
     assert public_info.hits >= 1
+
+
+def test_canonical_unicode_version_skips_resolver_across_all_21_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Passing any canonical version in UNICODE_VERSIONS skips _resolve_unicode_version across all cell APIs."""
+    get_character_cell_size.cache_clear()
+    cached_cell_len.cache_clear()
+
+    resolve_calls: list[str] = []
+
+    def spy_resolve(version: str) -> str:
+        resolve_calls.append(version)
+        return _resolve_version(version)
+
+    monkeypatch.setattr(cells_module, "_resolve_unicode_version", spy_resolve)
+
+    rocket = "🚀"
+    sample = "中文🚀"
+    long_sample = sample * 200
+    assert len(long_sample) == 600
+
+    for version in UNICODE_VERSIONS:
+        expected_rocket = 1 if version in cells_module._PRE_EMOJI_WIDE_VERSIONS else 2
+        expected_sample = 4 + expected_rocket
+        expected_long = expected_sample * 200
+
+        # Cache miss and cache hit on get_character_cell_size
+        assert get_character_cell_size(rocket, version) == expected_rocket
+        assert get_character_cell_size(rocket, version) == expected_rocket
+        assert cached_cell_len(sample, version) == expected_sample
+        assert cell_len(sample, version) == expected_sample
+        assert cell_len(long_sample, version) == expected_long
+        assert _cell_len(sample, version) == expected_sample
+
+        spans, total = split_graphemes(sample, version)
+        assert total == expected_sample
+        assert spans == [(0, 1, 2), (1, 2, 2), (2, 3, expected_rocket)]
+
+        # Cropping (exercises _split_text) and padding
+        assert set_cell_size(sample, 3, version) == "中 "
+        assert set_cell_size(sample, expected_sample + 2, version) == sample + "  "
+        assert split_text(sample, 2, version) == ("中", "文🚀")
+        assert chop_cells(sample, 2, version) == ["中", "文", "🚀"]
+
+    assert resolve_calls == []
+
+
+def test_non_canonical_and_auto_versions_still_use_resolver_and_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """'auto', 'latest', and partial/non-canonical versions resolve via _resolve_unicode_version and reflect env."""
+    get_character_cell_size.cache_clear()
+    cached_cell_len.cache_clear()
+
+    resolve_calls: list[str] = []
+
+    def spy_resolve(version: str) -> str:
+        resolve_calls.append(version)
+        return _resolve_version(version)
+
+    monkeypatch.setattr(cells_module, "_resolve_unicode_version", spy_resolve)
+
+    rocket = "🚀"
+    rockets = "🚀🚀🚀"
+
+    # 1. Dynamic 'auto' resolution under UNICODE_VERSION=8.0.0 -> 17.0.0 without cache_clear()
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    assert get_character_cell_size(rocket, "auto") == 1
+    assert cached_cell_len(rockets, "auto") == 3
+    assert cell_len(rockets, "auto") == 3
+    assert split_graphemes(rockets, "auto") == ([(0, 1, 1), (1, 2, 1), (2, 3, 1)], 3)
+    assert set_cell_size(rockets, 2, "auto") == "🚀🚀"
+    assert chop_cells(rockets, 2, "auto") == ["🚀🚀", "🚀"]
+    assert split_text(rockets, 2, "auto") == ("🚀🚀", "🚀")
+    assert resolve_calls == ["auto"] * 7
+
+    resolve_calls.clear()
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert get_character_cell_size(rocket, "auto") == 2
+    assert cached_cell_len(rockets, "auto") == 6
+    assert cell_len(rockets, "auto") == 6
+    assert split_graphemes(rockets, "auto") == ([(0, 1, 2), (1, 2, 2), (2, 3, 2)], 6)
+    assert set_cell_size(rockets, 2, "auto") == "🚀"
+    assert chop_cells(rockets, 2, "auto") == ["🚀", "🚀", "🚀"]
+    assert split_text(rockets, 2, "auto") == ("🚀", "🚀🚀")
+    assert resolve_calls == ["auto"] * 7
+
+    # 2. 'latest' and partial/non-canonical versions ('17.0', '15.0', '8.0') bypass env and call resolver
+    monkeypatch.setenv("UNICODE_VERSION", "5.2.0")
+    for spec, expected_rocket in (
+        ("latest", 2),
+        ("17.0", 2),
+        ("15.0", 2),
+        ("8.0", 1),
+    ):
+        resolve_calls.clear()
+        expected_pair = expected_rocket * 2
+        expected_crop = "🚀" if expected_rocket == 2 else "🚀🚀"
+        expected_chop = ["🚀", "🚀"] if expected_rocket == 2 else ["🚀🚀"]
+
+        assert get_character_cell_size(rocket, spec) == expected_rocket
+        assert cached_cell_len("🚀🚀", spec) == expected_pair
+        assert cell_len("🚀🚀", spec) == expected_pair
+        assert split_graphemes("🚀🚀", spec) == (
+            [(0, 1, expected_rocket), (1, 2, expected_rocket)],
+            expected_pair,
+        )
+        assert set_cell_size("🚀🚀", 2, spec) == expected_crop
+        assert chop_cells("🚀🚀", 2, spec) == expected_chop
+        assert resolve_calls == [spec] * 6
+
+
+def test_single_char_and_box_drawing_fast_path_skips_resolver_across_all_21_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-char _SINGLE_CELLS, box-drawing runs, and non-_SINGLE_CELLS chars match exact widths with 0 resolver calls."""
+    resolve_calls: list[str] = []
+
+    def spy_resolve(version: str) -> str:
+        resolve_calls.append(version)
+        return _resolve_version(version)
+
+    monkeypatch.setattr(cells_module, "_resolve_unicode_version", spy_resolve)
+
+    single_cell_chars = ("│", "─", "┌", "╭", "■", "●", "⣿", "é", "α", "Ж")
+    for ch in single_cell_chars:
+        assert len(ch) == 1
+        assert ch in cells_module._SINGLE_CELLS
+        # Even with "auto", _SINGLE_CELLS fast path returns 1 without resolving version
+        assert cell_len(ch, "auto") == 1
+        assert _cell_len(ch, "auto") == 1
+
+    box_drawing_runs = ("┌──┐", "│─┼│", "╰──╯", "╔═══╗", "⠁⠂⠃⠄")
+    for run in box_drawing_runs:
+        assert cells_module._is_single_cell_widths(run)
+        assert cell_len(run, "auto") == len(run)
+        assert _cell_len(run, "auto") == len(run)
+
+    # '★' (U+2605) is NOT in _SINGLE_CELLS, plus control/combining/wide single chars
+    non_fast_single_chars = ("★", "\x00", "\u00ad", "\u0487", "中", "🚀")
+    for ch in non_fast_single_chars:
+        assert len(ch) == 1
+        assert ch not in cells_module._SINGLE_CELLS
+
+    for version in UNICODE_VERSIONS:
+        for ch in single_cell_chars:
+            assert cell_len(ch, version) == 1
+            assert _cell_len(ch, version) == 1
+        for run in box_drawing_runs:
+            assert cell_len(run, version) == len(run)
+            assert _cell_len(run, version) == len(run)
+        for ch in non_fast_single_chars:
+            expected = _ref_cell_len_char_by_char(ch, version)
+            assert cell_len(ch, version) == expected
+            assert _cell_len(ch, version) == expected
+
+    assert resolve_calls == []

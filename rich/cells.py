@@ -4,6 +4,7 @@ import re
 from functools import lru_cache
 from typing import TYPE_CHECKING, Callable, NamedTuple, Sequence
 
+from rich._unicode_data import VERSION_SET as _UNICODE_VERSION_SET
 from rich._unicode_data import _load as _load_cell_table
 from rich._unicode_data import _resolve_version as _resolve_unicode_version
 
@@ -138,9 +139,12 @@ def _get_char_size_for_version(resolved_version: str) -> Callable[[str], int]:
 
 @lru_cache(maxsize=4096)
 def _get_character_cell_size(character: str, unicode_version: str) -> int:
-    return _get_char_size_for_version(_resolve_unicode_version(unicode_version))(
-        character
+    resolved_version = (
+        unicode_version
+        if unicode_version in _UNICODE_VERSION_SET
+        else _resolve_unicode_version(unicode_version)
     )
+    return _get_char_size_for_version(resolved_version)(character)
 
 
 def _clear_character_cell_size_cache() -> None:
@@ -174,9 +178,12 @@ def get_character_cell_size(character: str, unicode_version: str = "auto") -> in
     Returns:
         int: Number of cells (0, 1 or 2) occupied by that character.
     """
-    return _get_character_cell_size(
-        character, _resolve_unicode_version(unicode_version)
+    resolved_version = (
+        unicode_version
+        if unicode_version in _UNICODE_VERSION_SET
+        else _resolve_unicode_version(unicode_version)
     )
+    return _get_character_cell_size(character, resolved_version)
 
 
 @lru_cache(4096)
@@ -213,7 +220,12 @@ def cached_cell_len(text: str, unicode_version: str = "auto") -> int:
     Returns:
         int: Get the number of cells required to display text.
     """
-    return _cached_cell_len(text, _resolve_unicode_version(unicode_version))
+    resolved_version = (
+        unicode_version
+        if unicode_version in _UNICODE_VERSION_SET
+        else _resolve_unicode_version(unicode_version)
+    )
+    return _cached_cell_len(text, resolved_version)
 
 
 def cell_len(text: str, unicode_version: str = "auto") -> int:
@@ -228,9 +240,13 @@ def cell_len(text: str, unicode_version: str = "auto") -> int:
     """
     if text.isascii() and text.isprintable():
         return len(text)
-    if _is_single_cell_widths(text):
+    if (text in _SINGLE_CELLS) if len(text) == 1 else _is_single_cell_widths(text):
         return len(text)
-    resolved_version = _resolve_unicode_version(unicode_version)
+    resolved_version = (
+        unicode_version
+        if unicode_version in _UNICODE_VERSION_SET
+        else _resolve_unicode_version(unicode_version)
+    )
     if len(text) < 512:
         return _cached_cell_len(text, resolved_version)
     return _cell_len_resolved(text, resolved_version)
@@ -397,9 +413,14 @@ def _cell_len(text: str, unicode_version: str) -> int:
     """
     if text.isascii() and text.isprintable():
         return len(text)
-    if _is_single_cell_widths(text):
+    if (text in _SINGLE_CELLS) if len(text) == 1 else _is_single_cell_widths(text):
         return len(text)
-    return _cell_len_resolved(text, _resolve_unicode_version(unicode_version))
+    resolved_version = (
+        unicode_version
+        if unicode_version in _UNICODE_VERSION_SET
+        else _resolve_unicode_version(unicode_version)
+    )
+    return _cell_len_resolved(text, resolved_version)
 
 
 def split_graphemes(
@@ -425,7 +446,11 @@ def split_graphemes(
         length = len(text)
         return ([(index, index + 1, 1) for index in range(length)], length)
 
-    resolved_version = _resolve_unicode_version(unicode_version)
+    resolved_version = (
+        unicode_version
+        if unicode_version in _UNICODE_VERSION_SET
+        else _resolve_unicode_version(unicode_version)
+    )
     get_char_size = _get_char_size_for_version(resolved_version)
     spans: list[CellSpan] = []
     append = spans.append
@@ -566,7 +591,11 @@ def _split_text(
     if cell_position <= 0:
         return "", text
 
-    resolved_version = _resolve_unicode_version(unicode_version)
+    resolved_version = (
+        unicode_version
+        if unicode_version in _UNICODE_VERSION_SET
+        else _resolve_unicode_version(unicode_version)
+    )
     cell_table = _load_cell_table(resolved_version)
     narrow_to_wide = cell_table.narrow_to_wide
     widen_emoji = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
@@ -719,7 +748,11 @@ def set_cell_size(text: str, total: int, unicode_version: str = "auto") -> str:
         if size < total:
             return text + " " * (total - size)
         return text[:total]
-    resolved_version = _resolve_unicode_version(unicode_version)
+    resolved_version = (
+        unicode_version
+        if unicode_version in _UNICODE_VERSION_SET
+        else _resolve_unicode_version(unicode_version)
+    )
     cell_size = (
         _cached_cell_len(text, resolved_version)
         if len(text) < 512
