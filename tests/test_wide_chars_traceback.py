@@ -12,7 +12,7 @@ import pytest
 
 from rich._unicode_data._versions import VERSIONS
 from rich.cells import cell_len
-from rich.console import Console
+from rich.console import Console, OverflowMethod
 from rich.text import Text
 from rich.theme import Theme
 from rich.traceback import Frame, Stack, Trace, Traceback, _SyntaxError
@@ -377,3 +377,384 @@ def test_syntax_error_caret_alignment_all_unicode_versions(
         code_line, caret_line = _extract_syntax_error_lines(rich_tb, tab_size=tab_size)
         target_index = code_line.index(target)
         assert caret_line.index("▲") == cell_len(code_line[:target_index])
+
+
+# ---------------------------------------------------------------------------
+# Bug 3: Traceback locals_* plumbing (__init__, ExceptionGroup, locals_overflow)
+# ---------------------------------------------------------------------------
+
+
+def _render_traceback_text(tb: Traceback, *, width: int = 100) -> str:
+    """Render a Traceback to plain text via a deterministic Console."""
+    console = _make_console(width=width)
+    console.print(tb)
+    return console.export_text(styles=False)
+
+
+def _extract_last_locals_panel_text(rendered: str) -> str:
+    """Extract the innermost (last) rendered locals sub-panel from traceback output."""
+    lines = rendered.splitlines()
+    panels: list[str] = []
+    index = 0
+    while index < len(lines):
+        if "locals" in lines[index] and "╭" in lines[index]:
+            panel_lines: list[str] = []
+            while index < len(lines):
+                panel_lines.append(lines[index])
+                if "╰" in lines[index]:
+                    break
+                index += 1
+            panels.append("\n".join(panel_lines))
+        index += 1
+    assert panels, f"locals panel not found in:\n{rendered}"
+    return panels[-1]
+
+
+def test_traceback_init_forwards_locals_limits_and_hide_sunder_with_chinese_vars() -> (
+    None
+):
+    """Traceback(trace=None) forwards max_length/max_string/max_depth/hide_sunder."""
+
+    def _raise_chinese_locals() -> None:
+        中文消息 = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉"
+        项目列表 = [f"甲{i}" for i in range(6)]
+        嵌套配置 = {"外层": {"中层": {"内层": "深层中文值"}}}
+        _内部状态 = "隐藏单下划线值"
+        __双下划线__ = "隐藏双下值"
+        raise RuntimeError(
+            f"中文异常:{len(中文消息) + len(项目列表) + len(嵌套配置) + len(_内部状态) + len(__双下划线__)}"
+        )
+
+    try:
+        _raise_chinese_locals()
+    except RuntimeError:
+        exc_type, exc_value, exc_tb = sys.exc_info()
+        assert exc_type is not None and exc_value is not None
+        tb, ref_tb = (
+            Traceback(
+                show_locals=True,
+                locals_max_length=2,
+                locals_max_string=6,
+                locals_max_depth=1,
+                locals_hide_dunder=True,
+                locals_hide_sunder=True,
+            ),
+            Traceback.from_exception(
+                exc_type,
+                exc_value,
+                exc_tb,
+                show_locals=True,
+                locals_max_length=2,
+                locals_max_string=6,
+                locals_max_depth=1,
+                locals_hide_dunder=True,
+                locals_hide_sunder=True,
+            ),
+        )
+    else:
+        pytest.fail("Expected RuntimeError")
+
+    frame = tb.trace.stacks[0].frames[-1]
+    ref_frame = ref_tb.trace.stacks[0].frames[-1]
+    assert frame.locals is not None and ref_frame.locals is not None
+    assert set(frame.locals) == set(ref_frame.locals)
+    assert "_内部状态" not in frame.locals
+    assert "__双下划线__" not in frame.locals
+    assert (
+        frame.locals["中文消息"].value_repr == ref_frame.locals["中文消息"].value_repr
+    )
+    assert "+14" in frame.locals["中文消息"].value_repr
+
+    locals_panel = _extract_last_locals_panel_text(
+        _render_traceback_text(tb, width=100)
+    )
+    assert "甲乙丙丁戊己" in locals_panel
+    assert "+14" in locals_panel
+    assert "子丑寅卯" not in locals_panel
+    assert "甲0" in locals_panel
+    assert "甲1" in locals_panel
+    assert "... +4" in locals_panel
+    assert "甲5" not in locals_panel
+    assert "外层" in locals_panel
+    assert "{...}" in locals_panel
+    assert "深层中文值" not in locals_panel
+    assert "_内部状态" not in locals_panel
+    assert "隐藏单下划线值" not in locals_panel
+    assert "__双下划线__" not in locals_panel
+
+
+def test_traceback_init_forwards_hide_dunder_false_and_expanded_locals_limits() -> None:
+    """Traceback(trace=None) forwards locals_hide_dunder=False and limits > defaults."""
+    full_chinese = "中文内容测试数据" * 13  # 104 chars > LOCALS_MAX_STRING (80)
+
+    def _raise_large_locals() -> None:
+        长中文串 = full_chinese
+        长列表 = [f"项{i}" for i in range(12)]
+        _内部状态 = "保留单下划线值"
+        __双下划线__ = "可见双下划线值"
+        raise RuntimeError(
+            f"扩容测试:{len(长中文串) + len(长列表) + len(_内部状态) + len(__双下划线__)}"
+        )
+
+    try:
+        _raise_large_locals()
+    except RuntimeError:
+        tb = Traceback(
+            show_locals=True,
+            locals_max_length=12,
+            locals_max_string=120,
+            locals_max_depth=None,
+            locals_hide_dunder=False,
+            locals_hide_sunder=False,
+        )
+    else:
+        pytest.fail("Expected RuntimeError")
+
+    frame = tb.trace.stacks[0].frames[-1]
+    assert frame.locals is not None
+    assert "_内部状态" in frame.locals
+    assert "__双下划线__" in frame.locals
+    assert frame.locals["长中文串"].value_repr == repr(full_chinese)
+
+    locals_panel = _extract_last_locals_panel_text(
+        _render_traceback_text(tb, width=120)
+    )
+    assert "项11" in locals_panel
+    assert "... +" not in locals_panel
+    assert "_内部状态" in locals_panel
+    assert "保留单下划线值" in locals_panel
+    assert "__双下划线__" in locals_panel
+    assert "可见双下划线值" in locals_panel
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="ExceptionGroup / BaseExceptionGroup requires Python 3.11+",
+)
+@pytest.mark.parametrize(
+    "use_base_group", [False, True], ids=["ExceptionGroup", "BaseExceptionGroup"]
+)
+def test_exception_group_extract_forwards_locals_max_string_and_max_depth(
+    use_base_group: bool,
+) -> None:
+    """Traceback.extract() forwards locals_max_string and locals_max_depth into sub-exceptions."""
+
+    def _capture_leaf(tag: str) -> BaseException:
+        子长文本 = "子异常中文测试甲乙丙丁戊己庚辛壬癸子丑寅卯"
+        子嵌套字典 = {"第一层": {"第二层": {"第三层": f"子深层中文值_{tag}"}}}
+        子列表 = [f"子{i}" for i in range(5)]
+        _内部状态 = "子单下"
+        __双下划线__ = "子双下"
+        try:
+            if use_base_group:
+                raise KeyboardInterrupt(
+                    f"基础子异常_{tag}:{len(子长文本) + len(子嵌套字典) + len(子列表) + len(_内部状态) + len(__双下划线__)}"
+                )
+            raise ValueError(
+                f"普通子异常_{tag}:{len(子长文本) + len(子嵌套字典) + len(子列表) + len(_内部状态) + len(__双下划线__)}"
+            )
+        except BaseException as exc:
+            return exc
+
+    leaf_direct = _capture_leaf("直属")
+    leaf_nested = _capture_leaf("嵌套")
+    if use_base_group:
+        nested_group: BaseException = BaseExceptionGroup("内层组", [leaf_nested])
+        outer_group: BaseException = BaseExceptionGroup(
+            "外层组", [leaf_direct, nested_group]
+        )
+    else:
+        assert isinstance(leaf_direct, Exception)
+        assert isinstance(leaf_nested, Exception)
+        nested_group = ExceptionGroup("内层组", [leaf_nested])
+        outer_group = ExceptionGroup("外层组", [leaf_direct, nested_group])
+
+    try:
+        raise outer_group
+    except BaseException:
+        exc_type, exc_value, exc_tb = sys.exc_info()
+        assert exc_type is not None and exc_value is not None
+        extracted, tb = (
+            Traceback.extract(
+                exc_type,
+                exc_value,
+                exc_tb,
+                show_locals=True,
+                locals_max_length=2,
+                locals_max_string=6,
+                locals_max_depth=1,
+                locals_hide_dunder=False,
+                locals_hide_sunder=False,
+            ),
+            Traceback(
+                show_locals=True,
+                locals_max_length=2,
+                locals_max_string=6,
+                locals_max_depth=1,
+                locals_hide_dunder=False,
+                locals_hide_sunder=False,
+            ),
+        )
+
+    for trace in (extracted, tb.trace):
+        direct_sub_frame = trace.stacks[0].exceptions[0].stacks[0].frames[-1]
+        nested_sub_frame = (
+            trace.stacks[0].exceptions[1].stacks[0].exceptions[0].stacks[0].frames[-1]
+        )
+        for sub_frame in (direct_sub_frame, nested_sub_frame):
+            assert sub_frame.locals is not None
+            assert "+15" in sub_frame.locals["子长文本"].value_repr
+            assert "子丑寅卯" not in sub_frame.locals["子长文本"].value_repr
+            assert "__双下划线__" in sub_frame.locals
+            assert "_内部状态" in sub_frame.locals
+
+    rendered = _render_traceback_text(tb, width=100)
+    assert "子异常中文测" in rendered
+    assert "+15" in rendered
+    assert "子丑寅卯" not in rendered
+    assert "第一层" in rendered
+    assert "{...}" in rendered
+    assert "子深层中文值_直属" not in rendered
+    assert "子深层中文值_嵌套" not in rendered
+    assert "... +3" in rendered
+    assert "子4" not in rendered
+    assert "__双下划线__" in rendered
+    assert "_内部状态" in rendered
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="ExceptionGroup requires Python 3.11+",
+)
+def test_exception_group_extract_respects_locals_max_string_above_default() -> None:
+    """Sub-exceptions in ExceptionGroup honor locals_max_string > default 80."""
+    long_chinese = "子异常长文本内容" * 13  # 104 chars > LOCALS_MAX_STRING (80)
+
+    def _capture_long_leaf() -> Exception:
+        超长子串 = long_chinese
+        try:
+            raise ValueError(f"超长子异常:{len(超长子串)}")
+        except ValueError as exc:
+            return exc
+
+    try:
+        raise ExceptionGroup("超长组", [_capture_long_leaf()])
+    except ExceptionGroup:
+        exc_type, exc_value, exc_tb = sys.exc_info()
+        assert exc_type is not None and exc_value is not None
+        trace = Traceback.extract(
+            exc_type,
+            exc_value,
+            exc_tb,
+            show_locals=True,
+            locals_max_string=120,
+        )
+
+    sub_frame = trace.stacks[0].exceptions[0].stacks[0].frames[-1]
+    assert sub_frame.locals is not None
+    assert sub_frame.locals["超长子串"].value_repr == repr(long_chinese)
+
+
+@pytest.mark.parametrize("overflow", ["fold", "crop", "ellipsis"])
+def test_traceback_locals_overflow_modes_with_chinese_value(
+    overflow: OverflowMethod,
+) -> None:
+    """Traceback accepts locals_overflow and applies fold/crop/ellipsis when rendering."""
+    tail_marker = "ENDMARK"
+    long_value = "中文" + "A" * 32 + tail_marker
+
+    def _raise_overflow() -> None:
+        长变量 = long_value
+        raise RuntimeError(f"溢出测试:{len(长变量)}")
+
+    try:
+        _raise_overflow()
+    except RuntimeError:
+        exc_type, exc_value, exc_tb = sys.exc_info()
+        assert exc_type is not None and exc_value is not None
+        tb_init, tb_from = (
+            Traceback(
+                show_locals=True,
+                locals_overflow=overflow,
+                width=44,
+                code_width=36,
+            ),
+            Traceback.from_exception(
+                exc_type,
+                exc_value,
+                exc_tb,
+                show_locals=True,
+                locals_overflow=overflow,
+                width=44,
+                code_width=36,
+            ),
+        )
+    else:
+        pytest.fail("Expected RuntimeError")
+
+    assert tb_init.locals_overflow == overflow
+    assert tb_from.locals_overflow == overflow
+
+    rendered_init = _render_traceback_text(tb_init, width=44)
+    rendered_from = _render_traceback_text(tb_from, width=44)
+    assert rendered_init == rendered_from
+
+    locals_panel = _extract_last_locals_panel_text(rendered_init)
+    compact_panel = "".join(ch for ch in locals_panel if ch not in "│╭╮╰╯─ \n")
+    assert "长变量" in compact_panel
+    if overflow == "fold":
+        assert f"'{long_value}'" in compact_panel
+        assert "…" not in locals_panel
+    elif overflow == "crop":
+        assert tail_marker not in compact_panel
+        assert "…" not in locals_panel
+    else:
+        assert overflow == "ellipsis"
+        assert tail_marker not in compact_panel
+        assert "…" in locals_panel
+
+
+def test_traceback_locals_overlow_legacy_compatibility() -> None:
+    """Legacy typo keyword locals_overlow remains supported with locals_overflow taking precedence."""
+    tail_marker = "ENDMARK"
+    long_value = "中文" + "A" * 32 + tail_marker
+
+    def _raise_legacy() -> None:
+        长变量 = long_value
+        raise RuntimeError(f"兼容测试:{len(长变量)}")
+
+    try:
+        _raise_legacy()
+    except RuntimeError:
+        tb_default = Traceback(show_locals=True)
+        tb_legacy = Traceback(
+            show_locals=True,
+            locals_overlow="ellipsis",
+            width=44,
+            code_width=36,
+        )
+        tb_precedence = Traceback(
+            show_locals=True,
+            locals_overflow="crop",
+            locals_overlow="ellipsis",
+            width=44,
+            code_width=36,
+        )
+    else:
+        pytest.fail("Expected RuntimeError")
+
+    assert tb_default.locals_overflow is None
+    assert tb_legacy.locals_overflow == "ellipsis"
+    assert tb_precedence.locals_overflow == "crop"
+
+    legacy_panel = _extract_last_locals_panel_text(
+        _render_traceback_text(tb_legacy, width=44)
+    )
+    assert "…" in legacy_panel
+    assert tail_marker not in legacy_panel
+
+    precedence_panel = _extract_last_locals_panel_text(
+        _render_traceback_text(tb_precedence, width=44)
+    )
+    assert "…" not in precedence_panel
+    assert tail_marker not in precedence_panel

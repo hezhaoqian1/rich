@@ -313,6 +313,7 @@ class Traceback:
         locals_max_depth: int | None = None,
         locals_hide_dunder: bool = True,
         locals_hide_sunder: bool = False,
+        locals_overflow: OverflowMethod | None = None,
         locals_overlow: OverflowMethod | None = None,
         indent_guides: bool = True,
         suppress: Iterable[str | ModuleType] = (),
@@ -325,7 +326,15 @@ class Traceback:
                     "Value for 'trace' required if not called in except: block"
                 )
             trace = self.extract(
-                exc_type, exc_value, traceback, show_locals=show_locals
+                exc_type,
+                exc_value,
+                traceback,
+                show_locals=show_locals,
+                locals_max_length=locals_max_length,
+                locals_max_string=locals_max_string,
+                locals_max_depth=locals_max_depth,
+                locals_hide_dunder=locals_hide_dunder,
+                locals_hide_sunder=locals_hide_sunder,
             )
         self.trace = trace
         self.width = width
@@ -340,7 +349,9 @@ class Traceback:
         self.locals_max_depth = locals_max_depth
         self.locals_hide_dunder = locals_hide_dunder
         self.locals_hide_sunder = locals_hide_sunder
-        self.locals_overflow = locals_overlow
+        self.locals_overflow = (
+            locals_overflow if locals_overflow is not None else locals_overlow
+        )
 
         self.suppress: Sequence[str] = []
         for suppress_entity in suppress:
@@ -430,7 +441,7 @@ class Traceback:
             locals_max_depth=locals_max_depth,
             locals_hide_dunder=locals_hide_dunder,
             locals_hide_sunder=locals_hide_sunder,
-            locals_overlow=locals_overflow,
+            locals_overflow=locals_overflow,
             suppress=suppress,
             max_frames=max_frames,
         )
@@ -508,6 +519,8 @@ class Traceback:
                                 exception.__traceback__,
                                 show_locals=show_locals,
                                 locals_max_length=locals_max_length,
+                                locals_max_string=locals_max_string,
+                                locals_max_depth=locals_max_depth,
                                 locals_hide_dunder=locals_hide_dunder,
                                 locals_hide_sunder=locals_hide_sunder,
                                 _visited_exceptions=grouped_exceptions,
