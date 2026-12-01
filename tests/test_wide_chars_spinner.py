@@ -15,8 +15,10 @@ from rich.console import Console
 from rich.measure import Measurement
 from rich.padding import Padding
 from rich.panel import Panel
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 from rich.rule import Rule
 from rich.spinner import Spinner
+from rich.status import Status
 from rich.style import Style
 from rich.table import Table
 from rich.text import Text
@@ -400,3 +402,146 @@ def test_all_builtin_spinners_measure_without_mutating_state_and_cover_widest_fr
         assert sp.start_time is None
         expected_max = max(cell_len(f) for f in sp.frames) + 1 + cell_len("ok")
         assert m.maximum == expected_max
+
+
+@pytest.mark.parametrize("unicode_version", ["17.0.0", "15.1.0", "13.0.0", "9.0.0"])
+def test_weather_and_emoji_spinners_have_uniform_frame_widths(
+    monkeypatch: pytest.MonkeyPatch,
+    unicode_version: str,
+) -> None:
+    """Every frame of SPINNERS['weather'] carries VS16 and measures 3 cells; all emoji spinners are uniform."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+
+    weather_frames = SPINNERS["weather"]["frames"]
+    assert isinstance(weather_frames, list)
+    for idx, frame in enumerate(weather_frames):
+        assert "\ufe0f" in frame, f"weather frame {idx} ({frame!r}) missing U+FE0F"
+        assert cell_len(frame) == 3, (
+            f"weather frame {idx} ({frame!r}) measured {cell_len(frame)} cells "
+            f"under UNICODE_VERSION={unicode_version}"
+        )
+
+    emoji_spinners = (
+        "arrow2",
+        "smiley",
+        "monkey",
+        "hearts",
+        "clock",
+        "earth",
+        "moon",
+        "runner",
+        "weather",
+        "christmas",
+    )
+    for name in emoji_spinners:
+        frames = SPINNERS[name]["frames"]
+        assert isinstance(frames, (list, str))
+        widths = {cell_len(frame) for frame in frames}
+        assert len(widths) == 1, (
+            f"emoji spinner {name!r} has inconsistent frame widths {sorted(widths)} "
+            f"under UNICODE_VERSION={unicode_version}"
+        )
+
+
+def test_weather_spinner_progress_column_width_and_bar_alignment_stable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Progress(SpinnerColumn('weather'), ...) keeps exact spinner width and bar alignment across all frames."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    frames = SPINNERS["weather"]["frames"]
+    interval = SPINNERS["weather"]["interval"]
+    assert isinstance(frames, list)
+    assert isinstance(interval, int)
+    interval_s = interval / 1000.0
+
+    current_time = 0.0
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=40,
+        color_system=None,
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+        get_time=lambda: current_time,
+    )
+    progress = Progress(
+        SpinnerColumn("weather"),
+        TextColumn("{task.description}"),
+        BarColumn(bar_width=10),
+        console=console,
+        get_time=lambda: current_time,
+        auto_refresh=False,
+    )
+    progress.add_task("Sync", total=100, completed=50)
+
+    seen_frames: list[str] = []
+    desc_offsets: list[int] = []
+    bar_offsets: list[int] = []
+    for idx, expected_frame in enumerate(frames):
+        current_time = 0.0 if idx == 0 else (idx + 0.1) * interval_s
+        buf.seek(0)
+        buf.truncate(0)
+        console.print(progress.make_tasks_table(progress.tasks))
+        lines = buf.getvalue().splitlines()
+        assert len(lines) == 1
+        line = lines[0]
+        assert line.startswith(
+            expected_frame
+        ), f"frame {idx}: expected prefix {expected_frame!r}, got {line!r}"
+        seen_frames.append(expected_frame)
+        desc_index = line.index("Sync")
+        bar_index = line.index("━")
+        desc_offsets.append(cell_len(line[:desc_index]))
+        bar_offsets.append(cell_len(line[:bar_index]))
+
+    assert len(seen_frames) == len(frames)
+    assert set(desc_offsets) == {4}
+    assert len(set(bar_offsets)) == 1
+
+
+def test_weather_spinner_status_line_count_stable_at_width_22(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Status('正在同步天气数据...', spinner='weather') keeps stable line count without 1<->2 height bouncing."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    label = "正在同步天气数据..."
+    assert cell_len(label) == 19  # 8 CJK chars (16) + '...' (3)
+    frames = SPINNERS["weather"]["frames"]
+    interval = SPINNERS["weather"]["interval"]
+    assert isinstance(frames, list)
+    assert isinstance(interval, int)
+    interval_s = interval / 1000.0
+
+    # At width=22: 3-cell frame + 1 space + 19-cell label = 23 > 22 -> always 2 lines (never bounces 1<->2).
+    for console_width, expected_lines in ((22, 2), (23, 1)):
+        current_time = 0.0
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=console_width,
+            color_system=None,
+            force_terminal=True,
+            legacy_windows=False,
+            _environ={},
+            get_time=lambda: current_time,
+        )
+        status = Status(label, spinner="weather", console=console)
+
+        line_counts: list[int] = []
+        for idx, expected_frame in enumerate(frames):
+            current_time = 0.0 if idx == 0 else (idx + 0.1) * interval_s
+            buf.seek(0)
+            buf.truncate(0)
+            console.print(status)
+            lines = buf.getvalue().splitlines()
+            assert lines[0].startswith(
+                f"{expected_frame} "
+            ), f"width={console_width}, frame {idx}: expected {expected_frame!r}, got {lines[0]!r}"
+            line_counts.append(len(lines))
+            if expected_lines == 1:
+                assert cell_len(lines[0]) == 23
+
+        assert set(line_counts) == {
+            expected_lines
+        }, f"width={console_width}: unstable line counts {line_counts}"
