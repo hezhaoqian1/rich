@@ -32,6 +32,6 @@ class Constrain(JupyterMixin):
         self, console: "Console", options: "ConsoleOptions"
     ) -> "Measurement":
         if self.width is not None:
-            options = options.update_width(self.width)
+            options = options.update_width(min(self.width, options.max_width))
         measurement = Measurement.get(console, options, self.renderable)
         return measurement
