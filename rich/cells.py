@@ -91,11 +91,15 @@ _PRE_RI_VERSIONS = frozenset({"4.1.0", "5.0.0", "5.1.0", "5.2.0"})
 
 # Modifiers that can change cell_len beyond summing individual character widths
 _SPECIAL_CELL_RE = re.compile(r"[\u200d\ufe0f\U0001f3fb-\U0001f3ff]")
+_SPECIAL_CELL_SPLIT_RE = re.compile(r"([\u200d\ufe0f\U0001f3fb-\U0001f3ff])")
+_special_cell_search = _SPECIAL_CELL_RE.search
+_special_cell_split = _SPECIAL_CELL_SPLIT_RE.split
 
 # Codepoints that require stateful grapheme clustering in split_graphemes
 _COMPLEX_GRAPHEME_RE = re.compile(
     r"[\u200d\ufe0f\U0001f1e6-\U0001f1ff\U0001f3fb-\U0001f3ff]"
 )
+_complex_grapheme_search = _COMPLEX_GRAPHEME_RE.search
 
 # Provably width == 2 across ALL 21 Unicode versions (4.1.0..17.0.0), disjoint from
 # zero-width, combining, ZWJ, VS16, RI, skin-tone, and narrow_to_wide codepoints:
@@ -108,6 +112,7 @@ _COMPLEX_GRAPHEME_RE = re.compile(
 _DOUBLE_CELL_RE = re.compile(
     r"[\u3000-\u3029\u3041-\u3096\u309b-\u30ff\u3400-\u4db5\u4e00-\u9fbb\uac00-\ud7a3\uff01-\uff60\uffe0-\uffe6]+"
 )
+_double_cell_fullmatch = _DOUBLE_CELL_RE.fullmatch
 
 
 class CellTable(NamedTuple):
@@ -250,9 +255,10 @@ def cell_len(text: str, unicode_version: str = "auto") -> int:
     Returns:
         Length of string in terminal cells.
     """
-    if text.isascii() and text.isprintable():
-        return len(text)
-    if (text in _SINGLE_CELLS) if len(text) == 1 else _is_single_cell_widths(text):
+    if text.isascii():
+        if text.isprintable():
+            return len(text)
+    elif (text in _SINGLE_CELLS) if len(text) == 1 else _is_single_cell_widths(text):
         return len(text)
     resolved_version = (
         unicode_version
@@ -312,13 +318,20 @@ def _zwj_widen_and_vs16_character(
 
 def _cell_len_resolved(text: str, resolved_version: str) -> int:
     """Measure cell length for a resolved Unicode version, chunk-jumping between special modifiers."""
-    if _DOUBLE_CELL_RE.fullmatch(text) is not None:
+    if (
+        len(text) >= 16
+        and "\u3000" <= text[-1] <= "\uffe6"
+        and "\u3000" <= text[0] <= "\uffe6"
+        and " " not in text
+        and _double_cell_fullmatch(text) is not None
+    ):
         return len(text) * 2
     get_char_size = _get_char_size_for_version(resolved_version)
-    first_match = _SPECIAL_CELL_RE.search(text)
-    if first_match is None:
+    if _special_cell_search(text) is None:
         return sum(map(get_char_size, text))
 
+    parts = _special_cell_split(text)
+    part_count = len(parts)
     cell_table = _load_cell_table(resolved_version)
     narrow_to_wide = cell_table.narrow_to_wide
     widen_emoji = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
@@ -327,74 +340,122 @@ def _cell_len_resolved(text: str, resolved_version: str) -> int:
     zwj_widen_fn = _zwj_widen_and_vs16_character
     narrow_modifier_bases = _NARROW_EMOJI_MODIFIER_BASES
     total_width = 0
+    has_visible = False
     last_measured_character: str | None = None
     last_character_width = 0
+    pending_chunks: list[str] = []
+    append_chunk = pending_chunks.append
 
-    pos = 0
-    character_count = len(text)
+    idx = 0
+    skip_first = False
+    while idx < part_count:
+        chunk: str = parts[idx]
+        start = 1 if skip_first else 0
+        skip_first = False
+        chunk_len = len(chunk) - start
 
-    for match in _SPECIAL_CELL_RE.finditer(text, first_match.start()):
-        special_index = match.start()
-        if special_index < pos:
-            continue
-        if special_index > pos:
-            if special_index == pos + 1:
-                prev_character = text[pos]
+        if idx + 1 >= part_count:
+            if chunk_len > 0:
+                tail = chunk[start:] if start else chunk
+                if tail.isascii() and tail.isprintable():
+                    total_width += chunk_len
+                else:
+                    append_chunk(tail)
+            break
+
+        if chunk_len > 0:
+            if chunk_len == 1:
+                prev_character = chunk[start]
                 if prev_width := get_char_size(prev_character):
                     total_width += prev_width
+                    has_visible = True
                     last_measured_character = prev_character
                     last_character_width = prev_width
                 else:
                     last_measured_character = None
                     last_character_width = 0
             else:
-                chunk = text[pos:special_index]
-                if chunk.isascii() and chunk.isprintable():
-                    total_width += len(chunk)
-                    last_measured_character = chunk[-1]
-                    last_character_width = 1
-                else:
-                    total_width += sum(map(get_char_size, chunk))
-                    prev_character = chunk[-1]
-                    if prev_width := get_char_size(prev_character):
-                        last_measured_character = prev_character
-                        last_character_width = prev_width
+                prev_character = chunk[-1]
+                prefix = chunk[start:-1]
+                if prev_width := get_char_size(prev_character):
+                    total_width += prev_width
+                    has_visible = True
+                    last_measured_character = prev_character
+                    last_character_width = prev_width
+                    if prefix.isascii() and prefix.isprintable():
+                        total_width += chunk_len - 1
                     else:
-                        last_measured_character = None
-                        last_character_width = 0
-
-        character = text[special_index]
-        if character == "\u200d":
-            if total_width and special_index + 1 < character_count:
-                joined_character = text[special_index + 1]
-                if can_zwj_join(joined_character, pair_regional_indicators):
-                    if last_measured_character is not None:
-                        zwj_widen, last_measured_character = zwj_widen_fn(
-                            last_measured_character,
-                            joined_character,
-                            narrow_to_wide,
-                            widen_emoji,
-                            get_char_size,
-                        )
-                        total_width += zwj_widen
-                    last_character_width = 0
-                    pos = special_index + 2
+                        append_chunk(prefix)
                 else:
                     last_measured_character = None
-                    pos = special_index + 1
-            else:
-                last_measured_character = None
-                pos = special_index + 1
+                    last_character_width = 0
+                    if prefix.isascii() and prefix.isprintable():
+                        total_width += chunk_len - 1
+                        has_visible = True
+                    elif not has_visible:
+                        prefix_width = sum(map(get_char_size, prefix))
+                        total_width += prefix_width
+                        if prefix_width:
+                            has_visible = True
+                    else:
+                        append_chunk(prefix)
+
+        character: str = parts[idx + 1]
+        if character == "\u200d":
+            if has_visible:
+                next_chunk: str = parts[idx + 2]
+                if next_chunk:
+                    joined_character = next_chunk[0]
+                    if (
+                        "\U0001f200" <= joined_character <= "\U0001ffff"
+                        or "\u2600" <= joined_character < "\u2e80"
+                        or can_zwj_join(joined_character, pair_regional_indicators)
+                    ):
+                        if last_measured_character is not None:
+                            zwj_widen, last_measured_character = zwj_widen_fn(
+                                last_measured_character,
+                                joined_character,
+                                narrow_to_wide,
+                                widen_emoji,
+                                get_char_size,
+                            )
+                            total_width += zwj_widen
+                        last_character_width = 0
+                        skip_first = True
+                        idx += 2
+                        continue
+                elif idx + 3 < part_count:
+                    joined_character = parts[idx + 3]
+                    if (
+                        "\U0001f200" <= joined_character <= "\U0001ffff"
+                        or "\u2600" <= joined_character < "\u2e80"
+                        or can_zwj_join(joined_character, pair_regional_indicators)
+                    ):
+                        if last_measured_character is not None:
+                            zwj_widen, last_measured_character = zwj_widen_fn(
+                                last_measured_character,
+                                joined_character,
+                                narrow_to_wide,
+                                widen_emoji,
+                                get_char_size,
+                            )
+                            total_width += zwj_widen
+                        last_character_width = 0
+                        idx += 4
+                        continue
+            last_measured_character = None
+            idx += 2
         elif character == "\ufe0f":
             if last_measured_character:
                 total_width += last_measured_character in narrow_to_wide
                 last_measured_character = None
-            pos = special_index + 1
+            idx += 2
         else:
             if character_width := get_char_size(character):
                 last_measured_character = character
                 last_character_width = character_width
                 total_width += character_width
+                has_visible = True
             else:
                 if (
                     widen_emoji
@@ -403,14 +464,19 @@ def _cell_len_resolved(text: str, resolved_version: str) -> int:
                 ):
                     total_width += 1
                 last_measured_character = None
-            pos = special_index + 1
+            idx += 2
 
-    if pos < character_count:
-        tail = text[pos:]
-        if tail.isascii() and tail.isprintable():
-            total_width += len(tail)
-        else:
-            total_width += sum(map(get_char_size, tail))
+    if pending_chunks:
+        total_width += sum(
+            map(
+                get_char_size,
+                (
+                    pending_chunks[0]
+                    if len(pending_chunks) == 1
+                    else "".join(pending_chunks)
+                ),
+            )
+        )
 
     return total_width
 
@@ -425,9 +491,10 @@ def _cell_len(text: str, unicode_version: str) -> int:
     Returns:
         Length of string in terminal cells.
     """
-    if text.isascii() and text.isprintable():
-        return len(text)
-    if (text in _SINGLE_CELLS) if len(text) == 1 else _is_single_cell_widths(text):
+    if text.isascii():
+        if text.isprintable():
+            return len(text)
+    elif (text in _SINGLE_CELLS) if len(text) == 1 else _is_single_cell_widths(text):
         return len(text)
     resolved_version = (
         unicode_version
@@ -459,7 +526,12 @@ def split_graphemes(
     if text.isascii() and text.isprintable():
         length = len(text)
         return ([(index, index + 1, 1) for index in range(length)], length)
-    if _DOUBLE_CELL_RE.fullmatch(text) is not None:
+    if (
+        "\u3000" <= text[-1] <= "\uffe6"
+        and "\u3000" <= text[0] <= "\uffe6"
+        and " " not in text
+        and _double_cell_fullmatch(text) is not None
+    ):
         length = len(text)
         return ([(index, index + 1, 2) for index in range(length)], length * 2)
 
@@ -473,7 +545,7 @@ def split_graphemes(
     append = spans.append
     total_width = 0
 
-    if _COMPLEX_GRAPHEME_RE.search(text) is None:
+    if _complex_grapheme_search(text) is None:
         for index, character in enumerate(text):
             if character_width := get_char_size(character):
                 append((index, index + 1, character_width))
@@ -796,9 +868,17 @@ def chop_cells(text: str, width: int, unicode_version: str = "auto") -> list[str
     """
     if width <= 0:
         return []
-    if (text.isascii() and text.isprintable()) or _is_single_cell_widths(text):
+    if text.isascii():
+        if text.isprintable():
+            return [text[index : index + width] for index in range(0, len(text), width)]
+    elif _is_single_cell_widths(text):
         return [text[index : index + width] for index in range(0, len(text), width)]
-    if _DOUBLE_CELL_RE.fullmatch(text) is not None:
+    if (
+        "\u3000" <= text[-1] <= "\uffe6"
+        and "\u3000" <= text[0] <= "\uffe6"
+        and " " not in text
+        and _double_cell_fullmatch(text) is not None
+    ):
         step = (width >> 1) or 1
         return [text[index : index + step] for index in range(0, len(text), step)]
     spans, _ = split_graphemes(text, unicode_version)

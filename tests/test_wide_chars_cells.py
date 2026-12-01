@@ -2577,3 +2577,109 @@ def test_double_cell_fast_path_parity_all_21_versions() -> None:
             )
     assert cell_len("\u9fbc", "4.1.0") == 1
     assert cell_len("\u9fbc", "17.0.0") == 2
+
+
+def test_double_cell_prefilter_skips_mixed_and_preserves_21_version_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """O(1) prefilter skips _DOUBLE_CELL_RE on mixed/short strings while keeping pure-CJK fast path and 21-version parity."""
+    fullmatch_calls: list[str] = []
+    real_fullmatch = cells_module._DOUBLE_CELL_RE.fullmatch
+
+    def spy_fullmatch(text: str) -> object:
+        fullmatch_calls.append(text)
+        return real_fullmatch(text)
+
+    monkeypatch.setattr(cells_module, "_double_cell_fullmatch", spy_fullmatch)
+
+    cell_len_resolved = cells_module._cell_len_resolved
+
+    mixed_strings = (
+        "2026-12-01 INFO 东京节点部署完成 🚀",
+        "简体中文日志消息: status=200 ok",
+        "中文测试 status=200 日本語测试",
+        "部署成功 🚀 東京サーバー (cafe\u0301) — 🇨🇳/🇺🇸 状態: ✅",
+        "中文テスト🚀cafe\u0301❤️‍🔥🇨🇳 " * 40,
+        "a" * 1000 + "❤️",
+        "a" * 1000 + "👩\u200d🔧",
+    )
+    for sample in mixed_strings:
+        assert cell_len_resolved(sample, "17.0.0") == _ref_cell_len_char_by_char(
+            sample, "17.0.0"
+        )
+        assert split_graphemes(sample, "17.0.0") == _ref_split_graphemes_char_by_char(
+            sample, "17.0.0"
+        )
+        assert chop_cells(sample, 10, "17.0.0") == chop_cells(sample, 10, "17.0.0")
+
+    # Short pure-CJK strings (< 16 chars) also bypass regex overhead in _cell_len_resolved
+    for short_cjk in ("中", "中文", "中文测试", "中" * 15):
+        assert cell_len_resolved(short_cjk, "17.0.0") == len(short_cjk) * 2
+
+    assert fullmatch_calls == []
+
+    # Long pure-CJK strings (>= 16 chars) DO take _double_cell_fullmatch in _cell_len_resolved
+    long_cjk_16 = "中文测试日本語한국어ＡＢＣ中文测"
+    long_cjk_600 = ("现代终端排版系统需要精确处理简体中文繁體中文日本語한국어。" * 21)[
+        :600
+    ]
+    assert len(long_cjk_16) == 16
+    assert len(long_cjk_600) == 600
+    assert cell_len_resolved(long_cjk_16, "17.0.0") == 32
+    assert cell_len_resolved(long_cjk_600, "17.0.0") == 1200
+    assert fullmatch_calls == [long_cjk_16, long_cjk_600]
+
+    # Pure-CJK strings (including short ones) still take _double_cell_fullmatch in split_graphemes & chop_cells
+    fullmatch_calls.clear()
+    assert split_graphemes("中文测试", "17.0.0") == (
+        [(0, 1, 2), (1, 2, 2), (2, 3, 2), (3, 4, 2)],
+        8,
+    )
+    assert chop_cells("中文测试", 4, "17.0.0") == ["中文", "测试"]
+    assert fullmatch_calls == ["中文测试", "中文测试"]
+
+    # Boundary strings passing O(1) endpoint/space prefilter with interior excluded codepoints,
+    # plus complex ZWJ / VS16 / skin-tone / leading-zero-width sequences across ALL 21 versions
+    tricky_parity_samples = (
+        *mixed_strings,
+        "中" * 15,
+        long_cjk_16,
+        "中" * 17,
+        "中" * 64,
+        long_cjk_600,
+        "中" * 15 + "\u9fbc",
+        "中" * 8 + "\u9fbc" + "中" * 8,
+        "中" * 8 + "a" + "中" * 8,
+        "中" * 8 + "\u3099" + "中" * 8,
+        "中" * 8 + "\u302a" + "中" * 8,
+        "中" * 8 + "\u200d" + "中" * 8,
+        "中" * 8 + "\ufe0f" + "中" * 8,
+        "中" * 8 + "🚀" + "中" * 8,
+        "\u200b\u200d😀",
+        "a\u200b\u200d😀",
+        "\u200b\u200c\u200d😀",
+        "❤\u200d\ufe0f",
+        "❤\ufe0f\u200d\ufe0f",
+        "❤\u200d❤\ufe0f",
+        "❤\u200d🔥",
+        "❤\u200d\u200d🔥",
+        "a\u200d\U0001f3fb",
+        "\U0001f3fb\u200d😀",
+        "\u261d\U0001f3fd\U0001f3fb",
+        "👨\u200d👩\u200d👧\u200d👦",
+        "👩\U0001f3fd\u200d\u2764\ufe0f\u200d💋\u200d👨\U0001f3fb",
+        "😀\u200d",
+        "😀\u200da\ufe0f",
+        "😀\u200da\u200db",
+        "😀\u200d\x00\ufe0f",
+        "😀\u200d\x00\u200d😀",
+        "😀\u200da\x00\u200d😀",
+    )
+    monkeypatch.undo()
+    for version in UNICODE_VERSIONS:
+        for sample in tricky_parity_samples:
+            expected = _ref_cell_len_char_by_char(sample, version)
+            assert (
+                cell_len_resolved(sample, version) == expected
+            ), f"ver={version} sample={sample!r}"
+            assert cell_len(sample, version) == expected
