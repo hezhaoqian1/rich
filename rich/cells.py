@@ -91,9 +91,7 @@ _PRE_RI_VERSIONS = frozenset({"4.1.0", "5.0.0", "5.1.0", "5.2.0"})
 
 # Modifiers that can change cell_len beyond summing individual character widths
 _SPECIAL_CELL_RE = re.compile(r"[\u200d\ufe0f\U0001f3fb-\U0001f3ff]")
-_SPECIAL_CELL_SPLIT_RE = re.compile(r"([\u200d\ufe0f\U0001f3fb-\U0001f3ff])")
 _special_cell_search = _SPECIAL_CELL_RE.search
-_special_cell_split = _SPECIAL_CELL_SPLIT_RE.split
 
 # Codepoints that require stateful grapheme clustering in split_graphemes
 _COMPLEX_GRAPHEME_RE = re.compile(
@@ -327,11 +325,11 @@ def _cell_len_resolved(text: str, resolved_version: str) -> int:
     ):
         return len(text) * 2
     get_char_size = _get_char_size_for_version(resolved_version)
-    if _special_cell_search(text) is None:
+    match = _special_cell_search(text)
+    if match is None:
         return sum(map(get_char_size, text))
 
-    parts = _special_cell_split(text)
-    part_count = len(parts)
+    search = _special_cell_search
     cell_table = _load_cell_table(resolved_version)
     narrow_to_wide = cell_table.narrow_to_wide
     widen_emoji = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
@@ -339,6 +337,8 @@ def _cell_len_resolved(text: str, resolved_version: str) -> int:
     can_zwj_join = _can_zwj_join
     zwj_widen_fn = _zwj_widen_and_vs16_character
     narrow_modifier_bases = _NARROW_EMOJI_MODIFIER_BASES
+    text_len = len(text)
+    seg_start = 0
     total_width = 0
     has_visible = False
     last_measured_character: str | None = None
@@ -346,26 +346,12 @@ def _cell_len_resolved(text: str, resolved_version: str) -> int:
     pending_chunks: list[str] = []
     append_chunk = pending_chunks.append
 
-    idx = 0
-    skip_first = False
-    while idx < part_count:
-        chunk: str = parts[idx]
-        start = 1 if skip_first else 0
-        skip_first = False
-        chunk_len = len(chunk) - start
-
-        if idx + 1 >= part_count:
-            if chunk_len > 0:
-                tail = chunk[start:] if start else chunk
-                if tail.isascii() and tail.isprintable():
-                    total_width += chunk_len
-                else:
-                    append_chunk(tail)
-            break
-
+    while match is not None:
+        mod_pos = match.start()
+        chunk_len = mod_pos - seg_start
         if chunk_len > 0:
             if chunk_len == 1:
-                prev_character = chunk[start]
+                prev_character = text[seg_start]
                 if prev_width := get_char_size(prev_character):
                     total_width += prev_width
                     has_visible = True
@@ -375,8 +361,8 @@ def _cell_len_resolved(text: str, resolved_version: str) -> int:
                     last_measured_character = None
                     last_character_width = 0
             else:
-                prev_character = chunk[-1]
-                prefix = chunk[start:-1]
+                prev_character = text[mod_pos - 1]
+                prefix = text[seg_start : mod_pos - 1]
                 if prev_width := get_char_size(prev_character):
                     total_width += prev_width
                     has_visible = True
@@ -400,12 +386,12 @@ def _cell_len_resolved(text: str, resolved_version: str) -> int:
                     else:
                         append_chunk(prefix)
 
-        character: str = parts[idx + 1]
-        if character == "\u200d":
-            if has_visible:
-                next_chunk: str = parts[idx + 2]
-                if next_chunk:
-                    joined_character = next_chunk[0]
+        pos = mod_pos
+        while pos < text_len:
+            character = text[pos]
+            if character == "\u200d":
+                if has_visible and pos + 1 < text_len:
+                    joined_character = text[pos + 1]
                     if (
                         "\U0001f200" <= joined_character <= "\U0001ffff"
                         or "\u2600" <= joined_character < "\u2e80"
@@ -421,50 +407,41 @@ def _cell_len_resolved(text: str, resolved_version: str) -> int:
                             )
                             total_width += zwj_widen
                         last_character_width = 0
-                        skip_first = True
-                        idx += 2
+                        pos += 2
                         continue
-                elif idx + 3 < part_count:
-                    joined_character = parts[idx + 3]
-                    if (
-                        "\U0001f200" <= joined_character <= "\U0001ffff"
-                        or "\u2600" <= joined_character < "\u2e80"
-                        or can_zwj_join(joined_character, pair_regional_indicators)
-                    ):
-                        if last_measured_character is not None:
-                            zwj_widen, last_measured_character = zwj_widen_fn(
-                                last_measured_character,
-                                joined_character,
-                                narrow_to_wide,
-                                widen_emoji,
-                                get_char_size,
-                            )
-                            total_width += zwj_widen
-                        last_character_width = 0
-                        idx += 4
-                        continue
-            last_measured_character = None
-            idx += 2
-        elif character == "\ufe0f":
-            if last_measured_character:
-                total_width += last_measured_character in narrow_to_wide
                 last_measured_character = None
-            idx += 2
-        else:
-            if character_width := get_char_size(character):
-                last_measured_character = character
-                last_character_width = character_width
-                total_width += character_width
-                has_visible = True
+                pos += 1
+            elif character == "\ufe0f":
+                if last_measured_character is not None:
+                    total_width += last_measured_character in narrow_to_wide
+                    last_measured_character = None
+                pos += 1
+            elif "\U0001f3fb" <= character <= "\U0001f3ff":
+                if character_width := get_char_size(character):
+                    last_measured_character = character
+                    last_character_width = character_width
+                    total_width += character_width
+                    has_visible = True
+                else:
+                    if (
+                        widen_emoji
+                        and last_character_width == 1
+                        and last_measured_character in narrow_modifier_bases
+                    ):
+                        total_width += 1
+                    last_measured_character = None
+                pos += 1
             else:
-                if (
-                    widen_emoji
-                    and last_character_width == 1
-                    and last_measured_character in narrow_modifier_bases
-                ):
-                    total_width += 1
-                last_measured_character = None
-            idx += 2
+                break
+        seg_start = pos
+        match = search(text, seg_start) if seg_start < text_len else None
+
+    if seg_start < text_len:
+        tail = text[seg_start:]
+        if tail.isascii() and tail.isprintable():
+            total_width += text_len - seg_start
+        else:
+            append_chunk(tail)
 
     if pending_chunks:
         total_width += sum(

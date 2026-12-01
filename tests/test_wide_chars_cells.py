@@ -2604,13 +2604,22 @@ def test_double_cell_prefilter_skips_mixed_and_preserves_21_version_parity(
         "a" * 1000 + "👩\u200d🔧",
     )
     for sample in mixed_strings:
-        assert cell_len_resolved(sample, "17.0.0") == _ref_cell_len_char_by_char(
-            sample, "17.0.0"
-        )
-        assert split_graphemes(sample, "17.0.0") == _ref_split_graphemes_char_by_char(
-            sample, "17.0.0"
-        )
-        assert chop_cells(sample, 10, "17.0.0") == chop_cells(sample, 10, "17.0.0")
+        ref_spans, ref_len = _ref_split_graphemes_char_by_char(sample, "17.0.0")
+        assert cell_len_resolved(sample, "17.0.0") == ref_len
+        assert ref_len == _ref_cell_len_char_by_char(sample, "17.0.0")
+        assert split_graphemes(sample, "17.0.0") == (ref_spans, ref_len)
+        expected_lines: list[str] = []
+        line_size = 0
+        line_offset = 0
+        for start, _end, cell_size in ref_spans:
+            if line_size and line_size + cell_size > 10:
+                expected_lines.append(sample[line_offset:start])
+                line_offset = start
+                line_size = 0
+            line_size += cell_size
+        if line_size:
+            expected_lines.append(sample[line_offset:])
+        assert chop_cells(sample, 10, "17.0.0") == expected_lines
 
     # Short pure-CJK strings (< 16 chars) also bypass regex overhead in _cell_len_resolved
     for short_cjk in ("中", "中文", "中文测试", "中" * 15):
@@ -2683,3 +2692,69 @@ def test_double_cell_prefilter_skips_mixed_and_preserves_21_version_parity(
                 cell_len_resolved(sample, version) == expected
             ), f"ver={version} sample={sample!r}"
             assert cell_len(sample, version) == expected
+
+
+def test_cell_len_resolved_single_pass_modifier_chains_all_21_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-pass _cell_len_resolved removes double-scan split regex and matches all 21 versions."""
+    assert not hasattr(cells_module, "_SPECIAL_CELL_SPLIT_RE")
+    assert not hasattr(cells_module, "_special_cell_split")
+
+    cell_len_resolved = cells_module._cell_len_resolved
+
+    single_chain_samples = (
+        "❤\u200d☠\ufe0f",
+        "☝\ufe0f\U0001f3fd",
+        "☝\U0001f3fd\U0001f3fd",
+        "🏳\ufe0f\u200d🌈",
+        "🏴\u200d☠\ufe0f",
+        "👨\u200d👩\u200d👧\u200d👦",
+        "👩\U0001f3fd\u200d\u2764\ufe0f\u200d💋\u200d👨\U0001f3fb",
+    )
+
+    search_calls: list[tuple[str, int]] = []
+    real_search = cells_module._SPECIAL_CELL_RE.search
+
+    def spy_search(text: str, pos: int = 0) -> object:
+        search_calls.append((text, pos))
+        return real_search(text, pos)
+
+    monkeypatch.setattr(cells_module, "_special_cell_search", spy_search)
+    for sample in single_chain_samples:
+        search_calls.clear()
+        assert cell_len_resolved(sample, "17.0.0") == _ref_cell_len_char_by_char(
+            sample, "17.0.0"
+        )
+        assert search_calls == [(sample, 0)], f"Extra regex calls for {sample!r}"
+    monkeypatch.undo()
+
+    adjacent_modifier_samples = (
+        *single_chain_samples,
+        "😀\u200d ",
+        "😀\u200d🇨🇳",
+        "\x00\u200d😀",
+        "a\x00\u200d😀",
+        "中\x00\u200d😀",
+        "\x00\x00\u200d😀",
+        "👨‍👩‍👧‍👦中文",
+        "👨‍👩‍👧‍👦a",
+        "❤\u200d☠\ufe0f 中文 ❤\u200d☠\ufe0f",
+        "\ufe0f\u200d😀",
+        "\u200d\ufe0f",
+        "\U0001f3fb",
+        "a" * 600 + "❤\u200d☠\ufe0f" + "中" * 10 + "🏳\ufe0f\u200d🌈",
+        "中文テスト🚀cafe\u0301❤️‍🔥🇨🇳 " * 40,
+    )
+
+    for version in UNICODE_VERSIONS:
+        for sample in adjacent_modifier_samples:
+            expected = _ref_cell_len_char_by_char(sample, version)
+            assert (
+                cell_len_resolved(sample, version) == expected
+            ), f"ver={version} sample={sample!r}"
+            assert cell_len(sample, version) == expected
+            assert _cell_len(sample, version) == expected
+            if len(sample) <= 64:
+                _, grapheme_width = split_graphemes(sample, version)
+                assert grapheme_width == expected
