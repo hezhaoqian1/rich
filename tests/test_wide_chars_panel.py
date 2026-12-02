@@ -2452,3 +2452,634 @@ def test_panel_title_and_subtitle_inline_links_override_base_style_and_link() ->
     assert narrow_subtitle_seg.style.color == Style.parse("green").color
     assert narrow_subtitle_seg.style.bold is True
     assert narrow_subtitle_seg.style.link == "https://sub.example"
+
+
+@pytest.mark.parametrize(
+    "align,expected_top,expected_bottom",
+    [
+        ("left", "╭─ 系统监控──╮", "╰─ 系统监控──╯"),
+        ("center", "╭─ 系统监控──╮", "╰─ 系统监控──╯"),
+        ("right", "╭── 系统监控─╮", "╰── 系统监控─╯"),
+    ],
+)
+def test_panel_crop_does_not_tear_cjk_dash_or_ellipsis_pairs(
+    align: AlignMethod, expected_top: str, expected_bottom: str
+) -> None:
+    """Default crop truncation backs up instead of tearing exact 2-char '——' or '……' pairs."""
+    for overflow in ("crop", "fold", "ignore"):
+        overflow_mode: OverflowMethod = overflow
+        title = Text("系统监控——东京", overflow=overflow_mode)
+        subtitle = Text("系统监控……东京", overflow=overflow_mode)
+        console = _make_console(width=40)
+        console.print(
+            Panel(
+                "内容",
+                title=title,
+                title_align=align,
+                subtitle=subtitle,
+                subtitle_align=align,
+                width=14,
+            )
+        )
+        lines = console.export_text(styles=False).splitlines()
+
+        assert len(lines) == 3
+        assert [cell_len(line) for line in lines] == [14, 14, 14]
+        assert lines[0] == expected_top
+        assert lines[2] == expected_bottom
+        assert title.overflow == overflow_mode
+        assert subtitle.overflow == overflow_mode
+
+    # Plain string title/subtitle (default crop) matches identically
+    con_str = _make_console(width=40)
+    con_str.print(
+        Panel(
+            "内容",
+            title="系统监控——东京",
+            title_align=align,
+            subtitle="系统监控……东京",
+            subtitle_align=align,
+            width=14,
+        )
+    )
+    str_lines = con_str.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in str_lines] == [14, 14, 14]
+    assert str_lines[0] == expected_top
+    assert str_lines[2] == expected_bottom
+
+
+@pytest.mark.parametrize(
+    "align,expected_top,expected_bottom",
+    [
+        ("left", "╭─ 系统监控…──╮", "╰─ 系统监控…──╯"),
+        ("center", "╭─ 系统监控…──╮", "╰─ 系统监控…──╯"),
+        ("right", "╭── 系统监控…─╮", "╰── 系统监控…─╯"),
+    ],
+)
+def test_panel_ellipsis_does_not_tear_cjk_dash_or_ellipsis_pairs(
+    align: AlignMethod, expected_top: str, expected_bottom: str
+) -> None:
+    """Explicit overflow='ellipsis' backs up instead of tearing exact 2-char '——' or '……' pairs."""
+    title = Text("系统监控——东京", overflow="ellipsis")
+    subtitle = Text("系统监控……东京", overflow="ellipsis")
+    console = _make_console(width=40)
+    console.print(
+        Panel(
+            "内容",
+            title=title,
+            title_align=align,
+            subtitle=subtitle,
+            subtitle_align=align,
+            width=15,
+        )
+    )
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 3
+    assert [cell_len(line) for line in lines] == [15, 15, 15]
+    assert lines[0] == expected_top
+    assert lines[2] == expected_bottom
+    assert title.overflow == "ellipsis"
+    assert subtitle.overflow == "ellipsis"
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+def test_panel_narrow_unpad_fallback_preserves_leading_cjk_pairs(
+    align: AlignMethod,
+) -> None:
+    """Narrow panels unpad leading '——' / '……' pairs cleanly instead of tearing them, and solid-fallback when too narrow."""
+    # Crop at width=6: unpads to intact '——' / '……' instead of ' —' / ' …'
+    con_crop_6 = _make_console(width=40)
+    con_crop_6.print(
+        Panel(
+            "x",
+            title="——东京",
+            title_align=align,
+            subtitle="……东京",
+            subtitle_align=align,
+            width=6,
+        )
+    )
+    crop_6 = con_crop_6.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in crop_6] == [6, 6, 6]
+    assert crop_6[0] == "╭─——─╮"
+    assert crop_6[2] == "╰─……─╯"
+
+    # Crop at width=5: 1 cell cannot fit intact pair -> solid borders
+    con_crop_5 = _make_console(width=40)
+    con_crop_5.print(
+        Panel(
+            "x",
+            title="——东京",
+            title_align=align,
+            subtitle="……东京",
+            subtitle_align=align,
+            width=5,
+        )
+    )
+    crop_5 = con_crop_5.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in crop_5] == [5, 5, 5]
+    assert crop_5[0] == "╭───╮"
+    assert crop_5[2] == "╰───╯"
+
+    # Ellipsis at width=7: unpads to intact '——…' / '………' instead of ' —…' / ' ……'
+    con_ell_7 = _make_console(width=40)
+    con_ell_7.print(
+        Panel(
+            "x",
+            title=Text("——东京", overflow="ellipsis"),
+            title_align=align,
+            subtitle=Text("……东京", overflow="ellipsis"),
+            subtitle_align=align,
+            width=7,
+        )
+    )
+    ell_7 = con_ell_7.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in ell_7] == [7, 7, 7]
+    assert ell_7[0] == "╭─——…─╮"
+    assert ell_7[2] == "╰─………─╯"
+
+    # Ellipsis at width=6: 2 cells cannot fit intact pair + ellipsis -> solid borders
+    con_ell_6 = _make_console(width=40)
+    con_ell_6.print(
+        Panel(
+            "x",
+            title=Text("——东京", overflow="ellipsis"),
+            title_align=align,
+            subtitle=Text("……东京", overflow="ellipsis"),
+            subtitle_align=align,
+            width=6,
+        )
+    )
+    ell_6 = con_ell_6.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in ell_6] == [6, 6, 6]
+    assert ell_6[0] == "╭────╮"
+    assert ell_6[2] == "╰────╯"
+
+    # Zero-width prefix before '——' still unpads at width=6 and solid-falls-back at width=5
+    con_zwsp_6 = _make_console(width=40)
+    con_zwsp_6.print(
+        Panel(
+            "x",
+            title="\u200b——东京",
+            title_align=align,
+            subtitle="\u200b……东京",
+            subtitle_align=align,
+            width=6,
+        )
+    )
+    zwsp_6 = con_zwsp_6.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in zwsp_6] == [6, 6, 6]
+    assert zwsp_6[0] == "╭─\u200b——─╮"
+    assert zwsp_6[2] == "╰─\u200b……─╯"
+
+    con_zwsp_5 = _make_console(width=40)
+    con_zwsp_5.print(
+        Panel(
+            "x",
+            title="\u200b——东京",
+            title_align=align,
+            subtitle="\u200b……东京",
+            subtitle_align=align,
+            width=5,
+        )
+    )
+    zwsp_5 = con_zwsp_5.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in zwsp_5] == [5, 5, 5]
+    assert zwsp_5[0] == "╭───╮"
+    assert zwsp_5[2] == "╰───╯"
+
+    # Leading space before pair: width=6 solid border, width=7 unpads to intact " ——" / " ……"
+    con_sp_6 = _make_console(width=40)
+    con_sp_6.print(
+        Panel(
+            "x",
+            title=" ——东京",
+            title_align=align,
+            subtitle=" ……东京",
+            subtitle_align=align,
+            width=6,
+        )
+    )
+    sp_6 = con_sp_6.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in sp_6] == [6, 6, 6]
+    assert sp_6[0] == "╭────╮"
+    assert sp_6[2] == "╰────╯"
+
+    con_sp_7 = _make_console(width=40)
+    con_sp_7.print(
+        Panel(
+            "x",
+            title=" ——东京",
+            title_align=align,
+            subtitle=" ……东京",
+            subtitle_align=align,
+            width=7,
+        )
+    )
+    sp_7 = con_sp_7.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in sp_7] == [7, 7, 7]
+    assert sp_7[0] == "╭─ ——─╮"
+    assert sp_7[2] == "╰─ ……─╯"
+
+
+def test_panel_cjk_pair_edge_cases_single_intact_triple_zwj_and_unpadded_literal_ellipsis() -> (
+    None
+):
+    """Single '—'/'…', intact pairs, 3-char runs, ZWJ-joined dashes, and unpadded literal '……' keep exact widths."""
+    # 1. Single '—' and '…' are preserved (not backed up)
+    con_single_crop = _make_console(width=40)
+    con_single_crop.print(
+        Panel("内容", title="系统监控—东京", subtitle="系统监控…东京", width=14)
+    )
+    single_crop = con_single_crop.export_text(styles=False).splitlines()
+    assert single_crop[0] == "╭─ 系统监控—─╮"
+    assert single_crop[2] == "╰─ 系统监控…─╯"
+
+    con_single_ell = _make_console(width=40)
+    con_single_ell.print(
+        Panel(
+            "内容",
+            title=Text("系统监控—东京", overflow="ellipsis"),
+            subtitle=Text("系统监控…东京", overflow="ellipsis"),
+            width=15,
+        )
+    )
+    single_ell = con_single_ell.export_text(styles=False).splitlines()
+    assert single_ell[0] == "╭─ 系统监控—…─╮"
+    assert single_ell[2] == "╰─ 系统监控……─╯"
+
+    # 2. Intact 2-char pairs when width fits both chars are preserved
+    con_intact_crop = _make_console(width=40)
+    con_intact_crop.print(
+        Panel("内容", title="系统监控——东京", subtitle="系统监控……东京", width=15)
+    )
+    intact_crop = con_intact_crop.export_text(styles=False).splitlines()
+    assert intact_crop[0] == "╭─ 系统监控——─╮"
+    assert intact_crop[2] == "╰─ 系统监控……─╯"
+
+    con_intact_ell = _make_console(width=40)
+    con_intact_ell.print(
+        Panel(
+            "内容",
+            title=Text("系统监控——东京", overflow="ellipsis"),
+            subtitle=Text("系统监控……东京", overflow="ellipsis"),
+            width=16,
+        )
+    )
+    intact_ell = con_intact_ell.export_text(styles=False).splitlines()
+    assert intact_ell[0] == "╭─ 系统监控——…─╮"
+    assert intact_ell[2] == "╰─ 系统监控………─╯"
+
+    # 3. 3-char runs ('———', '………') are NOT treated as 2-char pairs
+    con_triple_crop_14 = _make_console(width=40)
+    con_triple_crop_14.print(
+        Panel("内容", title="系统监控———东京", subtitle="系统监控………东京", width=14)
+    )
+    triple_crop_14 = con_triple_crop_14.export_text(styles=False).splitlines()
+    assert triple_crop_14[0] == "╭─ 系统监控—─╮"
+    assert triple_crop_14[2] == "╰─ 系统监控…─╯"
+
+    con_triple_crop_15 = _make_console(width=40)
+    con_triple_crop_15.print(
+        Panel("内容", title="系统监控———东京", subtitle="系统监控………东京", width=15)
+    )
+    triple_crop_15 = con_triple_crop_15.export_text(styles=False).splitlines()
+    assert triple_crop_15[0] == "╭─ 系统监控——─╮"
+    assert triple_crop_15[2] == "╰─ 系统监控……─╯"
+
+    con_triple_ell_15 = _make_console(width=40)
+    con_triple_ell_15.print(
+        Panel(
+            "内容",
+            title=Text("系统监控———东京", overflow="ellipsis"),
+            subtitle=Text("系统监控………东京", overflow="ellipsis"),
+            width=15,
+        )
+    )
+    triple_ell_15 = con_triple_ell_15.export_text(styles=False).splitlines()
+    assert triple_ell_15[0] == "╭─ 系统监控—…─╮"
+    assert triple_ell_15[2] == "╰─ 系统监控……─╯"
+
+    # 4. ZWJ immediately before '——' does not corrupt border width
+    for sample in ("😀\u200d——东京", "\u200d——东京"):
+        for overflow in ("crop", "ellipsis"):
+            overflow_mode: OverflowMethod = overflow
+            for width in range(5, 14):
+                con_zwj = _make_console(width=40)
+                con_zwj.print(
+                    Panel(
+                        "x",
+                        title=Text(sample, overflow=overflow_mode),
+                        subtitle=Text(sample, overflow=overflow_mode),
+                        width=width,
+                    )
+                )
+                zwj_lines = con_zwj.export_text(styles=False).splitlines()
+                assert [cell_len(line) for line in zwj_lines] == [width, width, width]
+
+    # 5. Literal '……' with surrounding whitespace/zero-width chars on standard & unpadded Panels keeps exact width
+    class _UnpaddedPairPanel(Panel):
+        @property
+        def _title(self) -> Text | None:
+            if self.title is None:
+                return None
+            text = (
+                Text.from_markup(self.title)
+                if isinstance(self.title, str)
+                else self.title.copy()
+            )
+            text.end = ""
+            text.no_wrap = True
+            return text
+
+        @property
+        def _subtitle(self) -> Text | None:
+            if self.subtitle is None:
+                return None
+            text = (
+                Text.from_markup(self.subtitle)
+                if isinstance(self.subtitle, str)
+                else self.subtitle.copy()
+            )
+            text.end = ""
+            text.no_wrap = True
+            return text
+
+    for align in ("left", "center", "right"):
+        align_method: AlignMethod = align
+        # Standard Panel with " ……  " at width=7 hits raw_pair_trimmed + fits_literal_ellipsis
+        con_std_lit = _make_console(width=40)
+        con_std_lit.print(
+            Panel(
+                "x",
+                title=Text(" ……  ", overflow="ellipsis"),
+                title_align=align_method,
+                subtitle=Text(" ……  ", overflow="ellipsis"),
+                subtitle_align=align_method,
+                width=7,
+            )
+        )
+        std_lit = con_std_lit.export_text(styles=False).splitlines()
+        assert [cell_len(line) for line in std_lit] == [7, 7, 7]
+
+        # Unpadded subclass with " …… \u200b" at width=7 hits padded_pair_trimmed + fits_literal_ellipsis
+        con_unp_lit = _make_console(width=40)
+        con_unp_lit.print(
+            _UnpaddedPairPanel(
+                "x",
+                title=Text(" …… \u200b", overflow="ellipsis"),
+                title_align=align_method,
+                subtitle=Text(" …… \u200b", overflow="ellipsis"),
+                subtitle_align=align_method,
+                width=7,
+            )
+        )
+        unp_lit = con_unp_lit.export_text(styles=False).splitlines()
+        assert [cell_len(line) for line in unp_lit] == [7, 7, 7]
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+def test_panel_cjk_pair_truncation_preserves_styles_and_spans(
+    align: AlignMethod,
+) -> None:
+    """Backing up split '——'/'……' pairs preserves base Text.style, inline spans, and border_style."""
+    console = _make_console(width=40)
+    border_style = Style.parse("yellow on black")
+    base_style = Style.parse("cyan on black")
+    green_style = Style.parse("green on black")
+    red_style = Style.parse("red on black")
+    blue_style = Style.parse("blue on black")
+
+    # 1. Crop backup at width=14: extra fill cell uses border_style, prefix keeps inline green span
+    crop_title = Text.assemble(
+        ("系统监控", "green"), ("——", "red"), ("东京", "blue"), style="cyan"
+    )
+    crop_subtitle = Text.assemble(
+        ("系统监控", "green"), ("……", "red"), ("东京", "blue"), style="cyan"
+    )
+    crop_lines = console.render_lines(
+        Panel(
+            "x",
+            title=crop_title,
+            title_align=align,
+            subtitle=crop_subtitle,
+            subtitle_align=align,
+            style="on black",
+            border_style="yellow",
+            width=14,
+        ),
+        console.options,
+        pad=False,
+    )
+    for line_idx, left_corner, right_corner in ((0, "╭", "╮"), (2, "╰", "╯")):
+        if align == "right":
+            assert crop_lines[line_idx] == [
+                Segment(f"{left_corner}─", border_style),
+                Segment("─", border_style),
+                Segment(" ", base_style),
+                Segment("系统监控", green_style),
+                Segment(f"─{right_corner}", border_style),
+            ]
+        else:
+            assert crop_lines[line_idx] == [
+                Segment(f"{left_corner}─", border_style),
+                Segment(" ", base_style),
+                Segment("系统监控", green_style),
+                Segment("─", border_style),
+                Segment(f"─{right_corner}", border_style),
+            ]
+
+    # 2. Ellipsis backup at width=15: '…' inherits split pair's red span, extra fill uses border_style
+    ell_title = Text.assemble(
+        ("系统监控", "green"),
+        ("——", "red"),
+        ("东京", "blue"),
+        style="cyan",
+        overflow="ellipsis",
+    )
+    ell_subtitle = Text.assemble(
+        ("系统监控", "green"),
+        ("……", "red"),
+        ("东京", "blue"),
+        style="cyan",
+        overflow="ellipsis",
+    )
+    ell_lines = console.render_lines(
+        Panel(
+            "x",
+            title=ell_title,
+            title_align=align,
+            subtitle=ell_subtitle,
+            subtitle_align=align,
+            style="on black",
+            border_style="yellow",
+            width=15,
+        ),
+        console.options,
+        pad=False,
+    )
+    for line_idx, left_corner, right_corner in ((0, "╭", "╮"), (2, "╰", "╯")):
+        if align == "right":
+            assert ell_lines[line_idx] == [
+                Segment(f"{left_corner}─", border_style),
+                Segment("─", border_style),
+                Segment(" ", base_style),
+                Segment("系统监控", green_style),
+                Segment("…", red_style),
+                Segment(f"─{right_corner}", border_style),
+            ]
+        else:
+            assert ell_lines[line_idx] == [
+                Segment(f"{left_corner}─", border_style),
+                Segment(" ", base_style),
+                Segment("系统监控", green_style),
+                Segment("…", red_style),
+                Segment("─", border_style),
+                Segment(f"─{right_corner}", border_style),
+            ]
+
+    # 3. Narrow unpad fallback keeps leading pair span aligned at index 0 (crop width=6 & ellipsis width=7)
+    unpad_crop_lines = console.render_lines(
+        Panel(
+            "x",
+            title=Text.assemble(("——", "red"), ("东京", "blue"), style="cyan"),
+            title_align=align,
+            subtitle=Text.assemble(("……", "red"), ("东京", "blue"), style="cyan"),
+            subtitle_align=align,
+            style="on black",
+            border_style="yellow",
+            width=6,
+        ),
+        console.options,
+        pad=False,
+    )
+    assert unpad_crop_lines[0] == [
+        Segment("╭─", border_style),
+        Segment("——", red_style),
+        Segment("─╮", border_style),
+    ]
+    assert unpad_crop_lines[2] == [
+        Segment("╰─", border_style),
+        Segment("……", red_style),
+        Segment("─╯", border_style),
+    ]
+
+    unpad_ell_lines = console.render_lines(
+        Panel(
+            "x",
+            title=Text.assemble(
+                ("——", "red"), ("东京", "blue"), style="cyan", overflow="ellipsis"
+            ),
+            title_align=align,
+            subtitle=Text.assemble(
+                ("……", "red"), ("东京", "blue"), style="cyan", overflow="ellipsis"
+            ),
+            subtitle_align=align,
+            style="on black",
+            border_style="yellow",
+            width=7,
+        ),
+        console.options,
+        pad=False,
+    )
+    assert unpad_ell_lines[0] == [
+        Segment("╭─", border_style),
+        Segment("——", red_style),
+        Segment("…", blue_style),
+        Segment("─╮", border_style),
+    ]
+    assert unpad_ell_lines[2] == [
+        Segment("╰─", border_style),
+        Segment("……", red_style),
+        Segment("…", blue_style),
+        Segment("─╯", border_style),
+    ]
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_panel_cjk_pairs_not_torn_across_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Across all 21 Unicode versions, Panel titles/subtitles never tear exact 2-char '——'/'……' pairs."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    aligns: tuple[AlignMethod, ...] = ("left", "center", "right")
+    console = _make_console(width=40)
+
+    for align in aligns:
+        # Crop at width=14 and narrow unpad at width=6
+        for width, title_str, subtitle_str, expected_top, expected_bottom in (
+            (
+                14,
+                "系统监控——东京",
+                "系统监控……东京",
+                "╭── 系统监控─╮" if align == "right" else "╭─ 系统监控──╮",
+                "╰── 系统监控─╯" if align == "right" else "╰─ 系统监控──╯",
+            ),
+            (6, "——东京", "……东京", "╭─——─╮", "╰─……─╯"),
+        ):
+            con = _make_console(width=40)
+            con.print(
+                Panel(
+                    "x",
+                    title=title_str,
+                    title_align=align,
+                    subtitle=subtitle_str,
+                    subtitle_align=align,
+                    width=width,
+                )
+            )
+            lines = con.export_text(styles=False).splitlines()
+            assert [cell_len(line) for line in lines] == [width, width, width]
+            assert lines[0] == expected_top
+            assert lines[2] == expected_bottom
+
+        # Ellipsis at width=15 and narrow unpad at width=7
+        for width, title_str, subtitle_str, expected_top, expected_bottom in (
+            (
+                15,
+                "系统监控——东京",
+                "系统监控……东京",
+                "╭── 系统监控…─╮" if align == "right" else "╭─ 系统监控…──╮",
+                "╰── 系统监控…─╯" if align == "right" else "╰─ 系统监控…──╯",
+            ),
+            (7, "——东京", "……东京", "╭─——…─╮", "╰─………─╯"),
+        ):
+            con = _make_console(width=40)
+            con.print(
+                Panel(
+                    "x",
+                    title=Text(title_str, overflow="ellipsis"),
+                    title_align=align,
+                    subtitle=Text(subtitle_str, overflow="ellipsis"),
+                    subtitle_align=align,
+                    width=width,
+                )
+            )
+            lines = con.export_text(styles=False).splitlines()
+            assert [cell_len(line) for line in lines] == [width, width, width]
+            assert lines[0] == expected_top
+            assert lines[2] == expected_bottom
+
+    # Exact width invariant across widths 5..18 for mixed pairs
+    for overflow in ("crop", "ellipsis"):
+        overflow_mode: OverflowMethod = overflow
+        for width in range(5, 19):
+            rendered_lines = console.render_lines(
+                Panel(
+                    "x",
+                    title=Text("系统监控——东京", overflow=overflow_mode),
+                    subtitle=Text("系统监控……东京", overflow=overflow_mode),
+                    width=width,
+                ),
+                console.options,
+                pad=False,
+            )
+            plain_lines = ["".join(seg.text for seg in line) for line in rendered_lines]
+            assert [cell_len(line) for line in plain_lines] == [width, width, width]
+            assert "系统监控—─" not in plain_lines[0]
+            assert "系统监控—…" not in plain_lines[0]
+            if overflow_mode == "crop":
+                assert "系统监控…─" not in plain_lines[2]
+            else:
+                assert "系统监控……─" not in plain_lines[2]

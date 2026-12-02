@@ -53,6 +53,23 @@ def _has_visible_content(text: str, known_cell_len: int | None = None) -> bool:
     return cell_len(stripped) > 0
 
 
+def _is_split_cjk_pair(source: str, prefix: str) -> bool:
+    """Return True if prefix splits an exact 2-char '——' or '……' pair in source."""
+    if not prefix:
+        return False
+    ch = prefix[-1]
+    if ch not in ("—", "…"):
+        return False
+    prefix_len = len(prefix)
+    return (
+        prefix_len < len(source)
+        and source.startswith(prefix)
+        and source[prefix_len] == ch
+        and (prefix_len < 2 or (prefix[-2] != ch and prefix[-2] != "\u200d"))
+        and (prefix_len + 1 >= len(source) or source[prefix_len + 1] != ch)
+    )
+
+
 class Panel(JupyterMixin):
     """A console renderable that draws a border around its contents.
 
@@ -266,11 +283,16 @@ class Panel(JupyterMixin):
                                 skip_padded = True
 
                     padded_prefix = ""
+                    padded_pair_trimmed = False
                     padded_survives = False
                     if not skip_padded and target_width > 0:
                         padded_prefix = split_text(padded_plain, target_width)[0]
+                        if _is_split_cjk_pair(padded_plain, padded_prefix):
+                            padded_prefix = padded_prefix[:-1]
+                            padded_pair_trimmed = True
                         padded_survives = _has_visible_content(
-                            padded_prefix, target_width
+                            padded_prefix,
+                            target_width - 1 if padded_pair_trimmed else target_width,
                         )
 
                     def fits_literal_ellipsis() -> bool:
@@ -284,7 +306,9 @@ class Panel(JupyterMixin):
                         )
 
                     if padded_survives:
-                        if (
+                        if padded_pair_trimmed:
+                            excess_space = 1
+                        elif (
                             is_ellipsis
                             and padded_prefix.endswith(" ")
                             and not padded_plain.startswith(padded_prefix)
@@ -309,12 +333,18 @@ class Panel(JupyterMixin):
                                 if target_width > 0
                                 else ""
                             )
+                            raw_pair_trimmed = _is_split_cjk_pair(raw_plain, raw_prefix)
+                            if raw_pair_trimmed:
+                                raw_prefix = raw_prefix[:-1]
                             raw_survives = target_width > 0 and _has_visible_content(
-                                raw_prefix, target_width
+                                raw_prefix,
+                                target_width - 1 if raw_pair_trimmed else target_width,
                             )
                             if not raw_survives and not fits_literal_ellipsis():
                                 return None
-                            if (
+                            if raw_pair_trimmed:
+                                excess_space = 1
+                            elif (
                                 is_ellipsis
                                 and raw_prefix.endswith(" ")
                                 and not raw_plain.startswith(raw_prefix)
@@ -332,7 +362,7 @@ class Panel(JupyterMixin):
                     else:
                         text.plain = f"{padded_prefix}…"
                         text.justify = None
-                        excess_space = 0
+                        excess_space = 1 if padded_pair_trimmed else 0
 
             if text.style:
                 resolved_style = console.get_style(text.style)
