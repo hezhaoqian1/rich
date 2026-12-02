@@ -67,6 +67,7 @@ class PromptBase(Generic[PromptType]):
             Text.from_markup(
                 prompt,
                 style="prompt",
+                emoji=self.console._emoji,
                 emoji_variant=self.console._emoji_variant,
             )
             if isinstance(prompt, str)

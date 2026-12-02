@@ -10,7 +10,7 @@ import pytest
 from rich.cells import cell_len
 from rich.console import Console
 from rich.emoji import EmojiVariant
-from rich.prompt import Confirm, IntPrompt, Prompt
+from rich.prompt import Confirm, FloatPrompt, IntPrompt, Prompt, PromptBase
 from rich.text import Text
 
 
@@ -42,6 +42,7 @@ def _bounded_stream(initial_value: str = "", *, max_eof: int = 0) -> TextIO:
 
 def _make_console(
     *,
+    emoji: bool = True,
     emoji_variant: EmojiVariant | None = None,
     markup: bool = True,
 ) -> tuple[Console, io.StringIO]:
@@ -53,6 +54,7 @@ def _make_console(
         force_terminal=False,
         legacy_windows=False,
         color_system=None,
+        emoji=emoji,
         emoji_variant=emoji_variant,
         markup=markup,
         _environ={},
@@ -330,3 +332,236 @@ def test_prompt_chinese_choices_case_insensitive_returns_canonical_casing(
         )
     else:
         assert buf.getvalue() == prompt_str
+
+
+@pytest.mark.parametrize(
+    ("prompt_text", "expected_plain", "emoji_variant"),
+    [
+        (
+            "请输入 Redis 键名 (示例 app:id:100)",
+            "请输入 Redis 键名 (示例 app:id:100)",
+            None,
+        ),
+        (
+            "[bold]请输入键名[/bold] (app:id:100 :ok: :100: :warning:)",
+            "请输入键名 (app:id:100 :ok: :100: :warning:)",
+            None,
+        ),
+        (
+            "[cyan]确认键名[/cyan] :id: :ok: :100: :warning:",
+            "确认键名 :id: :ok: :100: :warning:",
+            "emoji",
+        ),
+        (
+            "[cyan]确认键名[/cyan] :id: :ok: :100: :warning:",
+            "确认键名 :id: :ok: :100: :warning:",
+            "text",
+        ),
+    ],
+)
+def test_prompt_ask_console_emoji_false_preserves_shortcodes(
+    prompt_text: str,
+    expected_plain: str,
+    emoji_variant: EmojiVariant | None,
+) -> None:
+    console, buf = _make_console(emoji=False, emoji_variant=emoji_variant)
+
+    result = Prompt.ask(
+        prompt_text,
+        console=console,
+        default="app:id:100",
+        stream=_bounded_stream("app:id:200\n"),
+    )
+
+    assert result == "app:id:200"
+    assert buf.getvalue() == f"{expected_plain} (app:id:100): "
+
+    # Output prefix must match console.print() for the same prompt string.
+    ref_console, ref_buf = _make_console(emoji=False, emoji_variant=emoji_variant)
+    ref_console.print(prompt_text, end=" (app:id:100): ")
+    assert buf.getvalue() == ref_buf.getvalue()
+
+
+def test_prompt_console_emoji_false_still_applies_markup_spans() -> None:
+    console, _buf = _make_console(emoji=False)
+    prompt_obj = Prompt(
+        "[bold]请输入 Redis 键名[/bold] (示例 app:id:100 :ok: :100: :warning:)",
+        console=console,
+    )
+
+    assert (
+        prompt_obj.prompt.plain
+        == "请输入 Redis 键名 (示例 app:id:100 :ok: :100: :warning:)"
+    )
+    assert len(prompt_obj.prompt.spans) == 1
+    assert prompt_obj.prompt.spans[0].style == "bold"
+
+
+@pytest.mark.parametrize("markup", [True, False])
+@pytest.mark.parametrize("emoji_variant", [None, "emoji", "text"])
+def test_confirm_ask_console_emoji_false_preserves_shortcodes(
+    markup: bool,
+    emoji_variant: EmojiVariant | None,
+) -> None:
+    console, buf = _make_console(
+        emoji=False,
+        emoji_variant=emoji_variant,
+        markup=markup,
+    )
+
+    answer = Confirm.ask(
+        "[bold]确认清理 Redis 键[/bold] (示例 app:id:100 :ok: :100: :warning:)",
+        console=console,
+        default=True,
+        stream=_bounded_stream("invalid\ny\n"),
+    )
+
+    assert answer is True
+    expected_prompt = (
+        "确认清理 Redis 键 (示例 app:id:100 :ok: :100: :warning:) [y/n] (y): "
+    )
+    assert buf.getvalue() == (
+        f"{expected_prompt}Please enter Y or N\n{expected_prompt}"
+    )
+
+
+@pytest.mark.parametrize("emoji_variant", [None, "emoji", "text"])
+def test_int_prompt_ask_console_emoji_false_preserves_shortcodes(
+    emoji_variant: EmojiVariant | None,
+) -> None:
+    console, buf = _make_console(emoji=False, emoji_variant=emoji_variant)
+
+    result = IntPrompt.ask(
+        "[bold]请输入缓存 TTL[/bold] (键 app:id:100 / :ok: / :100: / :warning:)",
+        console=console,
+        default=60,
+        stream=_bounded_stream("bad\n120\n"),
+    )
+
+    assert result == 120
+    expected_prompt = "请输入缓存 TTL (键 app:id:100 / :ok: / :100: / :warning:) (60): "
+    assert buf.getvalue() == (
+        f"{expected_prompt}Please enter a valid integer number\n{expected_prompt}"
+    )
+
+
+@pytest.mark.parametrize("emoji_variant", [None, "emoji", "text"])
+def test_float_prompt_ask_console_emoji_false_preserves_shortcodes(
+    emoji_variant: EmojiVariant | None,
+) -> None:
+    console, buf = _make_console(emoji=False, emoji_variant=emoji_variant)
+
+    result = FloatPrompt.ask(
+        "[bold]请输入采样阈值[/bold] (指标 app:id:100 / :ok: / :100: / :warning:)",
+        console=console,
+        default=0.5,
+        stream=_bounded_stream("bad\n0.75\n"),
+    )
+
+    assert result == 0.75
+    expected_prompt = (
+        "请输入采样阈值 (指标 app:id:100 / :ok: / :100: / :warning:) (0.5): "
+    )
+    assert buf.getvalue() == (
+        f"{expected_prompt}Please enter a number\n{expected_prompt}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("emoji_variant", "id_emoji", "ok_emoji", "hundred_emoji", "warn_emoji"),
+    [
+        (None, "\U0001f194", "\U0001f197", "\U0001f4af", "\u26a0"),
+        (
+            "emoji",
+            "\U0001f194\ufe0f",
+            "\U0001f197\ufe0f",
+            "\U0001f4af\ufe0f",
+            "\u26a0\ufe0f",
+        ),
+        (
+            "text",
+            "\U0001f194\ufe0e",
+            "\U0001f197\ufe0e",
+            "\U0001f4af\ufe0e",
+            "\u26a0\ufe0e",
+        ),
+    ],
+)
+def test_prompt_subclasses_console_emoji_true_renders_emoji_and_variant(
+    emoji_variant: EmojiVariant | None,
+    id_emoji: str,
+    ok_emoji: str,
+    hundred_emoji: str,
+    warn_emoji: str,
+) -> None:
+    prompt_text = "[bold]检查[/bold] app:id:100 :ok: :100: :warning:"
+    expected_rendered = f"检查 app{id_emoji}100 {ok_emoji} {hundred_emoji} {warn_emoji}"
+
+    p_console, p_buf = _make_console(emoji=True, emoji_variant=emoji_variant)
+    assert (
+        Prompt.ask(
+            prompt_text,
+            console=p_console,
+            stream=_bounded_stream("done\n"),
+        )
+        == "done"
+    )
+    assert p_buf.getvalue() == f"{expected_rendered}: "
+
+    c_console, c_buf = _make_console(emoji=True, emoji_variant=emoji_variant)
+    assert (
+        Confirm.ask(
+            prompt_text,
+            console=c_console,
+            stream=_bounded_stream("y\n"),
+        )
+        is True
+    )
+    assert c_buf.getvalue() == f"{expected_rendered} [y/n]: "
+
+    i_console, i_buf = _make_console(emoji=True, emoji_variant=emoji_variant)
+    assert (
+        IntPrompt.ask(
+            prompt_text,
+            console=i_console,
+            stream=_bounded_stream("7\n"),
+        )
+        == 7
+    )
+    assert i_buf.getvalue() == f"{expected_rendered}: "
+
+    f_console, f_buf = _make_console(emoji=True, emoji_variant=emoji_variant)
+    assert (
+        FloatPrompt.ask(
+            prompt_text,
+            console=f_console,
+            stream=_bounded_stream("3.5\n"),
+        )
+        == 3.5
+    )
+    assert f_buf.getvalue() == f"{expected_rendered}: "
+
+    # Must match console.print() for the same prompt string and emoji_variant.
+    ref_console, ref_buf = _make_console(emoji=True, emoji_variant=emoji_variant)
+    ref_console.print(prompt_text, end=": ")
+    assert p_buf.getvalue() == ref_buf.getvalue()
+
+
+def test_prompt_on_validate_error_consistent_with_console_emoji_false() -> None:
+    class _RedisKeyIntPrompt(PromptBase[int]):
+        response_type = int
+        validate_error_message = (
+            "[prompt.invalid]格式错误 (示例 app:id:100 :ok: :100: :warning:)"
+        )
+
+    console, buf = _make_console(emoji=False)
+    result = _RedisKeyIntPrompt.ask(
+        "[bold]请输入数字[/bold] (示例 app:id:100 :ok: :100: :warning:)",
+        console=console,
+        stream=_bounded_stream("bad\n42\n"),
+    )
+
+    assert result == 42
+    expected_prompt = "请输入数字 (示例 app:id:100 :ok: :100: :warning:): "
+    expected_error = "格式错误 (示例 app:id:100 :ok: :100: :warning:)\n"
+    assert buf.getvalue() == f"{expected_prompt}{expected_error}{expected_prompt}"
