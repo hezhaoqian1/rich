@@ -3004,13 +3004,17 @@ class Console:
 
         from rich.cells import cell_len
 
+        assert (
+            self.record
+        ), "To export console contents set record=True in the constructor or instance"
+
         style_cache: dict[Style, str] = {}
 
         def get_svg_style(style: Style) -> str:
             """Convert a Style to CSS rules for SVG."""
             if style in style_cache:
                 return style_cache[style]
-            css_rules = []
+            css_rules: list[str] = []
             color = (
                 _theme.foreground_color
                 if (style.color is None or style.color.is_default)
@@ -3029,11 +3033,16 @@ class Console:
             if style.bold:
                 css_rules.append("font-weight: bold")
             if style.italic:
-                css_rules.append("font-style: italic;")
+                css_rules.append("font-style: italic")
+            decorations: list[str] = []
             if style.underline:
-                css_rules.append("text-decoration: underline;")
+                decorations.append("underline")
+            if style.overline:
+                decorations.append("overline")
             if style.strike:
-                css_rules.append("text-decoration: line-through;")
+                decorations.append("line-through")
+            if decorations:
+                css_rules.append(f"text-decoration: {' '.join(decorations)}")
 
             css = ";".join(css_rules)
             style_cache[style] = css

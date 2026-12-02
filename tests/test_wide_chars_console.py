@@ -6,6 +6,7 @@ import io
 import re
 import sys
 from html.parser import HTMLParser
+from pathlib import Path
 from types import FrameType
 from typing import Any, Callable, Iterable, Literal, Sequence
 
@@ -3229,3 +3230,158 @@ def test_export_html_and_jupyter_reverse_theme_colors() -> None:
     jupyter_html = rich_jupyter._render_segments(segments)
     assert f'<span style="{expected_default_rev}">中文选中项 🚀</span>' in jupyter_html
     assert f'<span style="{expected_default_yellow_rev}">⚠️告警</span>' in jupyter_html
+
+
+def _parse_svg_text_styles(svg: str, unique_id: str) -> dict[str, str]:
+    """Map each SVG <text> content to its resolved CSS declaration string and validate CSS syntax."""
+    class_pattern = re.compile(rf"\.{re.escape(unique_id)}-(r\d+) \{{ ([^}}]*) \}}")
+    class_rules = dict(class_pattern.findall(svg))
+    assert class_rules, f"No CSS classes found for {unique_id!r}"
+
+    for class_id, css in class_rules.items():
+        assert ";;" not in css, f"Malformed ';;' separator in {class_id}: {css!r}"
+        assert not css.startswith(";") and not css.endswith(
+            ";"
+        ), f"Stray leading/trailing ';' in {class_id}: {css!r}"
+        declarations = css.split(";")
+        properties = [decl.split(":", 1)[0].strip() for decl in declarations]
+        assert all(
+            ":" in decl and decl.strip() for decl in declarations
+        ), f"Invalid CSS declaration in {class_id}: {css!r}"
+        assert (
+            properties.count("text-decoration") <= 1
+        ), f"Duplicate text-decoration declaration in {class_id}: {css!r}"
+
+    text_pattern = re.compile(
+        rf'<text class="{re.escape(unique_id)}-(r\d+)"[^>]*>(.*?)</text>',
+        re.DOTALL,
+    )
+    resolved: dict[str, str] = {}
+    for class_id, raw_content in text_pattern.findall(svg):
+        plain = raw_content.replace("&#160;", " ")
+        if plain != "\n":
+            resolved[plain] = class_rules[class_id]
+    return resolved
+
+
+def test_export_svg_css_text_decorations_and_clean_separators() -> None:
+    """Console.export_svg merges underline/overline/strike into one text-decoration rule with no ';;'."""
+    cases: list[tuple[str, str, str]] = [
+        (
+            "[underline strike]中文删除下划线[/]",
+            "中文删除下划线",
+            "fill: #c5c8c6;text-decoration: underline line-through",
+        ),
+        (
+            "[underline overline strike]中文组合样式🚀[/]",
+            "中文组合样式🚀",
+            "fill: #c5c8c6;text-decoration: underline overline line-through",
+        ),
+        (
+            "[overline]上划线[/]",
+            "上划线",
+            "fill: #c5c8c6;text-decoration: overline",
+        ),
+        (
+            "[underline overline]上下划线[/]",
+            "上下划线",
+            "fill: #c5c8c6;text-decoration: underline overline",
+        ),
+        (
+            "[overline strike]顶删组合[/]",
+            "顶删组合",
+            "fill: #c5c8c6;text-decoration: overline line-through",
+        ),
+        (
+            "[bold italic underline strike]粗斜组合[/]",
+            "粗斜组合",
+            "fill: #c5c8c6;font-weight: bold;font-style: italic;text-decoration: underline line-through",
+        ),
+        (
+            "[bold italic underline overline strike]全样式组合[/]",
+            "全样式组合",
+            "fill: #c5c8c6;font-weight: bold;font-style: italic;text-decoration: underline overline line-through",
+        ),
+        (
+            "[italic]斜体单独[/]",
+            "斜体单独",
+            "fill: #c5c8c6;font-style: italic",
+        ),
+        (
+            "[italic underline]斜体下划线[/]",
+            "斜体下划线",
+            "fill: #c5c8c6;font-style: italic;text-decoration: underline",
+        ),
+        (
+            "[underline]单下划线[/]",
+            "单下划线",
+            "fill: #c5c8c6;text-decoration: underline",
+        ),
+        (
+            "[strike]单删除线[/]",
+            "单删除线",
+            "fill: #c5c8c6;text-decoration: line-through",
+        ),
+        (
+            "[bold]仅加粗[/]",
+            "仅加粗",
+            "fill: #c5c8c6;font-weight: bold",
+        ),
+    ]
+
+    console = _make_record_console(width=60)
+    for markup_sample, _label, _expected in cases:
+        console.print(markup_sample, highlight=False)
+    console.print(
+        "[underline overline strike]开启[not overline]取消顶线[/][/]",
+        highlight=False,
+    )
+
+    svg = console.export_svg(unique_id="svg-css-dec")
+    assert ";;" not in svg
+    resolved = _parse_svg_text_styles(svg, "svg-css-dec")
+
+    for _markup_sample, label, expected_css in cases:
+        assert resolved[label] == expected_css
+
+    assert (
+        resolved["开启"]
+        == "fill: #c5c8c6;text-decoration: underline overline line-through"
+    )
+    assert (
+        resolved["取消顶线"] == "fill: #c5c8c6;text-decoration: underline line-through"
+    )
+
+
+def test_export_svg_requires_record_true(tmp_path: Path) -> None:
+    """Console.export_svg and save_svg enforce record=True consistently with export_text/export_html."""
+    console = Console(
+        file=io.StringIO(),
+        width=40,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        record=False,
+        _environ={},
+    )
+    console.print("[underline strike]未录制[/]", highlight=False)
+
+    with pytest.raises(
+        AssertionError,
+        match="To export console contents set record=True in the constructor or instance",
+    ):
+        console.export_svg(unique_id="no-record")
+
+    out_path = tmp_path / "should_not_exist.svg"
+    with pytest.raises(
+        AssertionError,
+        match="To export console contents set record=True in the constructor or instance",
+    ):
+        console.save_svg(out_path, unique_id="no-record")
+    assert not out_path.exists()
+
+    console.record = True
+    console.print("[overline]已开启录制[/]", highlight=False)
+    svg = console.export_svg(unique_id="enabled-record")
+    resolved = _parse_svg_text_styles(svg, "enabled-record")
+    assert resolved["已开启录制"] == "fill: #c5c8c6;text-decoration: overline"
