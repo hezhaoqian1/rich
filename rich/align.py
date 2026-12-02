@@ -215,7 +215,7 @@ class Align(JupyterMixin):
                 for _ in range(count):
                     yield blank_line
 
-        vertical_height = self.height or options.height
+        vertical_height = options.height if self.height is None else self.height
         iter_segments: Iterable[Segment]
         if self.vertical and vertical_height is not None:
             if self.vertical == "top":
@@ -280,7 +280,7 @@ class VerticalCenter(JupyterMixin):
         )
         width, _height = Segment.get_shape(lines)
         new_line = Segment.line()
-        height = options.height or options.size.height
+        height = options.size.height if options.height is None else options.height
         top_space = (height - len(lines)) // 2
         bottom_space = height - top_space - len(lines)
         blank_line = Segment(f"{' ' * width}", style)

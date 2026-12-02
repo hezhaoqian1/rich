@@ -7,7 +7,7 @@ import io
 import pytest
 
 from rich import box
-from rich.align import Align, AlignMethod
+from rich.align import Align, AlignMethod, VerticalAlignMethod, VerticalCenter
 from rich.cells import cell_len
 from rich.columns import Columns
 from rich.console import Console, RenderableType
@@ -294,3 +294,187 @@ def test_align_multiline_pad_false_with_width_vertical_and_graphemes() -> None:
     assert content_lines[-2].endswith("🇺🇸")
     assert content_lines[-1].endswith("正常")
     _assert_no_dangling_marks(content_lines)
+
+
+@pytest.mark.parametrize("vertical", ["top", "middle", "bottom"])
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize("pad", [True, False])
+def test_align_height_zero_does_not_fallback_to_options_height(
+    vertical: VerticalAlignMethod,
+    align: AlignMethod,
+    pad: bool,
+) -> None:
+    """Explicit height=0 must not be treated as falsy and fall back to options.height."""
+    label = "中文标题🎉"
+    console = _make_console(20, height=10)
+    expected_style = Style.parse("bold cyan on blue")
+    aligned = Align(
+        label,
+        align=align,
+        vertical=vertical,
+        height=0,
+        pad=pad,
+        style="bold cyan on blue",
+    )
+
+    # 1. Via Console.render with options.height=10
+    seg_lines = list(
+        Segment.split_lines(console.render(aligned, console.options.update_height(10)))
+    )
+    assert len(seg_lines) == 1
+    rendered_text = "".join(seg.text for seg in seg_lines[0])
+    if align == "left":
+        expected_text = f"{label}{' ' * 10}" if pad else label
+    elif align == "center":
+        expected_text = f"{' ' * 5}{label}{' ' * 5}" if pad else f"{' ' * 5}{label}"
+    else:
+        expected_text = f"{' ' * 10}{label}"
+    assert rendered_text == expected_text
+    assert all(seg.style == expected_style for seg in seg_lines[0])
+
+    # 2. Via Console.print(..., height=10)
+    print_console = _make_console(20, height=10)
+    print_console.print(aligned, height=10)
+    printed_lines = print_console.export_text(styles=False).splitlines()
+    assert printed_lines == [expected_text]
+
+    # 3. Combined width=0 and height=0 emits zero lines instead of options.height blank lines
+    empty_aligned = Align(
+        label,
+        align=align,
+        vertical=vertical,
+        width=0,
+        height=0,
+        pad=pad,
+    )
+    empty_lines = list(
+        Segment.split_lines(
+            console.render(empty_aligned, console.options.update_height(10))
+        )
+    )
+    assert empty_lines == []
+
+    # 4. Negative height also suppresses vertical blank padding
+    neg_aligned = Align(label, align=align, vertical=vertical, height=-3, pad=pad)
+    neg_lines = list(
+        Segment.split_lines(
+            console.render(neg_aligned, console.options.update_height(10))
+        )
+    )
+    assert len(neg_lines) == 1
+    assert "".join(seg.text for seg in neg_lines[0]) == expected_text
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize("vertical", ["top", "middle", "bottom"])
+@pytest.mark.parametrize("explicit_height", [0, 1, 3, None])
+@pytest.mark.parametrize("pad", [True, False])
+def test_align_vertical_heights_cjk_emoji_styled_matrix(
+    align: AlignMethod,
+    vertical: VerticalAlignMethod,
+    explicit_height: int | None,
+    pad: bool,
+) -> None:
+    """Align handles CJK+emoji+style across left/center/right, top/middle/bottom, heights, and pad."""
+    label = "中文标题🎉"  # cell_len == 10
+    width = 15  # odd excess_space == 5 -> center splits 2 left, 3 right
+    console = _make_console(width, height=5)
+    bg_style = Style.parse("on blue")
+    aligned = Align(
+        label,
+        align=align,
+        vertical=vertical,
+        height=explicit_height,
+        pad=pad,
+        style="on blue",
+    )
+
+    seg_lines = list(
+        Segment.split_lines(console.render(aligned, console.options.update_height(5)))
+    )
+    target_height = 5 if explicit_height is None else explicit_height
+    expected_total_lines = max(1, target_height)
+    assert len(seg_lines) == expected_total_lines
+
+    if align == "left":
+        expected_content = f"{label}{' ' * 5}" if pad else label
+    elif align == "center":
+        expected_content = f"{' ' * 2}{label}{' ' * 3}" if pad else f"{' ' * 2}{label}"
+    else:
+        expected_content = f"{' ' * 5}{label}"
+
+    if target_height <= 1:
+        content_row = 0
+    elif vertical == "top":
+        content_row = 0
+    elif vertical == "middle":
+        content_row = (target_height - 1) // 2
+    else:
+        content_row = target_height - 1
+
+    expected_blank = " " * width if pad else ""
+    text_lines = ["".join(seg.text for seg in line) for line in seg_lines]
+    for row_idx, (seg_line, text_line) in enumerate(zip(seg_lines, text_lines)):
+        if row_idx == content_row:
+            assert text_line == expected_content
+            assert cell_len(text_line) == (width if pad else cell_len(expected_content))
+            assert all(seg.style == bg_style for seg in seg_line)
+        else:
+            assert text_line == expected_blank
+            if pad:
+                assert cell_len(text_line) == width
+                assert all(seg.style == bg_style for seg in seg_line)
+            else:
+                assert seg_line == []
+
+    # When both self.height and options.height are None, no vertical blank lines are added
+    if explicit_height is None:
+        unbounded_lines = list(
+            Segment.split_lines(console.render(aligned, console.options))
+        )
+        assert len(unbounded_lines) == 1
+        assert "".join(seg.text for seg in unbounded_lines[0]) == expected_content
+
+
+def test_vertical_center_height_zero_does_not_fallback_to_console_height() -> None:
+    """VerticalCenter respects explicit options.height=0 instead of falling back to options.size.height."""
+    label = "中文标题🎉"
+    console = _make_console(20, height=8)
+    vc = VerticalCenter(label, style="on blue")
+
+    # Explicit options.height=0 must emit only the content line, not 8 lines
+    zero_lines = list(
+        Segment.split_lines(console.render(vc, console.options.update_height(0)))
+    )
+    assert len(zero_lines) == 1
+    assert "".join(seg.text for seg in zero_lines[0]) == label
+
+    print_console = _make_console(20, height=8)
+    print_console.print(vc, height=0)
+    assert print_console.export_text(styles=False).splitlines() == [label]
+
+    # Explicit options.height=4 centers within 4 lines
+    four_lines = list(
+        Segment.split_lines(console.render(vc, console.options.update_height(4)))
+    )
+    assert len(four_lines) == 4
+    assert ["".join(seg.text for seg in line) for line in four_lines] == [
+        " " * 10,
+        label,
+        " " * 10,
+        " " * 10,
+    ]
+
+    # options.height=None still falls back to options.size.height (8)
+    default_lines = list(Segment.split_lines(console.render(vc, console.options)))
+    assert len(default_lines) == 8
+    assert ["".join(seg.text for seg in line) for line in default_lines] == [
+        " " * 10,
+        " " * 10,
+        " " * 10,
+        label,
+        " " * 10,
+        " " * 10,
+        " " * 10,
+        " " * 10,
+    ]
