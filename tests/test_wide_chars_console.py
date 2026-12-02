@@ -31,7 +31,7 @@ from rich.console import (
     detect_legacy_windows,
 )
 from rich.control import Control
-from rich.errors import StyleSyntaxError
+from rich.errors import MissingStyle, StyleSyntaxError
 from rich.highlighter import Highlighter, NullHighlighter
 from rich.panel import Panel
 from rich.segment import ControlCode, ControlType, Segment, Segments
@@ -3490,3 +3490,186 @@ def test_console_print_malformed_rgb_markup_degrades_cleanly() -> None:
     )
     console3.print("[rgb(255,0,128)]中文🚀[/]")
     assert buf3.getvalue() == "\x1b[38;2;255;0;128m中文🚀\x1b[0m\n"
+
+
+def test_use_theme_inherit_false_does_not_inherit_parent_or_default_styles() -> None:
+    """Console.use_theme(..., inherit=False) must forward inherit=False to push_theme."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=40,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        markup=True,
+        theme=Theme(
+            {"parent_style": "italic magenta", "logging.level.info": "bold red"}
+        ),
+        _environ={},
+    )
+
+    with console.use_theme(Theme({"custom": "bold green"}), inherit=False):
+        with pytest.raises(MissingStyle):
+            console.get_style("parent_style")
+        assert console.get_style("custom") == Style.parse("bold green")
+        # Outer theme override of a default style must not leak through inherit=False
+        assert console.get_style("logging.level.info") == Style(color="blue")
+        console.print("[custom]中文🎉[/]")
+        assert buf.getvalue() == "\x1b[1;32m中文🎉\x1b[0m\n"
+
+    # Previous theme restored on normal exit
+    assert console.get_style("parent_style") == Style.parse("italic magenta")
+    assert console.get_style("logging.level.info") == Style.parse("bold red")
+    with pytest.raises(MissingStyle):
+        console.get_style("custom")
+
+    # Non-inherited Theme(..., inherit=False) + use_theme(..., inherit=False)
+    # must not inherit parent custom styles OR built-in default styles from outer theme
+    buf.seek(0)
+    buf.truncate(0)
+    with console.use_theme(
+        Theme({"custom": "bold green"}, inherit=False), inherit=False
+    ):
+        with pytest.raises(MissingStyle):
+            console.get_style("parent_style")
+        with pytest.raises(MissingStyle):
+            console.get_style("logging.level.info")
+        with pytest.raises(MissingStyle):
+            console.get_style("inspect.attr")
+        assert console.get_style("custom") == Style.parse("bold green")
+        console.print("[custom]中文🎉[/]")
+        assert buf.getvalue() == "\x1b[1;32m中文🎉\x1b[0m\n"
+
+    assert console.get_style("parent_style") == Style.parse("italic magenta")
+    assert console.get_style("logging.level.info") == Style.parse("bold red")
+    with pytest.raises(MissingStyle):
+        console.get_style("custom")
+
+    # Previous theme restored cleanly on exception
+    with pytest.raises(RuntimeError, match="theme failure"):
+        with console.use_theme(
+            Theme({"custom": "bold green"}, inherit=False), inherit=False
+        ):
+            with pytest.raises(MissingStyle):
+                console.get_style("parent_style")
+            raise RuntimeError("theme failure")
+
+    assert console.get_style("parent_style") == Style.parse("italic magenta")
+    assert console.get_style("logging.level.info") == Style.parse("bold red")
+    with pytest.raises(MissingStyle):
+        console.get_style("custom")
+
+
+def test_use_theme_inherit_true_and_default_preserves_parent_styles() -> None:
+    """Console.use_theme with inherit=True or omitted inherit keeps inheriting parent styles."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=40,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        markup=True,
+        theme=Theme(
+            {"parent_style": "italic magenta", "logging.level.info": "bold red"}
+        ),
+        _environ={},
+    )
+
+    with console.use_theme(Theme({"custom": "bold green"}), inherit=True):
+        assert console.get_style("parent_style") == Style.parse("italic magenta")
+        assert console.get_style("custom") == Style.parse("bold green")
+        console.print("[custom]中文[/] [parent_style]🎉[/]")
+        assert buf.getvalue() == "\x1b[1;32m中文\x1b[0m \x1b[3;35m🎉\x1b[0m\n"
+
+    with pytest.raises(MissingStyle):
+        console.get_style("custom")
+    assert console.get_style("parent_style") == Style.parse("italic magenta")
+
+    # Default inherit omitted behaves identically to inherit=True
+    with console.use_theme(Theme({"custom": "bold green"})):
+        assert console.get_style("parent_style") == Style.parse("italic magenta")
+        assert console.get_style("custom") == Style.parse("bold green")
+
+    # Theme(..., inherit=False) with use_theme(..., inherit=True) inherits outer overrides too
+    with console.use_theme(
+        Theme({"custom": "bold green"}, inherit=False), inherit=True
+    ):
+        assert console.get_style("parent_style") == Style.parse("italic magenta")
+        assert console.get_style("logging.level.info") == Style.parse("bold red")
+        assert console.get_style("custom") == Style.parse("bold green")
+
+    with pytest.raises(MissingStyle):
+        console.get_style("custom")
+    assert console.get_style("parent_style") == Style.parse("italic magenta")
+    assert console.get_style("logging.level.info") == Style.parse("bold red")
+
+
+def test_use_theme_nested_inherit_false_inside_inherit_true_restores_stack() -> None:
+    """Nested use_theme(inherit=False) inside use_theme(inherit=True) restores each frame."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=40,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        markup=True,
+        theme=Theme({"base_style": "cyan"}),
+        _environ={},
+    )
+
+    with console.use_theme(
+        Theme({"outer_style": "yellow"}, inherit=False), inherit=True
+    ):
+        assert console.get_style("base_style") == Style.parse("cyan")
+        assert console.get_style("outer_style") == Style.parse("yellow")
+        assert console.get_style("logging.level.info") == Style(color="blue")
+
+        with console.use_theme(
+            Theme({"inner_style": "bold green"}, inherit=False), inherit=False
+        ):
+            assert console.get_style("inner_style") == Style.parse("bold green")
+            with pytest.raises(MissingStyle):
+                console.get_style("base_style")
+            with pytest.raises(MissingStyle):
+                console.get_style("outer_style")
+            with pytest.raises(MissingStyle):
+                console.get_style("logging.level.info")
+            console.print("[inner_style]中文🎉[/]")
+            assert buf.getvalue() == "\x1b[1;32m中文🎉\x1b[0m\n"
+
+        # Outer frame restored after inner exits
+        with pytest.raises(MissingStyle):
+            console.get_style("inner_style")
+        assert console.get_style("base_style") == Style.parse("cyan")
+        assert console.get_style("outer_style") == Style.parse("yellow")
+        assert console.get_style("logging.level.info") == Style(color="blue")
+
+        # Exception inside inner frame unwinds cleanly to outer frame
+        with pytest.raises(ValueError, match="inner boom"):
+            with console.use_theme(
+                Theme({"temp_style": "red"}, inherit=False), inherit=False
+            ):
+                with pytest.raises(MissingStyle):
+                    console.get_style("outer_style")
+                raise ValueError("inner boom")
+
+        with pytest.raises(MissingStyle):
+            console.get_style("temp_style")
+        assert console.get_style("base_style") == Style.parse("cyan")
+        assert console.get_style("outer_style") == Style.parse("yellow")
+
+    # Base frame restored after outer exits
+    with pytest.raises(MissingStyle):
+        console.get_style("outer_style")
+    with pytest.raises(MissingStyle):
+        console.get_style("inner_style")
+    assert console.get_style("base_style") == Style.parse("cyan")
+    assert console.get_style("logging.level.info") == Style(color="blue")
