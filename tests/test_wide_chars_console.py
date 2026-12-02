@@ -17,6 +17,7 @@ from rich._log_render import LogRender, _file_link_uri
 from rich._unicode_data._versions import VERSIONS
 from rich._windows import WindowsConsoleFeatures
 from rich.cells import cell_len
+from rich.color import Color, ColorParseError, ColorTriplet, ColorType
 from rich.console import (
     Console,
     ConsoleDimensions,
@@ -30,6 +31,7 @@ from rich.console import (
     detect_legacy_windows,
 )
 from rich.control import Control
+from rich.errors import StyleSyntaxError
 from rich.highlighter import Highlighter, NullHighlighter
 from rich.panel import Panel
 from rich.segment import ControlCode, ControlType, Segment, Segments
@@ -3385,3 +3387,106 @@ def test_export_svg_requires_record_true(tmp_path: Path) -> None:
     svg = console.export_svg(unique_id="enabled-record")
     resolved = _parse_svg_text_styles(svg, "enabled-record")
     assert resolved["已开启录制"] == "fill: #c5c8c6;text-decoration: overline"
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        "rgb(255,0,)",
+        "rgb(255,,0)",
+        "rgb(,,)",
+        "rgb(1 2,3,4)",
+        "rgb( , 0 , 0 )",
+        "rgb(0, 1\n2, 3)",
+    ],
+)
+def test_color_parse_malformed_rgb_raises_color_parse_error(malformed: str) -> None:
+    """Color.parse raises ColorParseError (never uncaught ValueError) on malformed rgb(...)."""
+    with pytest.raises(ColorParseError, match="expected three integers"):
+        Color.parse(malformed)
+
+
+def test_color_parse_oversized_rgb_digits_raises_color_parse_error() -> None:
+    """Oversized digit strings in rgb(...) always raise ColorParseError (never ValueError)."""
+    with pytest.raises(ColorParseError):
+        Color.parse(f"rgb({'9' * 5000},0,0)")
+
+
+@pytest.mark.parametrize(
+    "raw,expected_triplet",
+    [
+        ("rgb(255, 0, 128)", ColorTriplet(255, 0, 128)),
+        ("rgb( 0 , 128 , 255 )", ColorTriplet(0, 128, 255)),
+        ("rgb(0,0,0)", ColorTriplet(0, 0, 0)),
+    ],
+)
+def test_color_parse_valid_rgb_with_spaces_preserved(
+    raw: str, expected_triplet: ColorTriplet
+) -> None:
+    """Valid rgb(...) strings with or without surrounding spaces parse identically."""
+    parsed = Color.parse(raw)
+    assert parsed == Color(raw, ColorType.TRUECOLOR, None, expected_triplet)
+
+
+@pytest.mark.parametrize(
+    "style_def",
+    [
+        "rgb(255,0,)",
+        "rgb(255,,0)",
+        "rgb(,,)",
+        "on rgb(1,,3)",
+    ],
+)
+def test_style_parse_malformed_rgb_raises_style_syntax_error(style_def: str) -> None:
+    """Style.parse converts malformed rgb(...) ColorParseError into StyleSyntaxError."""
+    with pytest.raises(StyleSyntaxError):
+        Style.parse(style_def)
+
+
+def test_console_print_malformed_rgb_markup_degrades_cleanly() -> None:
+    """Console.print degrades malformed rgb(...) foreground/background markup cleanly without crashing."""
+    buf1 = io.StringIO()
+    console1 = Console(
+        file=buf1,
+        width=40,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        markup=True,
+        _environ={},
+    )
+    console1.print("[rgb(255,0,)]中文🚀[/]")
+    assert buf1.getvalue() == "中文🚀\n"
+
+    buf2 = io.StringIO()
+    console2 = Console(
+        file=buf2,
+        width=40,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        markup=True,
+        _environ={},
+    )
+    console2.print("[on rgb(1,,3)]测试[/]")
+    assert buf2.getvalue() == "测试\n"
+
+    # Positive control: valid rgb(...) markup still emits truecolor ANSI escape sequence
+    buf3 = io.StringIO()
+    console3 = Console(
+        file=buf3,
+        width=40,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        markup=True,
+        _environ={},
+    )
+    console3.print("[rgb(255,0,128)]中文🚀[/]")
+    assert buf3.getvalue() == "\x1b[38;2;255;0;128m中文🚀\x1b[0m\n"
