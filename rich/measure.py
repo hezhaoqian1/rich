@@ -95,11 +95,12 @@ class Measurement(NamedTuple):
         _max_width = options.max_width
         if _max_width < 1:
             return Measurement(0, 0)
+        if type(renderable) is not str:
+            renderable = rich_cast(renderable)
         if isinstance(renderable, str):
             renderable = console.render_str(
                 renderable, markup=options.markup, highlight=False
             )
-        renderable = rich_cast(renderable)
         if is_renderable(renderable):
             get_console_width: (
                 Callable[["Console", "ConsoleOptions"], "Measurement"] | None

@@ -1,8 +1,10 @@
-"""Regression tests for Constrain.__rich_measure__ respecting options.max_width."""
+"""Regression tests for Constrain.__rich_measure__ and Measurement.get RichCast->str."""
 
 from __future__ import annotations
 
 import io
+
+import pytest
 
 from rich import box
 from rich.cells import cell_len
@@ -10,6 +12,7 @@ from rich.columns import Columns
 from rich.console import Console, RenderableType
 from rich.constrain import Constrain
 from rich.measure import Measurement
+from rich.padding import Padding
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -161,3 +164,199 @@ def test_constrain_controls_narrower_width_and_none() -> None:
     assert console.measure(unconstrained_cols) == Measurement(27, 27)
     narrow_console = _make_console(width=19)
     assert narrow_console.measure(unconstrained_cols) == Measurement(13, 13)
+
+
+class _StatusBadge:
+    """RichCast object whose __rich__() returns a markup string."""
+
+    def __init__(self, content: str = "[bold green]正常 🚀[/bold green]") -> None:
+        self.content = content
+
+    def __rich__(self) -> str:
+        return self.content
+
+
+class _ChainedOuter:
+    """Chained RichCast object whose __rich__() returns another RichCast."""
+
+    def __init__(self, inner: _StatusBadge) -> None:
+        self.inner = inner
+
+    def __rich__(self) -> _StatusBadge:
+        return self.inner
+
+
+class _RichStrSubclass(str):
+    """str subclass implementing __rich__() returning a markup string."""
+
+    def __rich__(self) -> str:
+        return "[bold green]正常 🚀[/bold green]"
+
+
+class _PlainStrSubclass(str):
+    """str subclass without __rich__()."""
+
+
+def _make_rich_cast_console(
+    width: int, *, markup: bool = True, emoji: bool = True
+) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=width,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=markup,
+        emoji=emoji,
+        highlight=False,
+        _environ={},
+    )
+
+
+def _render_rich_cast_lines(
+    renderable: RenderableType,
+    width: int,
+    *,
+    markup: bool = True,
+    emoji: bool = True,
+) -> list[str]:
+    console = _make_rich_cast_console(width, markup=markup, emoji=emoji)
+    console.print(renderable)
+    return console.export_text(styles=False).splitlines()
+
+
+def test_measure_rich_cast_returning_str_and_containers() -> None:
+    """Measurement.get measures RichCast->str accurately for direct & container layouts."""
+    raw = "[bold green]正常 🚀[/bold green]"
+    badge = _StatusBadge(raw)
+    console = _make_rich_cast_console(width=40)
+
+    # Direct measurement matches raw markup string
+    assert console.measure(badge) == Measurement(4, 7)
+    assert Measurement.get(console, console.options, badge) == Measurement(4, 7)
+    assert console.measure(badge) == console.measure(raw)
+
+    # Panel.fit(badge, padding=0) fits snugly at 9 cells (not full console width 40)
+    panel_badge_lines = _render_rich_cast_lines(Panel.fit(badge, padding=0), width=40)
+    panel_raw_lines = _render_rich_cast_lines(Panel.fit(raw, padding=0), width=40)
+    assert panel_badge_lines == panel_raw_lines
+    assert [cell_len(line) for line in panel_badge_lines] == [9, 9, 9]
+    assert "正常 🚀" in panel_badge_lines[1]
+
+    # Table column fits cleanly alongside Chinese sibling column without starving it
+    local_box = _make_local_square_box()
+    table_badge = Table(box=local_box)
+    table_badge.add_column("状态")
+    table_badge.add_column("节点说明")
+    table_badge.add_row(badge, "核心节点运行正常")
+
+    table_raw = Table(box=local_box)
+    table_raw.add_column("状态")
+    table_raw.add_column("节点说明")
+    table_raw.add_row(raw, "核心节点运行正常")
+
+    table_badge_lines = _render_rich_cast_lines(table_badge, width=32)
+    table_raw_lines = _render_rich_cast_lines(table_raw, width=32)
+    assert table_badge_lines == table_raw_lines
+    assert [cell_len(line) for line in table_badge_lines] == [30] * len(
+        table_badge_lines
+    )
+    assert any("核心节点运行正常" in line for line in table_badge_lines)
+
+    # Columns([badge, badge]) renders side-by-side on a single line
+    cols_badge_lines = _render_rich_cast_lines(Columns([badge, badge]), width=40)
+    cols_raw_lines = _render_rich_cast_lines(Columns([raw, raw]), width=40)
+    assert cols_badge_lines == cols_raw_lines
+    assert len(cols_badge_lines) == 1
+    assert cols_badge_lines[0].count("正常 🚀") == 2
+
+    # Padding(badge, 1, expand=False) fits cleanly at 9 cells (not full console width 40)
+    padded_badge = Padding(badge, 1, expand=False)
+    padded_raw = Padding(raw, 1, expand=False)
+    assert console.measure(padded_badge) == Measurement(6, 9)
+    pad_badge_lines = _render_rich_cast_lines(padded_badge, width=40)
+    pad_raw_lines = _render_rich_cast_lines(padded_raw, width=40)
+    assert pad_badge_lines == pad_raw_lines
+    assert [cell_len(line) for line in pad_badge_lines] == [9, 9, 9]
+    assert "正常 🚀" in pad_badge_lines[1]
+
+
+def test_measure_chained_rich_cast_and_str_subclass() -> None:
+    """Chained RichCast -> RichCast -> str and str subclasses with __rich__ measure accurately."""
+    console = _make_rich_cast_console(width=40)
+    badge = _StatusBadge()
+    outer = _ChainedOuter(badge)
+
+    assert console.measure(outer) == Measurement(4, 7)
+    outer_panel_lines = _render_rich_cast_lines(Panel.fit(outer, padding=0), width=40)
+    badge_panel_lines = _render_rich_cast_lines(Panel.fit(badge, padding=0), width=40)
+    assert outer_panel_lines == badge_panel_lines
+    assert [cell_len(line) for line in outer_panel_lines] == [9, 9, 9]
+
+    # str subclass defining __rich__() must be cast before render_str
+    rich_str = _RichStrSubclass("placeholder with very long unformatted content")
+    assert console.measure(rich_str) == Measurement(4, 7)
+    rich_str_panel_lines = _render_rich_cast_lines(
+        Panel.fit(rich_str, padding=0), width=40
+    )
+    assert rich_str_panel_lines == badge_panel_lines
+    assert [cell_len(line) for line in rich_str_panel_lines] == [9, 9, 9]
+
+    # Plain str subclass without __rich__() continues to measure as str
+    plain_sub = _PlainStrSubclass("[bold green]正常 🚀[/bold green]")
+    assert console.measure(plain_sub) == Measurement(4, 7)
+
+
+def test_measure_rich_cast_str_respects_markup_and_emoji_options() -> None:
+    """Measurement.get passes options.markup and respects Console(markup=False, emoji=False)."""
+    raw = "[bold green]正常 🚀[/bold green]"
+    badge = _StatusBadge(raw)
+
+    console_no_markup = _make_rich_cast_console(width=60, markup=False)
+    assert console_no_markup.measure(badge) == Measurement(10, 32)
+    assert console_no_markup.measure(badge) == console_no_markup.measure(raw)
+
+    console_markup = _make_rich_cast_console(width=60, markup=True)
+    assert console_markup.measure(
+        badge, options=console_markup.options.update(markup=False)
+    ) == Measurement(10, 32)
+    assert console_no_markup.measure(
+        badge, options=console_no_markup.options.update(markup=True)
+    ) == Measurement(4, 7)
+
+    emoji_raw = "[bold]:rocket: 正常[/bold]"
+    emoji_badge = _StatusBadge(emoji_raw)
+    console_emoji_on = _make_rich_cast_console(width=40, markup=True, emoji=True)
+    console_emoji_off = _make_rich_cast_console(width=40, markup=True, emoji=False)
+
+    assert console_emoji_on.measure(emoji_badge) == Measurement(4, 7)
+    assert console_emoji_on.measure(emoji_badge) == console_emoji_on.measure(emoji_raw)
+    assert console_emoji_off.measure(emoji_badge) == Measurement(8, 13)
+    assert console_emoji_off.measure(emoji_badge) == console_emoji_off.measure(
+        emoji_raw
+    )
+
+
+def test_measure_rich_cast_str_live_unicode_version_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live UNICODE_VERSION switching updates RichCast->str measurements with VS16/skin-tone/CJK."""
+    badge = _StatusBadge("[bold]中文 \u270c\U0001f3fd \u2764\ufe0f 🚀[/bold]")
+    console = _make_rich_cast_console(width=40)
+
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert console.measure(badge) == Measurement(4, 13)
+    lines_17 = _render_rich_cast_lines(Panel.fit(badge, padding=0), width=40)
+    assert [cell_len(line) for line in lines_17] == [15, 15, 15]
+
+    monkeypatch.setenv("UNICODE_VERSION", "8.0.0")
+    assert console.measure(badge) == Measurement(4, 11)
+    lines_8 = _render_rich_cast_lines(Panel.fit(badge, padding=0), width=40)
+    assert [cell_len(line) for line in lines_8] == [13, 13, 13]
+
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    assert console.measure(badge) == Measurement(4, 13)
+    lines_17_again = _render_rich_cast_lines(Panel.fit(badge, padding=0), width=40)
+    assert [cell_len(line) for line in lines_17_again] == [15, 15, 15]
