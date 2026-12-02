@@ -18,6 +18,7 @@ _STRAIGHT_QUOTES = frozenset("\"'")
 _OPENING_CJK_SMART_QUOTES = frozenset("“‘")
 _RELAXABLE_CJK_PUNCT = frozenset("“”‘’")
 _CJK_PAIR_CHARS = frozenset("—…")
+_NON_WORD_SPAN_MODIFIERS = frozenset("\u200d\u20e3\ufe0f")
 
 _CJK_CHAR_RE = re.compile(
     r"[\u1100-\u115f\u2e80-\u9fff\ua960-\ua97c\uac00-\ud7af"
@@ -104,16 +105,56 @@ def _is_cjk_pair_start(core: str, spans: list[CellSpan], idx: int) -> bool:
     return True
 
 
+def _is_ascii_word_span(core: str, start: int, end: int, width: int) -> bool:
+    """Return True if ``core[start:end]`` is a 1-cell ASCII alphanumeric grapheme."""
+    if width != 1:
+        return False
+    ch = core[start]
+    if not (ch.isascii() and ch.isalnum()):
+        return False
+    if end - start == 1:
+        return True
+    span = core[start + 1 : end]
+    return "\u20e3" not in span and "\ufe0f" not in span and "\u200d" not in span
+
+
+def _has_non_word_span_modifier_after(
+    text: str, char_idx: int, limit: int, unicode_version: str
+) -> bool:
+    """Return True if ``text[char_idx]`` is followed by a keycap/emoji modifier in its grapheme."""
+    _cell_len = cell_len
+    non_word_modifiers = _NON_WORD_SPAN_MODIFIERS
+    pos = char_idx + 1
+    while pos < limit:
+        ch = text[pos]
+        if ch.isascii():
+            if (ch >= " " and ch != "\x7f") or ch.isspace():
+                return False
+        elif ch in non_word_modifiers:
+            return True
+        elif _cell_len(ch, unicode_version) > 0 or ch.isspace():
+            return False
+        pos += 1
+    return False
+
+
 def _is_ascii_apostrophe_span(
     core: str,
     spans: list[CellSpan],
     idx: int,
-    prev_ch: str,
+    prev_nz_idx: int,
     span_end: int,
     allow_leading: bool = False,
 ) -> bool:
     """Return True if ``spans[idx]`` is an internal (or optional leading) ASCII apostrophe."""
-    if not (prev_ch.isascii() and prev_ch.isalnum()) and not (
+    if prev_nz_idx >= 0:
+        prev_start, prev_end, prev_w = spans[prev_nz_idx]
+        prev_ch = core[prev_start]
+        prev_is_word = _is_ascii_word_span(core, prev_start, prev_end, prev_w)
+    else:
+        prev_ch = ""
+        prev_is_word = False
+    if not prev_is_word and not (
         allow_leading
         and (
             not prev_ch
@@ -124,12 +165,11 @@ def _is_ascii_apostrophe_span(
         return False
     look = idx + 1
     while look < span_end:
-        look_start, _look_end, look_w = spans[look]
+        look_start, look_end, look_w = spans[look]
         if look_w == 0:
             look += 1
             continue
-        next_ch = core[look_start]
-        return next_ch.isascii() and next_ch.isalnum()
+        return _is_ascii_word_span(core, look_start, look_end, look_w)
     return False
 
 
@@ -148,6 +188,7 @@ def _scan_quote_state(
         return open_double, open_single
 
     _cell_len = cell_len
+    non_word_modifiers = _NON_WORD_SPAN_MODIFIERS
     while next_dq != -1 or next_sq != -1:
         if next_dq != -1 and (next_sq == -1 or next_dq < next_sq):
             idx = next_dq
@@ -175,7 +216,15 @@ def _scan_quote_state(
             look += 1
 
         is_apostrophe = False
-        if quote_ch == "'" and run_len == 1 and next_ch.isascii() and next_ch.isalnum():
+        if (
+            quote_ch == "'"
+            and run_len == 1
+            and next_ch.isascii()
+            and next_ch.isalnum()
+            and not _has_non_word_span_modifier_after(
+                text, look, scan_end, unicode_version
+            )
+        ):
             prev_idx = idx - 1
             while prev_idx >= 0:
                 candidate = text[prev_idx]
@@ -183,9 +232,15 @@ def _scan_quote_state(
                     if (
                         candidate >= " " and candidate != "\x7f"
                     ) or candidate.isspace():
-                        is_apostrophe = candidate.isalnum()
+                        is_apostrophe = candidate.isalnum() and not (
+                            prev_idx > 0 and text[prev_idx - 1] == "\u200d"
+                        )
                         break
-                elif _cell_len(candidate, unicode_version) > 0 or candidate.isspace():
+                elif (
+                    candidate in non_word_modifiers
+                    or _cell_len(candidate, unicode_version) > 0
+                    or candidate.isspace()
+                ):
                     break
                 prev_idx -= 1
 
@@ -238,6 +293,7 @@ def _segment_cjk_units_unquoted(
     prev_is_breakable = _is_breakable_span(prev_ch, u_width, is_cjk)
     u_all_breakable = prev_w == 0 or prev_is_breakable
     prev_nz_ch = prev_ch if prev_w > 0 else ""
+    prev_nz_idx = 0 if prev_w > 0 else -1
     span_start = 0
 
     for idx in range(1, span_count):
@@ -323,7 +379,7 @@ def _segment_cjk_units_unquoted(
                 and prev_nz_ch
                 and (prev_nz_ch not in no_break_after or prev_nz_ch == "‘")
                 and not _is_ascii_apostrophe_span(
-                    core, spans, idx, prev_nz_ch, span_count
+                    core, spans, idx, prev_nz_idx, span_count
                 )
             ):
                 curr_is_breakable = True
@@ -334,6 +390,7 @@ def _segment_cjk_units_unquoted(
 
         if g_width > 0:
             prev_nz_ch = curr_ch
+            prev_nz_idx = idx
         prev_ch = curr_ch
         prev_w = g_width
         prev_is_breakable = curr_is_breakable
@@ -387,6 +444,7 @@ def _segment_cjk_units(
     open_look_end = -1
     open_look_breakable = False
     prev_nz_ch = ""
+    prev_nz_idx = -1
 
     def _ensure_quote_run(start_idx: int, quote_ch: str) -> None:
         nonlocal quote_run_end, quote_run_ch, quote_run_len, quote_run_next_nz
@@ -412,14 +470,15 @@ def _segment_cjk_units(
         quote_run_next_nz = look
 
     def _is_ascii_apostrophe(quote_ch: str) -> bool:
-        if quote_ch != "'" or quote_run_len != 1:
+        if quote_ch != "'" or quote_run_len != 1 or prev_nz_idx < 0:
             return False
-        if not (prev_nz_ch.isascii() and prev_nz_ch.isalnum()):
+        prev_start, prev_end, prev_span_w = spans[prev_nz_idx]
+        if not _is_ascii_word_span(core, prev_start, prev_end, prev_span_w):
             return False
         if quote_run_next_nz >= span_count:
             return False
-        next_ch = core[spans[quote_run_next_nz][0]]
-        return next_ch.isascii() and next_ch.isalnum()
+        next_start, next_end, next_w = spans[quote_run_next_nz]
+        return _is_ascii_word_span(core, next_start, next_end, next_w)
 
     def _apply_non_closing_quote(start_idx: int, quote_ch: str) -> bool:
         nonlocal open_double, open_single, quote_run_len
@@ -472,6 +531,7 @@ def _segment_cjk_units(
         prev_is_opening_quote = False
     if prev_w > 0:
         prev_nz_ch = prev_ch
+        prev_nz_idx = 0
     span_start = 0
 
     for idx in range(1, span_count):
@@ -543,7 +603,7 @@ def _segment_cjk_units(
                                 core,
                                 spans,
                                 look,
-                                curr_ch,
+                                idx,
                                 span_count,
                                 allow_leading=True,
                             )
@@ -578,7 +638,7 @@ def _segment_cjk_units(
                     or (
                         curr_ch in straight_quotes
                         and idx >= quote_run_consumed_end
-                        and not (prev_ch.isascii() and prev_ch.isalnum())
+                        and not _is_ascii_word_span(core, *spans[idx - 1])
                         and (open_double if curr_ch == '"' else open_single) == 0
                     )
                 )
@@ -653,7 +713,7 @@ def _segment_cjk_units(
                 and not prev_is_opening_quote
                 and (prev_nz_ch not in no_break_after or prev_nz_ch == "‘")
                 and not _is_ascii_apostrophe_span(
-                    core, spans, idx, prev_nz_ch, span_count
+                    core, spans, idx, prev_nz_idx, span_count
                 )
             ):
                 curr_is_breakable = True
@@ -675,6 +735,7 @@ def _segment_cjk_units(
         prev_is_breakable = curr_is_breakable
         if g_width > 0:
             prev_nz_ch = curr_ch
+            prev_nz_idx = idx
 
     append((u_start, u_end, u_width, u_all_breakable, span_start, span_count))
     return units, open_double, open_single
@@ -710,19 +771,19 @@ def _relaxed_cjk_pieces(
     ):
         p_width = 2
         prev_w = 2
-        prev_nz_ch = first_ch
+        prev_nz_idx = idx
         prev_is_breakable = True
         idx += 2
     else:
         prev_w = p_width
-        prev_nz_ch = first_ch if p_width > 0 else ""
+        prev_nz_idx = idx if p_width > 0 else -1
         prev_is_breakable = _is_breakable_span(first_ch, p_width, is_cjk) or (
             p_width > 0
             and first_ch in relaxable_punct
             and not (
                 first_ch == "’"
                 and _is_ascii_apostrophe_span(
-                    core, spans, idx, "", span_end, allow_leading=True
+                    core, spans, idx, -1, span_end, allow_leading=True
                 )
             )
         )
@@ -746,7 +807,7 @@ def _relaxed_cjk_pieces(
                 and not (
                     curr_ch == "’"
                     and _is_ascii_apostrophe_span(
-                        core, spans, idx, prev_nz_ch, span_end, allow_leading=True
+                        core, spans, idx, prev_nz_idx, span_end, allow_leading=True
                     )
                 )
             )
@@ -767,7 +828,7 @@ def _relaxed_cjk_pieces(
         else:
             p_width += g_width
         if g_width > 0:
-            prev_nz_ch = curr_ch
+            prev_nz_idx = idx
         prev_ch = curr_ch
         prev_w = g_width
         prev_is_breakable = curr_is_breakable

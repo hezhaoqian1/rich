@@ -3370,3 +3370,257 @@ def test_leading_smart_apostrophe_after_opening_straight_quote_stays_intact(
             line.plain
             for line in Text("使用“’90s”文档").wrap(console, 4, overflow="ellipsis")
         ] == ["使用", "“", "’90s", "”文", "档"]
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_keycap_emojis_adjacent_to_single_quotes_wrap_cleanly(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Keycap emojis adjacent to single quotes do not invert quote parity or rip quotes."""
+    console = _make_console(width=40)
+
+    # Real-user spaceless Chinese + keycap emoji + single-quoted ASCII tokens.
+    sample_spaceless = "1️⃣'OrderService'正常，2️⃣'PaymentService'异常"
+    assert [
+        line.plain
+        for line in Text(sample_spaceless).wrap(console, 20, overflow=overflow)
+    ] == ["1️⃣'OrderService'正", "常，2️⃣", "'PaymentService'异常"]
+    assert [
+        line.plain
+        for line in Text(sample_spaceless).wrap(console, 18, overflow=overflow)
+    ] == ["1️⃣'OrderService'正", "常，2️⃣", "'PaymentService'异", "常"]
+    assert [
+        line.plain
+        for line in Text(sample_spaceless).wrap(console, 16, overflow=overflow)
+    ] == ["1️⃣'OrderService'", "正常，2️⃣", "'PaymentService'", "异常"]
+    assert [
+        line.plain
+        for line in Text(sample_spaceless).wrap(console, 22, overflow=overflow)
+    ] == ["1️⃣'OrderService'正常，", "2️⃣'PaymentService'异常"]
+
+    # Space-separated words exercise _scan_quote_state across prior keycap-quoted words.
+    sample_spaced = "1️⃣'OrderService' 2️⃣'PaymentService'异常"
+    assert [
+        line.plain for line in Text(sample_spaced).wrap(console, 20, overflow=overflow)
+    ] == ["1️⃣'OrderService' 2️⃣", "'PaymentService'异常"]
+    assert [
+        line.plain for line in Text(sample_spaced).wrap(console, 18, overflow=overflow)
+    ] == ["1️⃣'OrderService' ", "2️⃣'PaymentService'", "异常"]
+    assert [
+        line.plain for line in Text(sample_spaced).wrap(console, 16, overflow=overflow)
+    ] == ["1️⃣'OrderService'", "2️⃣", "'PaymentService'", "异常"]
+
+    # Smart single quotes match straight single-quote wrapping parity.
+    sample_smart = "1️⃣‘OrderService’正常，2️⃣‘PaymentService’异常"
+    assert [
+        line.plain for line in Text(sample_smart).wrap(console, 20, overflow=overflow)
+    ] == ["1️⃣‘OrderService’正", "常，2️⃣", "‘PaymentService’异常"]
+    assert [
+        line.plain for line in Text(sample_smart).wrap(console, 16, overflow=overflow)
+    ] == ["1️⃣‘OrderService’", "正常，2️⃣", "‘PaymentService’", "异常"]
+
+    # Every keycap digit 0️⃣..9️⃣ preserves quote parity without ripping '.
+    for digit in range(10):
+        next_digit = (digit + 1) % 10
+        text = (
+            f"{digit}\ufe0f\u20e3'Alpha'正常，{next_digit}\ufe0f\u20e3'BetaService'异常"
+        )
+        assert [
+            line.plain for line in Text(text).wrap(console, 18, overflow=overflow)
+        ] == [
+            f"{digit}\ufe0f\u20e3'Alpha'正常，{next_digit}\ufe0f\u20e3",
+            "'BetaService'异常",
+        ]
+
+    assert [
+        line.plain
+        for line in Text("0️⃣'Zero' 9️⃣'Nine'异常").wrap(console, 16, overflow=overflow)
+    ] == ["0️⃣'Zero' 9️⃣", "'Nine'异常"]
+    assert [
+        line.plain
+        for line in Text("0️⃣'Zero' 9️⃣'Nine'异常").wrap(console, 18, overflow=overflow)
+    ] == ["0️⃣'Zero' 9️⃣'Nine'", "异常"]
+    assert [
+        line.plain
+        for line in Text("#️⃣'TagA'正常，*️⃣'TagB'异常").wrap(
+            console, 16, overflow=overflow
+        )
+    ] == ["#️⃣'TagA'正常，*️⃣", "'TagB'异常"]
+
+    # Bare keycap emojis without VS16 (digit + U+20E3) also preserve quote parity.
+    assert [
+        line.plain
+        for line in Text("1\u20e3'OrderService'正常，2\u20e3'PaymentService'异常").wrap(
+            console, 15, overflow=overflow
+        )
+    ][:2] == ["1\u20e3'OrderService'", "正常，"]
+    assert [
+        line.plain
+        for line in Text("1\u20e3'OrderService' 2️⃣'PaymentService'异常").wrap(
+            console, 20, overflow=overflow
+        )
+    ] == ["1\u20e3'OrderService' 2️⃣", "'PaymentService'异常"]
+    assert [
+        line.plain
+        for line in Text("1\u20e3'中'测试").wrap(console, 4, overflow=overflow)
+    ] == ["1\u20e3", "'中'", "测试"]
+
+    # Keycap emojis following straight ' or adjacent to smart ’ stay consistent.
+    assert [
+        line.plain
+        for line in Text("中文a'1️⃣'测试").wrap(console, 5, overflow=overflow)
+    ] == ["中文", "a'1️⃣'", "测试"]
+    assert [
+        line.plain
+        for line in Text("中文a'1️⃣' 2️⃣'PaymentService'异常").wrap(
+            console, 18, overflow=overflow
+        )
+    ] == ["中文a'1️⃣' 2️⃣", "'PaymentService'异", "常"]
+    assert [
+        line.plain
+        for line in Text("中文‘1\u20e3’OrderService测试").wrap(
+            console, 12, overflow=overflow
+        )
+    ] == ["中文‘1\u20e3’", "OrderService", "测试"]
+    assert [
+        line.plain
+        for line in Text("中文‘API’1\u20e3测试").wrap(console, 9, overflow=overflow)
+    ] == ["中文‘API’", "1\u20e3测试"]
+
+    # Contractions inside single quotes right after keycap emojis stay intact.
+    assert [
+        line.plain
+        for line in Text("1️⃣'don't'正常，2️⃣'can't'异常").wrap(
+            console, 17, overflow=overflow
+        )
+    ] == ["1️⃣'don't'正常，2️⃣", "'can't'异常"]
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_keycap_emojis_preserve_ascii_and_nfd_apostrophes(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """NFD accented ASCII letters, plain ASCII digits, and English contractions stay intact."""
+    console = _make_console(width=40)
+
+    # NFD accented ASCII letters (combining mark, width=1) still treat '/’ as internal apostrophe.
+    assert [
+        line.plain
+        for line in Text("中文cafe\u0301's测试").wrap(console, 7, overflow=overflow)
+    ] == ["中文", "cafe\u0301's", "测试"]
+    assert [
+        line.plain
+        for line in Text("中文cafe\u0301’s测试").wrap(console, 7, overflow=overflow)
+    ] == ["中文", "cafe\u0301’s", "测试"]
+    assert [
+        line.plain
+        for line in Text("中文re\u0301sume\u0301's测试").wrap(
+            console, 9, overflow=overflow
+        )
+    ] == ["中文", "re\u0301sume\u0301's", "测试"]
+    assert [
+        line.plain
+        for line in Text("中文re\u0301sume\u0301’s测试").wrap(
+            console, 9, overflow=overflow
+        )
+    ] == ["中文", "re\u0301sume\u0301’s", "测试"]
+    assert [
+        line.plain
+        for line in Text("cafe\u0301's 2️⃣'PaymentService'异常").wrap(
+            console, 18, overflow=overflow
+        )
+    ] == ["cafe\u0301's 2️⃣", "'PaymentService'异", "常"]
+
+    # Ordinary ASCII digits and contractions still treat '/’ as internal apostrophe.
+    assert [
+        line.plain for line in Text("中文90's测试").wrap(console, 4, overflow=overflow)
+    ] == ["中文", "90's", "测试"]
+    assert [
+        line.plain for line in Text("中文80’s测试").wrap(console, 4, overflow=overflow)
+    ] == ["中文", "80’s", "测试"]
+    assert [
+        line.plain
+        for line in Text("中文User1's测试").wrap(console, 8, overflow=overflow)
+    ] == ["中文", "User1's", "测试"]
+    assert [
+        line.plain
+        for line in Text("90's 2️⃣'PaymentService'异常").wrap(
+            console, 18, overflow=overflow
+        )
+    ] == ["90's 2️⃣", "'PaymentService'异", "常"]
+    assert [
+        line.plain
+        for line in Text("User1's 2️⃣'PaymentService'异常").wrap(
+            console, 18, overflow=overflow
+        )
+    ] == ["User1's 2️⃣", "'PaymentService'异", "常"]
+    assert [
+        line.plain for line in Text("中文don't测试").wrap(console, 5, overflow=overflow)
+    ] == ["中文", "don't", "测试"]
+    assert [
+        line.plain for line in Text("中文don’t测试").wrap(console, 5, overflow=overflow)
+    ] == ["中文", "don’t", "测试"]
+    assert [
+        line.plain
+        for line in Text("中文OrderService’s测试").wrap(console, 14, overflow=overflow)
+    ] == ["中文", "OrderService’s", "测试"]
+
+
+def test_keycap_single_quotes_containers_and_unicode_versions() -> None:
+    """Table, Panel, ellipsis overflow, and all 21 Unicode versions stay exact and bounded."""
+    console = _make_console(width=40)
+
+    # Narrow ellipsis truncates quoted tokens without stranding ' on 2️⃣ or swallowing 正.
+    assert [
+        line.plain
+        for line in Text("1️⃣'OrderService'正常，2️⃣'PaymentService'异常").wrap(
+            console, 12, overflow="ellipsis"
+        )
+    ] == ["1️⃣", "'OrderServi…", "正常，2️⃣", "'PaymentSer…", "异常"]
+
+    # Panel end-to-end rendering preserves exact border width and quote integrity.
+    panel_console = _make_console(width=24)
+    panel_console.print(
+        Panel("1️⃣'OrderService'正常，2️⃣'PaymentService'异常", box=box.SQUARE)
+    )
+    panel_lines = panel_console.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in panel_lines} == {24}
+    assert [line[2:-2].rstrip() for line in panel_lines[1:-1]] == [
+        "1️⃣'OrderService'正",
+        "常，2️⃣",
+        "'PaymentService'异常",
+    ]
+
+    # Table end-to-end rendering preserves exact border width with zero ellipsis.
+    table_console = _make_console(width=24)
+    table = Table(box=box.SQUARE, expand=True)
+    table.add_column("详情")
+    table.add_row("1️⃣'OrderService' 2️⃣'PaymentService'异常")
+    table_console.print(table)
+    table_lines = table_console.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in table_lines} == {24}
+    body = [line.split("│")[1].strip() for line in table_lines[3:-1]]
+    assert body == ["1️⃣'OrderService' 2️⃣", "'PaymentService'异常"]
+    assert "…" not in "".join(body)
+
+    # All 21 Unicode versions stay strictly monotonic, lossless, and width-bounded.
+    version_samples = (
+        "1️⃣'OrderService'正常，2️⃣'PaymentService'异常",
+        "1️⃣'OrderService' 2️⃣'PaymentService'异常",
+        "1️⃣‘OrderService’正常，2️⃣‘PaymentService’异常",
+        "1\u20e3'OrderService'正常，2\u20e3'PaymentService'异常",
+        "中文cafe\u0301's测试",
+    )
+    for unicode_version in VERSIONS:
+        for sample in version_samples:
+            for width in (1, 2, 4, 8, 12, 16, 20):
+                for fold in (True, False):
+                    breaks = divide_line(
+                        sample, width, fold=fold, unicode_version=unicode_version
+                    )
+                    _assert_strictly_monotonic(breaks, len(sample))
+                    chunks = _slice_by_breaks(sample, breaks)
+                    assert "".join(chunks) == sample
+                    if fold and width >= 2:
+                        for chunk in chunks:
+                            assert cell_len(chunk.rstrip(), unicode_version) <= width
