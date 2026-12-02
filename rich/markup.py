@@ -75,6 +75,25 @@ def escape(
     return markup
 
 
+def _split_tag_text(tag_text: str) -> tuple[str, str | None]:
+    """Split markup tag text into ``(name, parameters)``.
+
+    Preserves ``=`` inside space-separated ``link <url>`` tags (such as
+    ``[link https://example.com?a=1]`` and ``Text.markup`` round-trips) while
+    continuing to split ``[link=...]``, ``[bold link=...]``, and ``[@...]`` on
+    the first ``=``.
+    """
+    if "=" not in tag_text:
+        return tag_text, None
+    raw_name, _, params = tag_text.partition("=")
+    prefix = raw_name[1:].lstrip() if raw_name.startswith("/") else raw_name
+    if prefix and not prefix.startswith("@") and not prefix[-1].isspace():
+        tokens = prefix.split()
+        if len(tokens) >= 2 and tokens[-2].lower() == "link":
+            return tag_text, None
+    return raw_name, params
+
+
 def _parse(markup: str) -> Iterable[tuple[int, str | None, Tag | None]]:
     """Parse markup in to an iterable of tuples of (position, text, tag).
 
@@ -85,6 +104,7 @@ def _parse(markup: str) -> Iterable[tuple[int, str | None, Tag | None]]:
     position = 0
     _divmod = divmod
     _Tag = Tag
+    split_tag_text = _split_tag_text
     for match in RE_TAGS.finditer(markup):
         full_text, escapes, tag_text = match.groups()
         start, end = match.span()
@@ -101,8 +121,8 @@ def _parse(markup: str) -> Iterable[tuple[int, str | None, Tag | None]]:
                 yield start, full_text[len(escapes) :], None
                 position = end
                 continue
-        text, equals, parameters = tag_text.partition("=")
-        yield start, None, _Tag(text, parameters if equals else None)
+        text, parameters = split_tag_text(tag_text)
+        yield start, None, _Tag(text, parameters)
         position = end
     if position < len(markup):
         yield position, markup[position:], None
@@ -177,6 +197,7 @@ def render(
     normalize = Style.normalize
     _Span = Span
     strip_table = _CONTROL_STRIP_TRANSLATE
+    split_tag_text = _split_tag_text
 
     plain_chunks: list[str] = []
     append_chunk = plain_chunks.append
@@ -225,7 +246,7 @@ def render(
                                 ) from None
                         else:
                             tag_name = (
-                                tag_text.partition("=")[0]
+                                split_tag_text(tag_text)[0]
                                 if "=" in tag_text
                                 else tag_text
                             )
@@ -288,7 +309,7 @@ def render(
                             last_span_start = open_start
                     else:
                         if "=" in tag_text:
-                            raw_name, _, params = tag_text.partition("=")
+                            raw_name, params = split_tag_text(tag_text)
                         else:
                             raw_name = tag_text
                             params = None
@@ -364,7 +385,7 @@ def render(
                         ) from None
                 else:
                     tag_name = (
-                        tag_text.partition("=")[0] if "=" in tag_text else tag_text
+                        split_tag_text(tag_text)[0] if "=" in tag_text else tag_text
                     )
                     style_name = tag_name[1:].strip()
                     if style_name:
@@ -411,7 +432,7 @@ def render(
                     last_span_start = open_start
             else:
                 if "=" in tag_text:
-                    raw_name, _, params = tag_text.partition("=")
+                    raw_name, params = split_tag_text(tag_text)
                 else:
                     raw_name = tag_text
                     params = None

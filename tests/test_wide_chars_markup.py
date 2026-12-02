@@ -832,6 +832,20 @@ def test_render_differential_parity_against_reference_parse() -> None:
         "a\r[/ ]",
         "[bold]x[/bar=]",
         "[bold]16:00:05[/] [green]16:100:05[/] 中文 :white_check_mark:",
+        "[link https://zh.wikipedia.org/wiki/中文?oldid=123]中文维基[/link https://zh.wikipedia.org/wiki/中文?oldid=123]",
+        "[bold link https://example.com/search?q=中文&lang=zh]搜索🚀[/]",
+        r"\[tag][link https://a?x=1]中文[/link https://a?x=1]",
+        "[link https://a?x=2]hi[/link https://a?x=1]",
+        r"\[tag][link https://a?x=2]hi[/link https://a?x=1]",
+        "[bold link=https://a?x=1]hi[/bold link]",
+        "[link = https://example.com]Click[/link]",
+        "[link = https://example.com]Click[/]",
+        "[link =https://example.com]Click[/link]",
+        "[link =https://example.com]Click[/]",
+        "[bold link = https://example.com?a=1]Click[/bold link]",
+        "[link =]hi[/link]",
+        r"\[tag][link = https://example.com]Click[/link]",
+        r"\[tag][bold link = https://example.com?a=1]Click[/bold link]",
     ]
     configs: list[tuple[str | Style, bool, EmojiVariant | None]] = [
         ("", True, None),
@@ -999,3 +1013,303 @@ def test_render_skips_emoji_replace_for_single_colon_chunks(
     rendered = render("[bold]16:00:05[/]: jobs=4 [green]:smile:[/]")
     assert rendered.plain == "16:00:05: jobs=4 😄"
     assert seen == ["16:00:05", ":smile:"]
+
+
+def test_space_separated_link_text_markup_round_trip() -> None:
+    """Text.markup round-trips hyperlinks with '=' query parameters without corruption."""
+    console = Console(force_terminal=True, color_system="truecolor")
+    url = "https://zh.wikipedia.org/wiki/中文?oldid=123"
+
+    original = Text.from_markup(f"[link={url}]中文维基[/link]")
+    assert original.plain == "中文维基"
+    assert original.spans == [Span(0, 4, f"link {url}")]
+    assert original.markup == f"[link {url}]中文维基[/link {url}]"
+
+    round_tripped = Text.from_markup(original.markup)
+    assert round_tripped.plain == "中文维基"
+    assert round_tripped.spans == [Span(0, 4, f"link {url}")]
+    resolved = round_tripped.get_style_at_offset(console, 0)
+    assert resolved.link == url
+
+    # Styled Text with bold + link serialized via Style.__str__ round-trips cleanly
+    styled_text = Text("中文维基", style=Style(bold=True, link=url))
+    styled_rt = Text.from_markup(styled_text.markup)
+    assert styled_rt.plain == "中文维基"
+    assert styled_rt.spans == [Span(0, 4, f"bold link {url}")]
+    styled_resolved = styled_rt.get_style_at_offset(console, 0)
+    assert styled_resolved.bold is True
+    assert styled_resolved.link == url
+
+    # Case-sensitive and repeated '=' query parameters survive Text.markup round-trip
+    url_case = "https://example.com/item?ID=AbC&sig=x=y"
+    case_rt = Text.from_markup(Text.from_markup(f"[link={url_case}]链接[/link]").markup)
+    assert case_rt.plain == "链接"
+    assert case_rt.spans == [Span(0, 2, f"link {url_case}")]
+    assert case_rt.get_style_at_offset(console, 0).link == url_case
+
+
+def test_space_separated_link_preserves_co_occurring_styles_and_wide_chars() -> None:
+    """Space-separated [bold link <url>] preserves both bold and exact URL containing '='."""
+    console = Console(force_terminal=True, color_system="truecolor")
+    url = "https://example.com/search?q=中文&lang=zh"
+
+    rendered = render(f"[bold link {url}]搜索🚀[/]")
+    assert rendered.plain == "搜索🚀"
+    assert rendered.spans == [Span(0, 3, f"bold link {url}")]
+    resolved = rendered.get_style_at_offset(console, 0)
+    assert resolved.bold is True
+    assert resolved.link == url
+
+    # Trailing style after space-separated link URL and uppercase LINK keyword
+    after_style = render(f"[link {url} bold]搜索🚀[/]")
+    after_resolved = after_style.get_style_at_offset(console, 0)
+    assert after_resolved.bold is True
+    assert after_resolved.link == url
+
+    upper_link = render(f"[bold LINK {url}]搜索🚀[/]")
+    upper_resolved = upper_link.get_style_at_offset(console, 0)
+    assert upper_resolved.bold is True
+    assert upper_resolved.link == url
+
+    # Unclosed space-separated link tag preserves exact style and URL
+    unclosed = render(f"[bold link {url}]搜索🚀")
+    assert unclosed.plain == "搜索🚀"
+    assert unclosed.spans == [Span(0, 3, f"bold link {url}")]
+
+
+@pytest.mark.parametrize(
+    "markup,expected_tokens,expected_plain,expected_style,expect_bold,expected_link",
+    [
+        (
+            "[link = https://example.com]Click[/link]",
+            [
+                (0, None, Tag("link ", " https://example.com")),
+                (33, "Click", None),
+                (33, None, Tag("/link", None)),
+            ],
+            "Click",
+            "link  https://example.com",
+            False,
+            "https://example.com",
+        ),
+        (
+            "[link = https://example.com]Click[/]",
+            [
+                (0, None, Tag("link ", " https://example.com")),
+                (33, "Click", None),
+                (33, None, Tag("/", None)),
+            ],
+            "Click",
+            "link  https://example.com",
+            False,
+            "https://example.com",
+        ),
+        (
+            "[link =https://example.com]Click[/link]",
+            [
+                (0, None, Tag("link ", "https://example.com")),
+                (32, "Click", None),
+                (32, None, Tag("/link", None)),
+            ],
+            "Click",
+            "link https://example.com",
+            False,
+            "https://example.com",
+        ),
+        (
+            "[link =https://example.com]Click[/]",
+            [
+                (0, None, Tag("link ", "https://example.com")),
+                (32, "Click", None),
+                (32, None, Tag("/", None)),
+            ],
+            "Click",
+            "link https://example.com",
+            False,
+            "https://example.com",
+        ),
+        (
+            "[bold link = https://example.com?a=1]Click[/bold link]",
+            [
+                (0, None, Tag("bold link ", " https://example.com?a=1")),
+                (42, "Click", None),
+                (42, None, Tag("/bold link", None)),
+            ],
+            "Click",
+            "bold link  https://example.com?a=1",
+            True,
+            "https://example.com?a=1",
+        ),
+        (
+            "[link =]hi[/link]",
+            [
+                (0, None, Tag("link ", "")),
+                (10, "hi", None),
+                (10, None, Tag("/link", None)),
+            ],
+            "hi",
+            "link ",
+            False,
+            None,
+        ),
+    ],
+)
+def test_link_spaces_before_equals_preserves_upstream_split(
+    markup: str,
+    expected_tokens: list[tuple[int, str | None, Tag | None]],
+    expected_plain: str,
+    expected_style: str,
+    expect_bold: bool,
+    expected_link: str | None,
+) -> None:
+    """Spaces before '=' in [link = ...] tags preserve upstream split-on-'=' across _parse() and both render() paths."""
+    console = Console(force_terminal=True, color_system="truecolor")
+
+    assert list(_parse(markup)) == expected_tokens
+
+    plain_rendered = render(markup)
+    assert plain_rendered.plain == expected_plain
+    assert plain_rendered.spans == [Span(0, len(expected_plain), expected_style)]
+    assert plain_rendered.spans == _reference_render(markup).spans
+
+    escaped_markup = r"\[x]" + markup
+    escaped_rendered = render(escaped_markup)
+    assert escaped_rendered.plain == "[x]" + expected_plain
+    assert escaped_rendered.spans == [Span(3, 3 + len(expected_plain), expected_style)]
+    assert escaped_rendered.spans == _reference_render(escaped_markup).spans
+
+    if expected_link is not None:
+        plain_resolved = plain_rendered.get_style_at_offset(console, 0)
+        escaped_resolved = escaped_rendered.get_style_at_offset(console, 3)
+        assert plain_resolved.link == expected_link
+        assert escaped_resolved.link == expected_link
+        if expect_bold:
+            assert plain_resolved.bold is True
+            assert escaped_resolved.bold is True
+
+
+def test_space_separated_link_both_render_paths_and_parse_parity() -> None:
+    """Backslash-free render(), escaped-bracket render(), and _parse() handle space-separated link URLs identically."""
+    console = Console(force_terminal=True, color_system="truecolor")
+    markup_plain = "[link https://a?x=1]中文[/link https://a?x=1]"
+    markup_escaped = r"\[tag][link https://a?x=1]中文[/link https://a?x=1]"
+
+    assert list(_parse(markup_plain)) == [
+        (0, None, Tag("link https://a?x=1", None)),
+        (22, "中文", None),
+        (22, None, Tag("/link https://a?x=1", None)),
+    ]
+    assert list(_parse(markup_escaped)) == [
+        (0, "[tag]", None),
+        (6, None, Tag("link https://a?x=1", None)),
+        (28, "中文", None),
+        (28, None, Tag("/link https://a?x=1", None)),
+    ]
+
+    plain_rendered = render(markup_plain)
+    plain_ref = _reference_render(markup_plain)
+    assert plain_rendered.plain == "中文"
+    assert plain_rendered.spans == [Span(0, 2, "link https://a?x=1")]
+    assert plain_rendered.spans == plain_ref.spans
+    assert plain_rendered.get_style_at_offset(console, 0).link == "https://a?x=1"
+
+    escaped_rendered = render(markup_escaped)
+    escaped_ref = _reference_render(markup_escaped)
+    assert escaped_rendered.plain == "[tag]中文"
+    assert escaped_rendered.spans == [Span(5, 7, "link https://a?x=1")]
+    assert escaped_rendered.spans == escaped_ref.spans
+    assert escaped_rendered.get_style_at_offset(console, 5).link == "https://a?x=1"
+
+    escaped_bold = render(
+        r"\[x][bold link https://example.com/search?q=中文&lang=zh]搜索🚀[/bold link https://example.com/search?q=中文&lang=zh]"
+    )
+    assert escaped_bold.plain == "[x]搜索🚀"
+    assert escaped_bold.spans == [
+        Span(3, 6, "bold link https://example.com/search?q=中文&lang=zh")
+    ]
+    bold_style = escaped_bold.get_style_at_offset(console, 3)
+    assert bold_style.bold is True
+    assert bold_style.link == "https://example.com/search?q=中文&lang=zh"
+
+
+def test_space_separated_link_mismatched_closing_tag_raises_markup_error() -> None:
+    """Closing tag [/link https://a?x=1] must not falsely match open [link https://a?x=2]."""
+    with pytest.raises(MarkupError) as exc_plain:
+        render("[link https://a?x=2]hi[/link https://a?x=1]")
+    assert (
+        str(exc_plain.value)
+        == "closing tag '[/link https://a?x=1]' at position 22 doesn't match any open tag"
+    )
+
+    with pytest.raises(MarkupError) as exc_escaped:
+        render(r"\[tag][link https://a?x=2]hi[/link https://a?x=1]")
+    assert (
+        str(exc_escaped.value)
+        == "closing tag '[/link https://a?x=1]' at position 28 doesn't match any open tag"
+    )
+
+    with pytest.raises(MarkupError) as exc_ref:
+        _reference_render("[link https://a?x=2]hi[/link https://a?x=1]")
+    assert str(exc_ref.value) == str(exc_plain.value)
+
+
+def test_equals_tag_syntax_preserved_alongside_space_separated_links() -> None:
+    """[link=...], [bold link=...], [@click=...], [link=], [/bar=baz], and [/=foo] preserve exact behavior."""
+    console = Console(force_terminal=True, color_system="truecolor")
+
+    # [link=...] with multiple '=' in query string
+    eq_link_markup = "[link=https://a?x=1&y=2]hi[/link]"
+    assert list(_parse(eq_link_markup)) == [
+        (0, None, Tag("link", "https://a?x=1&y=2")),
+        (26, "hi", None),
+        (26, None, Tag("/link", None)),
+    ]
+    eq_link = render(eq_link_markup)
+    assert eq_link.plain == "hi"
+    assert eq_link.spans == [Span(0, 2, "link https://a?x=1&y=2")]
+    assert eq_link.get_style_at_offset(console, 0).link == "https://a?x=1&y=2"
+
+    # [bold link=...] with implicit [/] and explicit [/bold link]
+    bold_eq_markup = "[bold link=https://a?x=1]hi[/bold link]"
+    assert list(_parse(bold_eq_markup)) == [
+        (0, None, Tag("bold link", "https://a?x=1")),
+        (27, "hi", None),
+        (27, None, Tag("/bold link", None)),
+    ]
+    for markup in (bold_eq_markup, "[bold link=https://a?x=1]hi[/]"):
+        bold_eq = render(markup)
+        assert bold_eq.plain == "hi"
+        assert bold_eq.spans == [Span(0, 2, "bold link https://a?x=1")]
+        bold_eq_style = bold_eq.get_style_at_offset(console, 0)
+        assert bold_eq_style.bold is True
+        assert bold_eq_style.link == "https://a?x=1"
+
+    # [@click=...] including arguments containing 'link' and '='
+    meta_text = render("[@click=close('link x=1')]hi[/@click]")
+    assert meta_text.plain == "hi"
+    assert meta_text.get_style_at_offset(console, 0).meta == {
+        "@click": ("close", ("link x=1",))
+    }
+    meta_escaped = render(r"\[x][@click=close('link x=1')]hi[/]")
+    assert meta_escaped.plain == "[x]hi"
+    assert meta_escaped.get_style_at_offset(console, 3).meta == {
+        "@click": ("close", ("link x=1",))
+    }
+
+    # [link=] empty parameter preserved on both render paths and _parse()
+    assert list(_parse("[link=]hi[/link]")) == [
+        (0, None, Tag("link", "")),
+        (9, "hi", None),
+        (9, None, Tag("/link", None)),
+    ]
+    assert render("[link=]hi[/link]").spans == [Span(0, 2, "link ")]
+    assert render(r"\[x][link=]hi[/link]").spans == [Span(3, 5, "link ")]
+
+    # [/bar=baz] error and [/=foo] implicit close remain preserved
+    with pytest.raises(MarkupError) as bar_exc:
+        render("[/bar=baz]")
+    assert (
+        str(bar_exc.value)
+        == "closing tag '[/bar=baz]' at position 0 doesn't match any open tag"
+    )
+    assert render("[bold]hi[/=foo]").spans == [Span(0, 2, "bold")]
