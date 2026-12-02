@@ -15,6 +15,7 @@ _NO_BREAK_BEFORE = frozenset(
 )
 _NO_BREAK_AFTER = frozenset("（【《「『〔〖〈｛［“‘￥＄([{")
 _STRAIGHT_QUOTES = frozenset("\"'")
+_OPENING_CJK_SMART_QUOTES = frozenset("“‘")
 _RELAXABLE_CJK_PUNCT = frozenset("“”‘’")
 _CJK_PAIR_CHARS = frozenset("—…")
 
@@ -101,6 +102,35 @@ def _is_cjk_pair_start(core: str, spans: list[CellSpan], idx: int) -> bool:
         if nw > 0 and core[ns] == ch:
             return False
     return True
+
+
+def _is_ascii_apostrophe_span(
+    core: str,
+    spans: list[CellSpan],
+    idx: int,
+    prev_ch: str,
+    span_end: int,
+    allow_leading: bool = False,
+) -> bool:
+    """Return True if ``spans[idx]`` is an internal (or optional leading) ASCII apostrophe."""
+    if not (prev_ch.isascii() and prev_ch.isalnum()) and not (
+        allow_leading
+        and (
+            not prev_ch
+            or (prev_ch in _NO_BREAK_AFTER and prev_ch != "‘")
+            or prev_ch in _STRAIGHT_QUOTES
+        )
+    ):
+        return False
+    look = idx + 1
+    while look < span_end:
+        look_start, _look_end, look_w = spans[look]
+        if look_w == 0:
+            look += 1
+            continue
+        next_ch = core[look_start]
+        return next_ch.isascii() and next_ch.isalnum()
+    return False
 
 
 def _scan_quote_state(
@@ -192,6 +222,7 @@ def _segment_cjk_units_unquoted(
     append = units.append
     no_break_before = _NO_BREAK_BEFORE
     no_break_after = _NO_BREAK_AFTER
+    opening_cjk_smart_quotes = _OPENING_CJK_SMART_QUOTES
     cjk_pair_chars = _CJK_PAIR_CHARS
     span_count = len(spans)
     all_wide_breakable = is_cjk is _is_cjk_char
@@ -206,6 +237,7 @@ def _segment_cjk_units_unquoted(
     prev_w = u_width
     prev_is_breakable = _is_breakable_span(prev_ch, u_width, is_cjk)
     u_all_breakable = prev_w == 0 or prev_is_breakable
+    prev_nz_ch = prev_ch if prev_w > 0 else ""
     span_start = 0
 
     for idx in range(1, span_count):
@@ -234,7 +266,9 @@ def _segment_cjk_units_unquoted(
                 and not curr_is_breakable
                 and curr_ch in no_break_after
             ):
-                if idx < open_look_end:
+                if curr_ch in opening_cjk_smart_quotes:
+                    should_break = True
+                elif idx < open_look_end:
                     should_break = open_look_breakable
                 else:
                     look = idx + 1
@@ -245,7 +279,10 @@ def _segment_cjk_units_unquoted(
                             look += 1
                             continue
                         look_ch = core[look_start]
-                        if _is_breakable_span(look_ch, look_w, is_cjk):
+                        if (
+                            _is_breakable_span(look_ch, look_w, is_cjk)
+                            or look_ch in opening_cjk_smart_quotes
+                        ):
                             open_look_breakable = True
                             break
                         if look_ch in no_break_after:
@@ -275,11 +312,28 @@ def _segment_cjk_units_unquoted(
                 and _is_cjk_pair_start(core, spans, idx - 1)
             ):
                 curr_is_breakable = True
+            elif (
+                curr_ch == "”"
+                and prev_nz_ch
+                and (prev_nz_ch not in no_break_after or prev_nz_ch == "“")
+            ):
+                curr_is_breakable = True
+            elif (
+                curr_ch == "’"
+                and prev_nz_ch
+                and (prev_nz_ch not in no_break_after or prev_nz_ch == "‘")
+                and not _is_ascii_apostrophe_span(
+                    core, spans, idx, prev_nz_ch, span_count
+                )
+            ):
+                curr_is_breakable = True
             u_end = g_end
             u_width += g_width
             if g_width > 0 and not curr_is_breakable:
                 u_all_breakable = False
 
+        if g_width > 0:
+            prev_nz_ch = curr_ch
         prev_ch = curr_ch
         prev_w = g_width
         prev_is_breakable = curr_is_breakable
@@ -314,6 +368,7 @@ def _segment_cjk_units(
     no_break_before = _NO_BREAK_BEFORE
     no_break_after = _NO_BREAK_AFTER
     straight_quotes = _STRAIGHT_QUOTES
+    opening_cjk_smart_quotes = _OPENING_CJK_SMART_QUOTES
     cjk_pair_chars = _CJK_PAIR_CHARS
     span_count = len(spans)
     all_wide_breakable = is_cjk is _is_cjk_char
@@ -482,7 +537,17 @@ def _segment_cjk_units(
                         if look_ch in straight_quotes:
                             look += 1
                             continue
-                        if look_ch in no_break_before:
+                        if look_ch in no_break_before and not (
+                            look_ch == "’"
+                            and _is_ascii_apostrophe_span(
+                                core,
+                                spans,
+                                look,
+                                curr_ch,
+                                span_count,
+                                allow_leading=True,
+                            )
+                        ):
                             is_closing_quote = True
                         break
                     else:
@@ -518,10 +583,14 @@ def _segment_cjk_units(
                     )
                 )
             ):
-                can_open_break = True
-                if curr_ch in straight_quotes:
+                if curr_ch in opening_cjk_smart_quotes:
+                    should_break = True
+                    can_open_break = False
+                elif curr_ch in straight_quotes:
                     _ensure_quote_run(idx, curr_ch)
                     can_open_break = quote_run_len % 2 == 1
+                else:
+                    can_open_break = True
                 if can_open_break:
                     if idx < open_look_end:
                         should_break = open_look_breakable
@@ -534,7 +603,10 @@ def _segment_cjk_units(
                                 look += 1
                                 continue
                             look_ch = core[look_start]
-                            if _is_breakable_span(look_ch, look_w, is_cjk):
+                            if (
+                                _is_breakable_span(look_ch, look_w, is_cjk)
+                                or look_ch in opening_cjk_smart_quotes
+                            ):
                                 open_look_breakable = True
                                 break
                             if look_ch in no_break_after or look_ch in straight_quotes:
@@ -566,6 +638,23 @@ def _segment_cjk_units(
                 prev_ch == curr_ch
                 and curr_ch in cjk_pair_chars
                 and _is_cjk_pair_start(core, spans, idx - 1)
+            ):
+                curr_is_breakable = True
+            elif (
+                curr_ch == "”"
+                and prev_nz_ch
+                and not prev_is_opening_quote
+                and (prev_nz_ch not in no_break_after or prev_nz_ch == "“")
+            ):
+                curr_is_breakable = True
+            elif (
+                curr_ch == "’"
+                and prev_nz_ch
+                and not prev_is_opening_quote
+                and (prev_nz_ch not in no_break_after or prev_nz_ch == "‘")
+                and not _is_ascii_apostrophe_span(
+                    core, spans, idx, prev_nz_ch, span_count
+                )
             ):
                 curr_is_breakable = True
             u_end = g_end
@@ -621,12 +710,21 @@ def _relaxed_cjk_pieces(
     ):
         p_width = 2
         prev_w = 2
+        prev_nz_ch = first_ch
         prev_is_breakable = True
         idx += 2
     else:
         prev_w = p_width
+        prev_nz_ch = first_ch if p_width > 0 else ""
         prev_is_breakable = _is_breakable_span(first_ch, p_width, is_cjk) or (
-            p_width > 0 and first_ch in relaxable_punct
+            p_width > 0
+            and first_ch in relaxable_punct
+            and not (
+                first_ch == "’"
+                and _is_ascii_apostrophe_span(
+                    core, spans, idx, "", span_end, allow_leading=True
+                )
+            )
         )
         idx += 1
 
@@ -643,7 +741,14 @@ def _relaxed_cjk_pieces(
             step = 2
         else:
             curr_is_breakable = _is_breakable_span(curr_ch, g_width, is_cjk) or (
-                g_width > 0 and curr_ch in relaxable_punct
+                g_width > 0
+                and curr_ch in relaxable_punct
+                and not (
+                    curr_ch == "’"
+                    and _is_ascii_apostrophe_span(
+                        core, spans, idx, prev_nz_ch, span_end, allow_leading=True
+                    )
+                )
             )
             step = 1
 
@@ -661,6 +766,8 @@ def _relaxed_cjk_pieces(
                 curr_is_breakable = True
         else:
             p_width += g_width
+        if g_width > 0:
+            prev_nz_ch = curr_ch
         prev_ch = curr_ch
         prev_w = g_width
         prev_is_breakable = curr_is_breakable

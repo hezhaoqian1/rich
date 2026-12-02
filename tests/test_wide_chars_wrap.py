@@ -2930,3 +2930,443 @@ def test_divide_line_unicode_version_parameter_and_env_resolution(
             for m in wrap_module.re_word.finditer(sample)
         ]
         assert from_finditer == list(wrap_module.words(sample))
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_cjk_smart_quotes_between_ascii_tokens_wrap_cleanly(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Chinese smart quotes “”‘’ around ASCII tokens break before opening and after closing quotes."""
+    console = _make_console(width=40)
+
+    # Opening double smart quote after ASCII before ASCII breaks cleanly before “.
+    assert [
+        line.plain
+        for line in Text("调用API“v2.0”文档").wrap(console, 8, overflow=overflow)
+    ] == ["调用API", "“v2.0”文", "档"]
+
+    # Closing double smart quote after ASCII before ASCII breaks cleanly after ”.
+    assert [
+        line.plain
+        for line in Text("节点“API”OrderService超时").wrap(
+            console, 16, overflow=overflow
+        )
+    ] == ["节点“API”", "OrderService超时"]
+
+    # ASCII opening bracket wrapping smart-quoted ASCII breaks before ( without stranding ).
+    assert [
+        line.plain
+        for line in Text("调用API(“v2.0”)文档").wrap(console, 10, overflow=overflow)
+    ] == ["调用API", "(“v2.0”)文", "档"]
+
+    # Single smart quotes ‘ ’ break before opening ‘, propagate through (, and break after
+    # closing ’ when not an ASCII-internal apostrophe (alnum + ’ + alnum stays intact).
+    assert [
+        line.plain
+        for line in Text("调用API‘v2.0’文档").wrap(console, 8, overflow=overflow)
+    ] == ["调用API", "‘v2.0’文", "档"]
+    assert [
+        line.plain
+        for line in Text("节点‘API’ OrderService超时").wrap(
+            console, 16, overflow=overflow
+        )
+    ] == ["节点‘API’ ", "OrderService超时"]
+    assert [
+        line.plain
+        for line in Text("节点‘API’OrderService超时").wrap(
+            console, 17, overflow=overflow
+        )
+    ] == ["节点", "‘API’OrderService", "超时"]
+    assert [
+        line.plain
+        for line in Text("调用API(‘v2.0’)文档").wrap(console, 10, overflow=overflow)
+    ] == ["调用API", "(‘v2.0’)文", "档"]
+    assert [
+        line.plain
+        for line in Text("‘API’OrderService超时").wrap(console, 17, overflow=overflow)
+    ] == ["‘API’OrderService", "超时"]
+
+    # Quoted segmentation path (containing straight quotes + smart quotes) maintains full parity.
+    assert [
+        line.plain
+        for line in Text('"v1"调用API“v2.0”文档').wrap(console, 11, overflow=overflow)
+    ] == ['"v1"调用API', "“v2.0”文档"]
+    assert [
+        line.plain
+        for line in Text('"v1"节点“API”OrderService超时').wrap(
+            console, 16, overflow=overflow
+        )
+    ] == ['"v1"节点“API”', "OrderService超时"]
+    assert [
+        line.plain
+        for line in Text('"v1"调用API(“v2.0”)文档').wrap(console, 11, overflow=overflow)
+    ] == ['"v1"调用API', "(“v2.0”)文", "档"]
+    assert [
+        line.plain
+        for line in Text('"v1"节点‘API’测试').wrap(console, 12, overflow=overflow)
+    ] == ['"v1"节点', "‘API’测试"]
+    assert [
+        line.plain
+        for line in Text('"v1"节点‘API’OrderService超时').wrap(
+            console, 17, overflow=overflow
+        )
+    ] == ['"v1"节点', "‘API’OrderService", "超时"]
+
+    # Empty smart quotes break cleanly before following ASCII and clear single-quote state.
+    assert [
+        line.plain
+        for line in Text("节点“”OrderService超时").wrap(console, 16, overflow=overflow)
+    ] == ["节点“”", "OrderService超时"]
+    assert [
+        line.plain
+        for line in Text("节点‘’OrderService超时").wrap(console, 16, overflow=overflow)
+    ] == ["节点‘’", "OrderService超时"]
+    assert [
+        line.plain
+        for line in Text("节点‘’don’t测试").wrap(console, 10, overflow=overflow)
+    ] == ["节点‘’", "don’t测试"]
+
+    # Controls: English smart apostrophes stay completely intact in both unquoted and quoted paths.
+    assert [
+        line.plain for line in Text("中文don’t测试").wrap(console, 8, overflow=overflow)
+    ] == ["中文", "don’t测", "试"]
+    assert [
+        line.plain for line in Text("中文don’t测试").wrap(console, 5, overflow=overflow)
+    ] == ["中文", "don’t", "测试"]
+    assert [
+        line.plain
+        for line in Text("节点‘北京’don’t测试").wrap(console, 14, overflow=overflow)
+    ] == ["节点‘北京’", "don’t测试"]
+    assert [
+        line.plain
+        for line in Text('"v1"中文don’t测试').wrap(console, 12, overflow=overflow)
+    ] == ['"v1"中文', "don’t测试"]
+    assert [
+        line.plain
+        for line in Text("使用(’90s)文档").wrap(console, 7, overflow=overflow)
+    ] == ["使用", "(’90s)", "文档"]
+    assert [
+        line.plain
+        for line in Text("使用“’90s”文档").wrap(console, 7, overflow=overflow)
+    ] == ["使用", "“’90s”", "文档"]
+
+    # Controls: dot-files in smart quotes stay intact without splitting . or “ from .gitignore.
+    assert [
+        line.plain
+        for line in Text("使用“.gitignore”文档").wrap(console, 12, overflow=overflow)
+    ] == ["使用", "“.gitignore”", "文档"]
+    assert [
+        line.plain
+        for line in Text("调用API“.gitignore”文档").wrap(console, 12, overflow=overflow)
+    ] == ["调用API", "“.gitignore”", "文档"]
+
+    # Narrow boundary widths stay strictly monotonic and lossless.
+    for sample in (
+        "调用API“v2.0”文档",
+        "节点“API”OrderService超时",
+        "调用API(“v2.0”)文档",
+        "调用API‘v2.0’文档",
+        "节点‘API’OrderService超时",
+        "中文don’t测试",
+        "使用“.gitignore”文档",
+    ):
+        for width in (1, 2, 3, 4):
+            breaks = divide_line(sample, width, fold=(overflow == "fold"))
+            _assert_strictly_monotonic(breaks, len(sample))
+            assert "".join(_slice_by_breaks(sample, breaks)) == sample
+
+
+def test_cjk_smart_quotes_between_ascii_tokens_controls_and_containers() -> None:
+    """Ellipsis/pure-non-CJK controls and narrow Table/Panel rendering stay exact."""
+    console = _make_console(width=40)
+
+    # Apostrophe stays unbroken even under ellipsis relaxation at narrower widths.
+    assert [
+        line.plain
+        for line in Text("中文don’t测试").wrap(console, 4, overflow="ellipsis")
+    ] == ["中文", "don…", "测试"]
+
+    # Pure non-CJK smart quotes never enter _pack_cjk_word and remain upstream-identical.
+    assert [
+        line.plain
+        for line in Text("“PostgreSQL”").wrap(console, 10, overflow="ellipsis")
+    ] == ["“PostgreS…"]
+    assert [
+        line.plain for line in Text("“PostgreSQL”").wrap(console, 10, overflow="fold")
+    ] == ["“PostgreSQ", "L”"]
+
+    # a“ non-orphan relaxation at width=2 stays preserved under ellipsis.
+    assert [
+        line.plain for line in Text("a“中").wrap(console, 2, overflow="ellipsis")
+    ] == ["a“", "中"]
+
+    # Narrow Panel end-to-end rendering preserves exact border widths.
+    panel_console_1 = _make_console(width=12)
+    panel_console_1.print(Panel("调用API“v2.0”文档", box=box.SQUARE))
+    panel_lines_1 = panel_console_1.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in panel_lines_1} == {12}
+    assert [line[2:-2].rstrip() for line in panel_lines_1[1:-1]] == [
+        "调用API",
+        "“v2.0”文",
+        "档",
+    ]
+
+    panel_console_2 = _make_console(width=20)
+    panel_console_2.print(Panel("节点“API”OrderService超时", box=box.SQUARE))
+    panel_lines_2 = panel_console_2.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in panel_lines_2} == {20}
+    assert [line[2:-2].rstrip() for line in panel_lines_2[1:-1]] == [
+        "节点“API”",
+        "OrderService超时",
+    ]
+
+    # Narrow Table end-to-end rendering preserves exact border widths with zero ellipsis.
+    table_console_1 = _make_console(width=12)
+    table_1 = Table(box=box.SQUARE, expand=True)
+    table_1.add_column("详情")
+    table_1.add_row("调用API“v2.0”文档")
+    table_console_1.print(table_1)
+    rendered_1 = table_console_1.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in rendered_1} == {12}
+    body_1 = [line.split("│")[1].strip() for line in rendered_1[3:-1]]
+    assert body_1 == ["调用API", "“v2.0”文", "档"]
+    assert "…" not in "".join(body_1)
+
+    table_console_2 = _make_console(width=20)
+    table_2 = Table(box=box.SQUARE, expand=True)
+    table_2.add_column("详情")
+    table_2.add_row("节点“API”OrderService超时")
+    table_console_2.print(table_2)
+    rendered_2 = table_console_2.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in rendered_2} == {20}
+    body_2 = [line.split("│")[1].strip() for line in rendered_2[3:-1]]
+    assert body_2 == ["节点“API”", "OrderService超时"]
+    assert "…" not in "".join(body_2)
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_single_smart_quoted_english_contractions_stay_intact(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """English contractions inside single smart quotes ‘...’ stay intact while real closing ’ still breaks."""
+    console = _make_console(width=40)
+
+    # Single-word and multi-word contractions inside single smart quotes.
+    assert [
+        line.plain
+        for line in Text("中文‘don’t’测试").wrap(console, 9, overflow=overflow)
+    ] == ["中文", "‘don’t’测", "试"]
+    assert [
+        line.plain for line in Text("中文‘don’t’").wrap(console, 9, overflow=overflow)
+    ] == ["中文", "‘don’t’"]
+    assert [
+        line.plain
+        for line in Text("报错‘doesn’t exist’异常").wrap(console, 11, overflow=overflow)
+    ] == ["报错", "‘doesn’t ", "exist’异常"]
+    assert [
+        line.plain
+        for line in Text("她说‘I’m fine’测试").wrap(console, 7, overflow=overflow)
+    ] == ["她说", "‘I’m ", "fine’测", "试"]
+    assert [
+        line.plain
+        for line in Text("节点‘don’t’测试").wrap(console, 11, overflow=overflow)
+    ] == ["节点‘don’t’", "测试"]
+    assert [
+        line.plain
+        for line in Text('"v1"中文‘don’t’测试').wrap(console, 13, overflow=overflow)
+    ] == ['"v1"中文', "‘don’t’测试"]
+    assert [
+        line.plain
+        for line in Text("中文‘o’clock’测试").wrap(console, 10, overflow=overflow)
+    ] == ["中文", "‘o’clock’", "测试"]
+    assert [
+        line.plain
+        for line in Text("中文‘O’Brien’测试").wrap(console, 10, overflow=overflow)
+    ] == ["中文", "‘O’Brien’", "测试"]
+    assert [
+        line.plain
+        for line in Text("中文‘rock’n’roll’测试").wrap(console, 14, overflow=overflow)
+    ] == ["中文", "‘rock’n’roll’", "测试"]
+
+    # Multi-word quote entering _pack_cjk_word via remaining-space packing and multiple contractions.
+    assert [
+        line.plain
+        for line in Text("中文 报错‘doesn’t exist’异常").wrap(
+            console, 14, overflow=overflow
+        )
+    ] == ["中文 报错", "‘doesn’t ", "exist’异常"]
+    assert [
+        line.plain
+        for line in Text("她说‘I’m sure he’s fine’测试").wrap(
+            console, 7, overflow=overflow
+        )
+    ] == ["她说", "‘I’m ", "sure ", "he’s ", "fine’测", "试"]
+    assert [
+        line.plain
+        for line in Text("节点‘don’t和中文’测试").wrap(console, 9, overflow=overflow)
+    ] == ["节点", "‘don’t和", "中文’测试"]
+
+    # Multiline and unclosed single smart quotes keep contractions intact.
+    assert [
+        line.plain
+        for line in Text(
+            "他说：‘don’t worry about it,\neverything will be fine.’"
+        ).wrap(console, 11, overflow=overflow)
+    ] == [
+        "他说：",
+        "‘don’t ",
+        "worry about",
+        "it,",
+        "everything ",
+        "will be ",
+        "fine.’",
+    ]
+    assert [
+        line.plain
+        for line in Text("她说‘I’m sorry").wrap(console, 7, overflow=overflow)
+    ] == ["她说", "‘I’m ", "sorry"]
+
+    # Nested straight quotes inside single smart quotes keep contractions intact and break after ’.
+    assert [
+        line.plain
+        for line in Text('节点‘don’t"hi"’OrderService超时').wrap(
+            console, 12, overflow=overflow
+        )
+    ] == ["节点", '‘don’t"hi"’', "OrderService", "超时"]
+    assert [
+        line.plain
+        for line in Text('他说‘don’t say "hi"’OrderService测试').wrap(
+            console, 9, overflow=overflow
+        )
+    ][:3] == ["他说", "‘don’t ", 'say "hi"’']
+    assert [
+        line.plain
+        for line in Text('他说‘don’t say "hi"’OrderService测试').wrap(
+            console, 16, overflow=overflow
+        )
+    ] == ["他说‘don’t say ", '"hi"’', "OrderService测试"]
+
+    # Closing ’ followed by possessive/contraction or ASCII alnum never splits mid-token.
+    assert [
+        line.plain
+        for line in Text("节点‘API’OrderService’s测试").wrap(
+            console, 22, overflow=overflow
+        )
+    ] == ["节点", "‘API’OrderService’s测", "试"]
+    assert [
+        line.plain
+        for line in Text("节点‘API’OrderService’s测试").wrap(
+            console, 20, overflow=overflow
+        )
+    ] == ["节点", "‘API’OrderService’s", "测试"]
+    assert [
+        line.plain
+        for line in Text("节点‘API’don’t测试").wrap(console, 13, overflow=overflow)
+    ] == ["节点", "‘API’don’t测", "试"]
+    assert [
+        line.plain
+        for line in Text("节点‘API’don’t测试").wrap(console, 10, overflow=overflow)
+    ] == ["节点", "‘API’don’t", "测试"]
+    assert [
+        line.plain for line in Text("中文‘a’b").wrap(console, 7, overflow=overflow)
+    ] == ["中文", "‘a’b"]
+
+    # Contrasts: closing ’ before CJK, space, or punctuation still breaks cleanly.
+    assert [
+        line.plain for line in Text("中文‘abc’测试").wrap(console, 8, overflow=overflow)
+    ] == ["中文", "‘abc’测", "试"]
+    assert [
+        line.plain for line in Text("中文‘abc’测试").wrap(console, 9, overflow=overflow)
+    ] == ["中文‘abc’", "测试"]
+    assert [
+        line.plain
+        for line in Text("节点‘API’“v2.0”测试").wrap(console, 10, overflow=overflow)
+    ] == ["节点‘API’", "“v2.0”测试"]
+    assert [
+        line.plain
+        for line in Text("节点‘API’。OrderService").wrap(console, 12, overflow=overflow)
+    ] == ["节点‘API’。", "OrderService"]
+
+    if overflow == "ellipsis":
+        assert [
+            line.plain
+            for line in Text("中文‘don’t’测试").wrap(console, 5, overflow="ellipsis")
+        ] == ["中文‘", "don’t", "’测试"]
+
+    # Pathological repeated internal apostrophes stay linear, monotonic, and lossless.
+    long_unclosed = "中‘" + "a’b" * 1000 + "测试"
+    unclosed_breaks = divide_line(long_unclosed, 10, fold=(overflow == "fold"))
+    _assert_strictly_monotonic(unclosed_breaks, len(long_unclosed))
+    assert "".join(_slice_by_breaks(long_unclosed, unclosed_breaks)) == long_unclosed
+
+    long_words = "中‘a’b " * 1000
+    words_breaks = divide_line(long_words, 6, fold=(overflow == "fold"))
+    _assert_strictly_monotonic(words_breaks, len(long_words))
+    assert "".join(_slice_by_breaks(long_words, words_breaks)) == long_words
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_leading_smart_apostrophe_after_opening_straight_quote_stays_intact(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Leading smart apostrophe after an opening straight quote stays attached to the word."""
+    console = _make_console(width=40)
+
+    assert [
+        line.plain
+        for line in Text('使用 "’90s"文档').wrap(console, 7, overflow=overflow)
+    ] == ["使用 ", '"’90s"', "文档"]
+    assert [
+        line.plain
+        for line in Text('使用 "’90s"文档').wrap(console, 10, overflow=overflow)
+    ] == ["使用 ", '"’90s"文档']
+    assert [
+        line.plain
+        for line in Text("使用 '’90s'文档").wrap(console, 7, overflow=overflow)
+    ] == ["使用 ", "'’90s'", "文档"]
+    assert [
+        line.plain
+        for line in Text('测试 "’tis"文档').wrap(console, 7, overflow=overflow)
+    ] == ["测试 ", '"’tis"', "文档"]
+    assert [
+        line.plain
+        for line in Text('调用API"’90s"文档').wrap(console, 9, overflow=overflow)
+    ] == ["调用", 'API"’90s"', "文档"]
+    assert [
+        line.plain
+        for line in Text('使用"’90s"文档').wrap(console, 7, overflow=overflow)
+    ] == ["使用", '"’90s"', "文档"]
+    assert [
+        line.plain
+        for line in Text('中文“引用”"’90s"文档').wrap(console, 10, overflow=overflow)
+    ] == ["中文“引用”", '"’90s"文档']
+    assert [
+        line.plain
+        for line in Text('节点‘"’90s"’OrderService超时').wrap(
+            console, 14, overflow=overflow
+        )
+    ] == ['节点‘"’90s"’', "OrderService超", "时"]
+
+    # Contrasts: straight quotes after closing smart quotes keep their existing behavior.
+    assert [
+        line.plain
+        for line in Text('中文“引用”"后缀"').wrap(console, 10, overflow=overflow)
+    ] == ["中文“引用”", '"后缀"']
+    assert [
+        line.plain
+        for line in Text('"中文“引用”"后缀').wrap(console, 12, overflow=overflow)
+    ] == ['"中文“引用”"', "后缀"]
+    assert [
+        line.plain
+        for line in Text('中文‘引用’"后缀"').wrap(console, 10, overflow=overflow)
+    ] == ["中文‘引用’", '"后缀"']
+
+    if overflow == "ellipsis":
+        assert [
+            line.plain
+            for line in Text('使用 "’90s"文档').wrap(console, 5, overflow="ellipsis")
+        ] == ["使用 ", '"’90…', "文档"]
+        assert [
+            line.plain
+            for line in Text("使用“’90s”文档").wrap(console, 4, overflow="ellipsis")
+        ] == ["使用", "“", "’90s", "”文", "档"]
