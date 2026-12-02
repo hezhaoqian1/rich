@@ -801,7 +801,7 @@ class _ProgressTable(Table):
             # ratio_distribute can clamp flexible columns up to flex_minimum so
             # sum(pre_widths) > options.max_width even when sum(flex_minimum) fits.
             fixed_width_sum = sum(
-                initial_range.maximum
+                initial_range.maximum or 1
                 for initial_range, is_flexible in zip(initial_ranges, flexible_columns)
                 if not is_flexible
             )

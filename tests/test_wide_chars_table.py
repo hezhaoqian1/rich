@@ -3573,3 +3573,204 @@ def test_table_wrapped_plain_str_parity_all_21_unicode_versions(
     )
 
     _assert_console_fast_vs_slow_sha256_parity(table, width=48)
+
+
+@pytest.mark.parametrize(
+    ("console_width", "expected_widths"),
+    [
+        (40, [1, 10, 29]),
+        (80, [1, 20, 59]),
+    ],
+)
+def test_expand_ratio_with_empty_fixed_column_preserves_ratio(
+    console_width: int, expected_widths: list[int]
+) -> None:
+    """Empty non-flexible column reserves its 1-cell width so ratio columns do not invert."""
+
+    def _build_grid(prefix_cell: str) -> Table:
+        tbl = Table.grid(expand=True)
+        tbl.add_column()
+        tbl.add_column(ratio=1)
+        tbl.add_column(ratio=3)
+        tbl.add_row(prefix_cell, "北京生产环境核心订单处理服务", "正常")
+        return tbl
+
+    empty_grid = _build_grid("")
+    space_grid = _build_grid(" ")
+
+    con = _make_console(console_width)
+    empty_widths = empty_grid._calculate_column_widths(con, con.options)
+    space_widths = space_grid._calculate_column_widths(con, con.options)
+    assert empty_widths == expected_widths
+    assert empty_widths == space_widths
+
+    empty_lines = _render_lines(empty_grid, console_width)
+    space_lines = _render_lines(space_grid, console_width)
+    assert empty_lines == space_lines
+    assert empty_lines
+    assert all(cell_len(ln) == console_width for ln in empty_lines)
+    assert all(not ln.startswith(DANGLING_PREFIXES) for ln in empty_lines)
+
+    # Bordered table with padding=0 and show_header=True with empty column 0 also preserves ratio
+    def _build_bordered(prefix_cell: str) -> Table:
+        tbl = Table(box=box.SQUARE, padding=0, show_header=True, expand=True)
+        tbl.add_column(prefix_cell)
+        tbl.add_column("服务", ratio=1)
+        tbl.add_column("状态", ratio=3)
+        tbl.add_row(prefix_cell, "北京生产环境核心订单处理服务", "正常")
+        return tbl
+
+    bordered_empty = _build_bordered("")
+    bordered_space = _build_bordered(" ")
+    bordered_w = console_width + bordered_empty._extra_width
+    con_b = _make_console(bordered_w)
+    avail_b = con_b.options.update_width(bordered_w - bordered_empty._extra_width)
+    assert bordered_empty._calculate_column_widths(con_b, avail_b) == expected_widths
+    assert bordered_space._calculate_column_widths(con_b, avail_b) == expected_widths
+
+    b_empty_lines = _render_lines(bordered_empty, bordered_w)
+    b_space_lines = _render_lines(bordered_space, bordered_w)
+    assert b_empty_lines == b_space_lines
+    assert all(cell_len(ln) == bordered_w for ln in b_empty_lines)
+    top_divs = _divider_columns(b_empty_lines[0], "┌┬┐")
+    for ln in b_empty_lines[1:]:
+        chars = "┌┬┐├┼┤└┴┘" if ln[0] in "┌├└" else "│"
+        assert _divider_columns(ln, chars) == top_divs
+
+    # expand=False leaves natural column widths untouched
+    non_expand = Table.grid(expand=False)
+    non_expand.add_column()
+    non_expand.add_column(ratio=1)
+    non_expand.add_column(ratio=3)
+    non_expand.add_row("", "北京生产环境核心订单处理服务", "正常")
+    con80 = _make_console(80)
+    assert non_expand._calculate_column_widths(con80, con80.options) == [1, 28, 4]
+
+
+@pytest.mark.parametrize(
+    ("console_width", "expected_widths"),
+    [
+        (48, [1, 15, 1, 30, 1]),
+        (90, [1, 29, 1, 58, 1]),
+    ],
+)
+def test_expand_ratio_with_empty_fixed_columns_multiple_mixed_cjk_emoji(
+    console_width: int, expected_widths: list[int]
+) -> None:
+    """Multiple empty non-flexible columns reserve all 1-cell slots across CJK/English/emoji ratio columns."""
+
+    def _populate(tbl: Table, prefix: str) -> None:
+        tbl.add_column()
+        tbl.add_column(ratio=1)
+        tbl.add_column()
+        tbl.add_column(ratio=2)
+        tbl.add_column()
+        tbl.add_row(prefix, "北京生产环境OrderService🚀", prefix, "正常 OK", prefix)
+        tbl.add_row(prefix, "上海节点API网关👍🏽", prefix, "运行中 🇨🇳", prefix)
+
+    fast = Table.grid(expand=True)
+    slow = _SlowPathTable(
+        box=None,
+        padding=0,
+        collapse_padding=True,
+        show_header=False,
+        show_footer=False,
+        show_edge=False,
+        pad_edge=False,
+        expand=True,
+    )
+    space_ref = Table.grid(expand=True)
+    _populate(fast, "")
+    _populate(slow, "")
+    _populate(space_ref, " ")
+
+    con = _make_console(console_width)
+    assert fast._calculate_column_widths(con, con.options) == expected_widths
+    assert space_ref._calculate_column_widths(con, con.options) == expected_widths
+
+    _, lines = _assert_fast_matches_slow_measure_and_render(fast, slow, console_width)
+    assert lines == _render_lines(space_ref, console_width)
+    assert all(cell_len(ln) == console_width for ln in lines)
+    assert all(not ln.startswith(DANGLING_PREFIXES) for ln in lines)
+
+    # Bordered rounded table with two empty fixed columns + ratio=1, ratio=3
+    rounded_empty = Table(box=box.ROUNDED, padding=0, show_header=False, expand=True)
+    rounded_space = Table(box=box.ROUNDED, padding=0, show_header=False, expand=True)
+    for tbl, fill in ((rounded_empty, ""), (rounded_space, " ")):
+        tbl.add_column()
+        tbl.add_column(ratio=1)
+        tbl.add_column()
+        tbl.add_column(ratio=3)
+        tbl.add_row(fill, "北京生产环境OrderService🚀", fill, "正常 👍🏽")
+
+    # _extra_width = 5 -> avail = 42, fixed = 2 -> flex = 40 -> [1, 10, 1, 30]
+    con47 = _make_console(47)
+    avail42 = con47.options.update_width(47 - rounded_empty._extra_width)
+    assert rounded_empty._calculate_column_widths(con47, avail42) == [1, 10, 1, 30]
+    assert _render_lines(rounded_empty, 47) == _render_lines(rounded_space, 47)
+    rounded_lines = _render_lines(rounded_empty, 47)
+    assert all(cell_len(ln) == 47 for ln in rounded_lines)
+    top_divs = _divider_columns(rounded_lines[0], "╭┬╮")
+    for ln in rounded_lines[1:]:
+        chars = "╭┬╮├┼┤╰┴╯" if ln[0] in "╭├╰" else "│"
+        assert _divider_columns(ln, chars) == top_divs
+
+
+@pytest.mark.parametrize("console_width", [1, 2, 3, 4, 5, 6])
+def test_expand_ratio_with_empty_fixed_columns_tight_terminal_collapses_cleanly(
+    console_width: int,
+) -> None:
+    """Tight max_width <= sum(fixed_widths) with empty non-flexible + ratio columns collapses without crash."""
+    grid = Table.grid(expand=True)
+    slow_grid = _SlowPathTable(
+        box=None,
+        padding=0,
+        collapse_padding=True,
+        show_header=False,
+        show_footer=False,
+        show_edge=False,
+        pad_edge=False,
+        expand=True,
+    )
+    for tbl in (grid, slow_grid):
+        tbl.add_column()
+        tbl.add_column()
+        tbl.add_column()
+        tbl.add_column(ratio=1)
+        tbl.add_column(ratio=3)
+        tbl.add_row("", "", "", "北京生产环境核心订单处理服务🚀", "正常 👍🏽")
+
+    con = _make_console(console_width)
+    widths = grid._calculate_column_widths(con, con.options)
+    assert sum(widths) <= console_width
+    assert all(w >= 0 for w in widths)
+
+    _, grid_lines = _assert_fast_matches_slow_measure_and_render(
+        grid, slow_grid, console_width
+    )
+    assert grid_lines
+    assert all(cell_len(ln) == console_width for ln in grid_lines)
+    assert all(not ln.startswith(DANGLING_PREFIXES) for ln in grid_lines)
+
+    # Tight bordered table where avail_width = width - extra_width (extra_width = 5) is <= sum(fixed_widths)
+    bordered = Table(box=box.SQUARE, padding=0, show_header=False, expand=True)
+    bordered.add_column()
+    bordered.add_column()
+    bordered.add_column(ratio=1)
+    bordered.add_column(ratio=3)
+    bordered.add_row("", "", "北京生产环境核心订单处理服务🚀", "正常 👍🏽")
+
+    bordered_w = console_width + 3  # 4..9 -> avail = -1..4 against fixed_widths sum 2
+    con_b = _make_console(bordered_w)
+    avail_b = con_b.options.update_width(bordered_w - bordered._extra_width)
+    b_widths = bordered._calculate_column_widths(con_b, avail_b)
+    assert sum(b_widths) <= max(0, bordered_w - bordered._extra_width)
+    assert all(w >= 0 for w in b_widths)
+
+    b_lines = _render_lines(bordered, bordered_w)
+    assert b_lines
+    if bordered_w >= bordered._extra_width:
+        assert all(cell_len(ln) == bordered_w for ln in b_lines)
+    else:
+        assert all(cell_len(ln) <= bordered._extra_width for ln in b_lines)
+    assert all(not ln.startswith(DANGLING_PREFIXES) for ln in b_lines)

@@ -665,8 +665,8 @@ class Table(JupyterMixin):
                     if is_flexible
                 ]
                 fixed_widths = [
-                    0 if is_flexible else _range.maximum
-                    for _range, is_flexible in zip(initial_ranges, flexible_columns)
+                    0 if is_flexible else width
+                    for width, is_flexible in zip(widths, flexible_columns)
                 ]
                 flex_minimum = [
                     self._get_flex_minimum(column)

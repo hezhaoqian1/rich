@@ -26,6 +26,7 @@ from rich.progress import (
     TaskProgressColumn,
     TextColumn,
     TimeRemainingColumn,
+    _ProgressTable,
 )
 from rich.progress_bar import PULSE_SIZE, ProgressBar
 from rich.segment import Segment
@@ -1851,8 +1852,8 @@ def _table_triggers_last_resort_reduce(
                 if is_flexible
             ]
             fixed_widths = [
-                0 if is_flexible else _range.maximum
-                for _range, is_flexible in zip(initial_ranges, flexible_columns)
+                0 if is_flexible else width
+                for width, is_flexible in zip(widths, flexible_columns)
             ]
             flex_minimum = [
                 table._get_flex_minimum(column)
@@ -1926,9 +1927,10 @@ def test_expand_flexible_ratio_columns_soften_spinner_without_starving_explicit_
             assert widths_list[1] == [4, 5, 5]
             assert outputs[1].startswith("🌍 ")
 
-    # Non-flexible width=0 column (fixed_widths=0, pre_widths=1) plus flexible width=2 column:
-    # pre-collapse total exceeds max_width -> softens to match main at mw=7, 8, 10, 14.
-    for width in (7, 8, 10, 14):
+    # Non-flexible width=0 column (fixed_widths=1, pre_widths=1) plus flexible width=2 column:
+    # sum(fixed_widths) + flex_minimum == 4 + 1 + 3 == 8, so mw=7 overflows and softens to match
+    # main while mw=8, 10, 14 fit without softening and match main.
+    for width, expect_softened in ((7, True), (8, False), (10, False), (14, False)):
         outputs_zero: list[str] = []
         widths_zero: list[list[int]] = []
         for table_column in (Column(no_wrap=False), None):
@@ -1962,16 +1964,25 @@ def test_expand_flexible_ratio_columns_soften_spinner_without_starving_explicit_
             )
             progress.add_task("t", total=100)
             table = progress.make_tasks_table(progress.tasks)
-            widths_zero.append(
-                table._calculate_column_widths(
-                    console, console.options.update_width(width)
+            calc_options = console.options.update_width(width)
+            if table_column is None:
+                assert isinstance(table, _ProgressTable)
+                pre_widths, initial_ranges, _, _ = Table._calculate_column_widths_info(
+                    table, console, calc_options
                 )
-            )
+                softened = table._resolve_softened_table(
+                    console, calc_options, pre_widths, initial_ranges
+                )
+                assert (softened is not None) is expect_softened, (width, softened)
+            widths_zero.append(table._calculate_column_widths(console, calc_options))
             console.print(table)
             outputs_zero.append(buf.getvalue())
 
         assert widths_zero[1] == widths_zero[0], (width, widths_zero)
         assert outputs_zero[1] == outputs_zero[0], (width, outputs_zero)
+        if not expect_softened:
+            assert widths_zero[1] == [4, width - 5, 1], (width, widths_zero)
+            assert outputs_zero[1].startswith("🌍 "), (width, outputs_zero[1])
 
     # Wrappable non-flexible column contributes to fixed_widths when computing flexible_width:
     # at w=12, fixed_widths=[4,2,0,0] -> flex=[3,5] -> non_wrap=4+3+5=12 (fits intact);
@@ -2047,6 +2058,130 @@ def test_expand_flexible_ratio_columns_soften_spinner_without_starving_explicit_
     assert Measurement.get(c_empty, c_empty.options, t_empty) == Measurement(2, 10)
     c_empty.print(t_empty)
     assert soften_calls == 0
+
+
+def test_expand_zero_width_trailing_column_does_not_spuriously_soften_spinner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """expand=True with trailing 0-width TaskProgressColumn must not spuriously soften SpinnerColumn."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    progress = Progress(
+        SpinnerColumn("moon"),
+        TextColumn("{task.description}", table_column=Column(ratio=1, no_wrap=True)),
+        TaskProgressColumn(),
+        console=console,
+        expand=True,
+        auto_refresh=False,
+        get_time=lambda: 0.0,
+    )
+    progress.add_task("加载数据", total=None)
+    table = progress.make_tasks_table(progress.tasks)
+    assert isinstance(table, _ProgressTable)
+
+    calc_options = console.options.update_width(80 - table._extra_width)
+    widths, initial_ranges, _, _ = Table._calculate_column_widths_info(
+        table, console, calc_options
+    )
+    assert initial_ranges[2] == Measurement(0, 0)
+    assert not _table_triggers_last_resort_reduce(table, console, calc_options)
+    assert (
+        table._resolve_softened_table(console, calc_options, widths, initial_ranges)
+        is None
+    )
+
+    soften_calls = 0
+    orig_make_softened = table._make_softened_table
+
+    def _spy_make_softened(active_soft: frozenset[int]) -> Table:
+        nonlocal soften_calls
+        soften_calls += 1
+        return orig_make_softened(active_soft)
+
+    monkeypatch.setattr(table, "_make_softened_table", _spy_make_softened)
+    console.print(table)
+    assert soften_calls == 0
+
+    lines = buf.getvalue().splitlines()
+    assert len(lines) == 1
+    assert lines[0].rstrip() == "🌑  加载数据"
+    assert cell_len(lines[0]) <= 80
+
+
+@pytest.mark.parametrize(
+    "spinner_name,width,expected_glyph",
+    [
+        # "moon" frames include a trailing space ("🌑 ", width 3 + pad 1 = 4):
+        # flex_min(2) + moon(4) + trailing_min(1) == 7 fits without last-resort reduce.
+        ("moon", 7, "🌑"),
+        # "christmas" frames have no trailing space ("🌲", width 2 + pad 1 = 3):
+        # flex_min(2) + christmas(3) + trailing_min(1) == 6 fits without last-resort reduce.
+        ("christmas", 6, "🌲"),
+    ],
+)
+def test_expand_zero_width_trailing_column_preserves_spinner_under_narrow_ratio(
+    monkeypatch: pytest.MonkeyPatch,
+    spinner_name: str,
+    width: int,
+    expected_glyph: str,
+) -> None:
+    """expand=True with narrow ratio cols + 0-width TaskProgressColumn preserves spinner intact."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=width,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    progress = Progress(
+        TextColumn("A", table_column=Column(ratio=3, no_wrap=True)),
+        SpinnerColumn(spinner_name),
+        TextColumn("B", table_column=Column(ratio=1)),
+        TaskProgressColumn(),
+        console=console,
+        expand=True,
+        auto_refresh=False,
+        get_time=lambda: 0.0,
+    )
+    progress.add_task("t", total=None)
+    table = progress.make_tasks_table(progress.tasks)
+    assert isinstance(table, _ProgressTable)
+
+    calc_options = console.options.update_width(width - table._extra_width)
+    widths, initial_ranges, _, _ = Table._calculate_column_widths_info(
+        table, console, calc_options
+    )
+    assert initial_ranges[3] == Measurement(0, 0)
+    assert not _table_triggers_last_resort_reduce(table, console, calc_options)
+
+    soften_calls = 0
+    orig_make_softened = table._make_softened_table
+
+    def _spy_make_softened(active_soft: frozenset[int]) -> Table:
+        nonlocal soften_calls
+        soften_calls += 1
+        return orig_make_softened(active_soft)
+
+    monkeypatch.setattr(table, "_make_softened_table", _spy_make_softened)
+    console.print(table)
+    lines = buf.getvalue().splitlines()
+    assert len(lines) == 1
+    assert expected_glyph in lines[0], lines[0]
+    assert cell_len(lines[0]) <= width
+    assert soften_calls == 0
+    assert (
+        table._resolve_softened_table(console, calc_options, widths, initial_ranges)
+        is None
+    )
 
 
 def test_progress_table_softening_invariant_fuzz() -> None:
