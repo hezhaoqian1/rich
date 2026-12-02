@@ -2493,7 +2493,10 @@ def _reference_text_render(
     events.sort(key=lambda item: (item[0], item[1]))
 
     stack: list[int] = []
-    style_cache: dict[tuple[Style, ...], Style] = {}
+    style_cache: dict[tuple[int, ...], Style] = {}
+    span_link_ids: dict[int, str] = {}
+    if style_map[0]._link:
+        span_link_ids[0] = style_map[0]._link_id
     out = []
     for (offset, leaving, style_id), (next_offset, _, _) in zip(events, events[1:]):
         if leaving:
@@ -2501,11 +2504,20 @@ def _reference_text_render(
         else:
             stack.append(style_id)
         if next_offset > offset:
-            styles = tuple(style_map[sid] for sid in sorted(stack))
-            cached = style_cache.get(styles)
+            key = tuple(sorted(stack))
+            cached = style_cache.get(key)
             if cached is None:
-                cached = Style.combine(styles)
-                style_cache[styles] = cached
+                cached = Style.combine(style_map[sid] for sid in key)
+                if len(key) > 1 and cached._link:
+                    for sid in reversed(key):
+                        if style_map[sid]._link:
+                            link_id = span_link_ids.get(sid)
+                            if link_id is None:
+                                span_link_ids[sid] = cached._link_id
+                            else:
+                                cached._link_id = link_id
+                            break
+                style_cache[key] = cached
             out.append(Segment(plain[offset:next_offset], cached))
     if end:
         out.append(Segment(end))
@@ -4539,3 +4551,396 @@ def test_render_lines_fast_parity_all_21_unicode_versions(
                             pad=pad,
                             new_lines=not pad,
                         )
+
+
+# ---------------------------------------------------------------------------
+# OSC-8 _link_id cache-key collision & winning-link identity regressions
+# ---------------------------------------------------------------------------
+
+_OSC8_LINK_RE = re.compile(
+    r"\x1b\]8;id=([^;]*);([^\x1b]+)\x1b\\(.*?)\x1b\]8;;\x1b\\", re.DOTALL
+)
+
+
+def _capture_ansi(
+    renderable: Text | str,
+    *,
+    width: int = 80,
+    highlight: bool = False,
+) -> str:
+    buf = io.StringIO()
+    con = Console(
+        file=buf,
+        width=width,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=highlight,
+        _environ={},
+    )
+    con.print(renderable, end="")
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    "markup,first_label,second_label",
+    [
+        (
+            "[link=https://example.com]One[/link] [link=https://example.com]Two[/link]",
+            "One",
+            "Two",
+        ),
+        (
+            "[link=https://example.com]文档一[/link] [link=https://example.com]文档二[/link]",
+            "文档一",
+            "文档二",
+        ),
+    ],
+)
+def test_osc8_disjoint_same_url_links_have_distinct_link_ids(
+    markup: str, first_label: str, second_label: str
+) -> None:
+    """Disjoint hyperlinks to the same URL emit distinct non-empty OSC-8 _link_ids."""
+    console = _make_console(width=40)
+    text = Text.from_markup(markup)
+
+    for segs in (
+        list(text.render(console)),
+        list(console.render(text, console.options.update(width=40))),
+    ):
+        link_segs = [
+            seg for seg in segs if seg.style is not None and seg.style.link is not None
+        ]
+        assert [seg.text for seg in link_segs] == [first_label, second_label]
+        first_style = link_segs[0].style
+        second_style = link_segs[1].style
+        assert first_style is not None and second_style is not None
+        assert first_style.link == "https://example.com"
+        assert second_style.link == "https://example.com"
+        assert first_style._link_id != ""
+        assert second_style._link_id != ""
+        assert first_style._link_id != second_style._link_id
+
+    ansi = _capture_ansi(text, width=40)
+    matches = _OSC8_LINK_RE.findall(ansi)
+    assert len(matches) == 2
+    (id1, url1, body1), (id2, url2, body2) = matches
+    assert url1 == url2 == "https://example.com"
+    assert body1 == first_label
+    assert body2 == second_label
+    assert id1 != "" and id2 != "" and id1 != id2
+
+
+def test_osc8_overlapping_outer_style_same_url_links_have_distinct_link_ids() -> None:
+    """Overlapping outer style with two same-URL links keeps distinct _link_ids and outer style."""
+    console = _make_console(width=40)
+    markup = (
+        "[bold][link=https://example.com]One[/link] "
+        "[link=https://example.com]Two[/link][/bold]"
+    )
+    text = Text.from_markup(markup)
+
+    for segs in (
+        list(text.render(console)),
+        list(console.render(text, console.options.update(width=40))),
+    ):
+        content_segs = [seg for seg in segs if seg.text != "\n"]
+        assert [seg.text for seg in content_segs] == ["One", " ", "Two"]
+        s_one, s_space, s_two = (seg.style for seg in content_segs)
+        assert s_one is not None and s_space is not None and s_two is not None
+        assert s_one.bold is True
+        assert s_space.bold is True
+        assert s_two.bold is True
+        assert s_space.link is None
+        assert s_one.link == s_two.link == "https://example.com"
+        assert s_one._link_id != "" and s_two._link_id != ""
+        assert s_one._link_id != s_two._link_id
+
+    ansi = _capture_ansi(text, width=40)
+    matches = _OSC8_LINK_RE.findall(ansi)
+    assert len(matches) == 2
+    (id1, url1, body1), (id2, url2, body2) = matches
+    assert url1 == url2 == "https://example.com"
+    assert "\x1b[1mOne\x1b[0m" == body1
+    assert "\x1b[1mTwo\x1b[0m" == body2
+    assert id1 != "" and id2 != "" and id1 != id2
+
+
+@pytest.mark.parametrize(
+    "markup,expect_italic",
+    [
+        ("[link=https://example.com]A[bold]B[/bold]C[/link]", None),
+        (
+            "[italic][link=https://example.com]A[bold]B[/bold]C[/link][/italic]",
+            True,
+        ),
+    ],
+)
+def test_osc8_single_link_wrapping_inner_style_preserves_link_id(
+    markup: str, expect_italic: bool | None
+) -> None:
+    """A single link wrapping an inner style emits one shared _link_id across A, B, C."""
+    console = _make_console(width=40)
+    text = Text.from_markup(markup)
+
+    for segs in (
+        list(text.render(console)),
+        list(console.render(text, console.options.update(width=40))),
+    ):
+        content_segs = [seg for seg in segs if seg.text != "\n"]
+        assert [seg.text for seg in content_segs] == ["A", "B", "C"]
+        styles = [seg.style for seg in content_segs]
+        assert all(st is not None for st in styles)
+        sa, sb, sc = (st for st in styles if st is not None)
+        assert sa.link == sb.link == sc.link == "https://example.com"
+        assert sa.italic is expect_italic
+        assert sb.italic is expect_italic
+        assert sc.italic is expect_italic
+        assert sa.bold is None and sb.bold is True and sc.bold is None
+        assert sa._link_id != ""
+        assert sa._link_id == sb._link_id == sc._link_id
+
+    ansi = _capture_ansi(text, width=40)
+    matches = _OSC8_LINK_RE.findall(ansi)
+    assert len(matches) == 3
+    ids = [m[0] for m in matches]
+    urls = [m[1] for m in matches]
+    assert urls == ["https://example.com"] * 3
+    assert ids[0] != "" and ids[0] == ids[1] == ids[2]
+
+
+def test_osc8_nested_links_and_unsorted_stack_precedence() -> None:
+    """Nested links and out-of-order overlapping spans follow Style.combine precedence."""
+    console = _make_console(width=40)
+
+    # Nested outer/inner links (both different URL and same URL)
+    for inner_url in ("https://inner.example", "https://outer.example"):
+        nested = Text.from_markup(
+            f"[link=https://outer.example]A[link={inner_url}]B[/link]C[/link]"
+        )
+        segs = [seg for seg in nested.render(console)]
+        assert [seg.text for seg in segs] == ["A", "B", "C"]
+        sa, sb, sc = (seg.style for seg in segs)
+        assert sa is not None and sb is not None and sc is not None
+        assert sa.link == sc.link == "https://outer.example"
+        assert sb.link == inner_url
+        assert sa._link_id != "" and sb._link_id != ""
+        assert sa._link_id == sc._link_id
+        assert sb._link_id != sa._link_id
+
+    # Manually constructed out-of-order overlapping spans where stack is unsorted:
+    # Span 1 (0..5, red + outer link), Span 2 (2..6, blue + inner link), Span 3 (0..3, green + bold)
+    # At offset 2..3, stack insertion order is [0, 1, 3, 2], sorted span order is (0, 1, 2, 3),
+    # so Span 3's color ("green") overrides Span 2's color ("blue"), while Span 2's link wins.
+    unsorted_text = Text(
+        "012345",
+        spans=[
+            Span(0, 5, "red link https://outer.example"),
+            Span(2, 6, "blue link https://inner.example"),
+            Span(0, 3, "green bold"),
+        ],
+    )
+    segs = list(unsorted_text.render(console))
+    assert [seg.text for seg in segs] == ["01", "2", "34", "5"]
+    s01, s2, s34, s5 = (seg.style for seg in segs)
+    assert s01 is not None and s2 is not None and s34 is not None and s5 is not None
+    # Precedence check: Span 3 (green, bold) beats Span 2 (blue) on color at "2"
+    assert s01 == Style.parse("green bold link https://outer.example")
+    assert s2 == Style.parse("green bold link https://inner.example")
+    assert s34 == Style.parse("blue link https://inner.example")
+    assert s5 == Style.parse("blue link https://inner.example")
+    # Link identity check: Span 1 governs "01"; Span 2 governs "2", "34", "5"
+    assert s01._link_id != "" and s2._link_id != ""
+    assert s01._link_id != s2._link_id
+    assert s2._link_id == s34._link_id == s5._link_id
+
+
+def test_osc8_base_style_link_with_disjoint_overlapping_and_nested_links() -> None:
+    """Text(..., style=Style(link=...)) preserves/separates link IDs across disjoint, overlapping, and nested spans."""
+    console = _make_console(width=40)
+    base_link = Style(link="https://base.example")
+
+    # 1. Disjoint non-link spans over linked base_style
+    disjoint_non_link = Text(
+        "one two three",
+        style=base_link,
+        spans=[Span(0, 3, "bold"), Span(8, 13, "cyan")],
+    )
+    segs = list(disjoint_non_link.render(console))
+    assert [seg.text for seg in segs] == ["one", " two ", "three"]
+    s0, s1, s2 = (seg.style for seg in segs)
+    assert s0 is not None and s1 is not None and s2 is not None
+    assert s0 == base_link + Style(bold=True)
+    assert s1 == base_link
+    assert s2 == base_link + Style(color="cyan")
+    assert s0._link_id == s1._link_id == s2._link_id == base_link._link_id
+
+    # 2. Overlapping non-link spans over linked base_style
+    overlapping_non_link = Text(
+        "abcdef",
+        style=base_link,
+        spans=[Span(0, 4, "bold"), Span(2, 6, "italic")],
+    )
+    segs = list(overlapping_non_link.render(console))
+    assert [seg.text for seg in segs] == ["ab", "cd", "ef"]
+    styles = [seg.style for seg in segs]
+    assert all(st is not None for st in styles)
+    sa, sb, sc = (st for st in styles if st is not None)
+    assert sa == Style.combine((base_link, Style(bold=True)))
+    assert sb == Style.combine((base_link, Style(bold=True), Style(italic=True)))
+    assert sc == Style.combine((base_link, Style(italic=True)))
+    assert sa._link_id == sb._link_id == sc._link_id == base_link._link_id
+
+    # 3. Disjoint nested link spans (including same URL as base)
+    disjoint_nested = Text(
+        "AA BB CC",
+        style=base_link,
+        spans=[
+            Span(0, 2, "bold link https://base.example"),
+            Span(6, 8, "italic link https://base.example"),
+        ],
+    )
+    segs = list(disjoint_nested.render(console))
+    assert [seg.text for seg in segs] == ["AA", " BB ", "CC"]
+    s_aa, s_mid, s_cc = (seg.style for seg in segs)
+    assert s_aa is not None and s_mid is not None and s_cc is not None
+    assert s_aa.bold is True and s_cc.italic is True
+    assert s_mid._link_id == base_link._link_id
+    assert len({s_aa._link_id, s_mid._link_id, s_cc._link_id}) == 3
+
+    # 4. Overlapping nested link span with inner bold over linked base_style
+    overlapping_nested = Text(
+        "abcde",
+        style=base_link,
+        spans=[
+            Span(0, 5, "italic"),
+            Span(1, 4, "link https://inner.example"),
+            Span(2, 3, "bold"),
+        ],
+    )
+    segs = list(overlapping_nested.render(console))
+    assert [seg.text for seg in segs] == ["a", "b", "c", "d", "e"]
+    s_a, s_b, s_c, s_d, s_e = (seg.style for seg in segs)
+    assert (
+        s_a is not None
+        and s_b is not None
+        and s_c is not None
+        and s_d is not None
+        and s_e is not None
+    )
+    assert s_a.link == s_e.link == "https://base.example"
+    assert s_b.link == s_c.link == s_d.link == "https://inner.example"
+    assert s_c.bold is True and s_c.italic is True
+    assert s_a._link_id == s_e._link_id == base_link._link_id
+    assert s_b._link_id == s_c._link_id == s_d._link_id
+    assert s_b._link_id != base_link._link_id
+
+
+def test_osc8_wrapped_cropped_multiline_render_lines_preserve_distinct_link_ids() -> (
+    None
+):
+    """Wrapped, cropped, ellipsis, and multiline Console.render_lines / Text.render preserve distinct OSC-8 link IDs."""
+    console = _make_console(width=20)
+
+    # 1. Single-line render_lines fast path (disjoint + overlapping)
+    for markup in (
+        "[link=https://example.com]One[/link] [link=https://example.com]Two[/link]",
+        "[bold][link=https://example.com]One[/link] [link=https://example.com]Two[/link][/bold]",
+    ):
+        for outer_style in (None, Style(bgcolor="blue")):
+            lines = console.render_lines(
+                Text.from_markup(markup),
+                console.options.update(width=20),
+                style=outer_style,
+                pad=True,
+            )
+            assert len(lines) == 1
+            link_segs = [
+                seg
+                for seg in lines[0]
+                if seg.style is not None and seg.style.link is not None
+            ]
+            assert [seg.text for seg in link_segs] == ["One", "Two"]
+            assert link_segs[0].style is not None and link_segs[1].style is not None
+            assert link_segs[0].style._link_id != ""
+            assert link_segs[1].style._link_id != ""
+            assert link_segs[0].style._link_id != link_segs[1].style._link_id
+
+    # 2. Wrapped across lines via Console.render_lines (width=6 wraps "One Two" into 2 lines)
+    wrapped_text = Text.from_markup(
+        "[bold][link=https://example.com]One[/link] "
+        "[link=https://example.com]Two[/link][/bold]"
+    )
+    wrapped_lines = console.render_lines(
+        wrapped_text,
+        console.options.update(width=5, overflow="fold"),
+        pad=True,
+    )
+    assert len(wrapped_lines) == 2
+    wrapped_links = [
+        seg
+        for line in wrapped_lines
+        for seg in line
+        if seg.style is not None and seg.style.link is not None
+    ]
+    assert [seg.text for seg in wrapped_links] == ["One", "Two"]
+    assert wrapped_links[0].style is not None and wrapped_links[1].style is not None
+    assert wrapped_links[0].style._link_id != wrapped_links[1].style._link_id
+
+    # 3. Cropped / ellipsis paths keeping two distinct links visible
+    crop_cases: tuple[tuple[OverflowMethod, list[str]], ...] = (
+        ("crop", ["One", "TwoT"]),
+        ("ellipsis", ["One", "Two…"]),
+    )
+    for overflow, expected_texts in crop_cases:
+        crop_text = Text.from_markup(
+            "[link=https://example.com]One[/link] "
+            "[link=https://example.com]TwoThree[/link]"
+        )
+        crop_lines = console.render_lines(
+            crop_text,
+            console.options.update(width=8, overflow=overflow, no_wrap=True),
+            pad=False,
+        )
+        assert len(crop_lines) == 1
+        crop_links = [
+            seg
+            for seg in crop_lines[0]
+            if seg.style is not None and seg.style.link is not None
+        ]
+        assert [seg.text for seg in crop_links] == expected_texts
+        assert crop_links[0].style is not None and crop_links[1].style is not None
+        assert crop_links[0].style._link_id != ""
+        assert crop_links[1].style._link_id != ""
+        assert crop_links[0].style._link_id != crop_links[1].style._link_id
+
+    # 4. Multiline Text with same-URL links on separate lines (both Text.render and render_lines)
+    multi = Text.from_markup(
+        "[link=https://example.com]第一行[/link]\n"
+        "[link=https://example.com]第二行[/link]"
+    )
+    render_links = [
+        seg
+        for seg in multi.render(console)
+        if seg.style is not None and seg.style.link is not None
+    ]
+    assert [seg.text for seg in render_links] == ["第一行", "第二行"]
+    assert render_links[0].style is not None and render_links[1].style is not None
+    assert render_links[0].style._link_id != render_links[1].style._link_id
+
+    multi_lines = console.render_lines(
+        multi, console.options.update(width=20), pad=True
+    )
+    assert len(multi_lines) == 2
+    multi_line_links = [
+        seg
+        for line in multi_lines
+        for seg in line
+        if seg.style is not None and seg.style.link is not None
+    ]
+    assert [seg.text for seg in multi_line_links] == ["第一行", "第二行"]
+    assert (
+        multi_line_links[0].style is not None and multi_line_links[1].style is not None
+    )
+    assert multi_line_links[0].style._link_id != multi_line_links[1].style._link_id

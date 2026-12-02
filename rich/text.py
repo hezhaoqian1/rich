@@ -330,10 +330,14 @@ def _render_spans(
                     span_style = get_style(style, default=null_style)
             else:
                 span_style = get_style(style, default=null_style)
-            if span_style._null and not base_has_link:
+            if span_style._null:
                 seg_style = base_style
             elif base_is_null and not span_style._link:
                 seg_style = span_style
+            elif base_has_link or span_style._link:
+                seg_style = base_style + span_style
+                if base_has_link and not span_style._link:
+                    seg_style._link_id = base_style._link_id
             else:
                 if combined_cache is None:
                     combined_cache = {}
@@ -351,8 +355,9 @@ def _render_spans(
         return segments
 
     style_map: list[Style] = [base_style]
+    has_link = bool(base_style._link)
+    style_map_append = style_map.append
     if theme_get is not None:
-        style_map_append = style_map.append
         for span in raw_spans:
             span_raw_style = span.style
             if isinstance(span_raw_style, str):
@@ -362,17 +367,26 @@ def _render_spans(
                         resolved_style = parse_style(span_raw_style)
                     except StyleSyntaxError:
                         resolved_style = null_style
-                style_map_append(
-                    resolved_style.copy() if resolved_style._link else resolved_style
-                )
+                if resolved_style._link:
+                    has_link = True
+                    style_map_append(resolved_style.copy())
+                else:
+                    style_map_append(resolved_style)
             elif isinstance(span_raw_style, Style):
+                if span_raw_style._link:
+                    has_link = True
                 style_map_append(span_raw_style)
             else:
-                style_map_append(get_style(span_raw_style, default=null_style))
+                resolved_style = get_style(span_raw_style, default=null_style)
+                if resolved_style._link:
+                    has_link = True
+                style_map_append(resolved_style)
     else:
-        style_map.extend(
-            get_style(span.style, default=null_style) for span in raw_spans
-        )
+        for span in raw_spans:
+            resolved_style = get_style(span.style, default=null_style)
+            if resolved_style._link:
+                has_link = True
+            style_map_append(resolved_style)
 
     spans: list[tuple[int, bool, int]] = [(0, False, 0)]
     append_event = spans.append
@@ -386,39 +400,100 @@ def _render_spans(
     stack_append = stack.append
     stack_pop = stack.remove
 
-    style_cache: dict[tuple[Style, ...], Style] = {}
-    style_cache_get = style_cache.get
     combine = Style.combine
+    get_current_style: Callable[[], Style]
 
-    def get_current_style() -> Style:
-        """Construct current style from stack."""
-        stack_len = len(stack)
-        if stack_len == 1:
-            return style_map[stack[0]]
-        if stack_len == 2:
-            s0, s1 = stack
-            if s0 < s1:
-                sa, sb = style_map[s0], style_map[s1]
-            else:
-                sa, sb = style_map[s1], style_map[s0]
-            if sb._null and not sa._link:
-                return sa
-            if sa._null and not sb._link:
-                return sb
-            pair: tuple[Style, ...] = (sa, sb)
-            cached_style = style_cache_get(pair)
+    if has_link:
+        id_style_cache: dict[tuple[int, ...], Style] = {}
+        id_style_cache_get = id_style_cache.get
+        span_link_ids: dict[int, str] = {}
+        if base_style._link:
+            span_link_ids[0] = base_style._link_id
+
+        def _apply_winning_link_id(
+            sorted_ids: tuple[int, ...], combined: Style
+        ) -> Style:
+            if combined._link:
+                for sid in reversed(sorted_ids):
+                    if style_map[sid]._link:
+                        link_id = span_link_ids.get(sid)
+                        if link_id is None:
+                            span_link_ids[sid] = combined._link_id
+                        else:
+                            combined._link_id = link_id
+                        break
+            return combined
+
+        def _get_linked_style() -> Style:
+            """Construct current style from stack, preserving per-span link identity."""
+            stack_len = len(stack)
+            if stack_len == 1:
+                return style_map[stack[0]]
+            if stack_len == 2:
+                s0, s1 = stack
+                if s0 < s1:
+                    key: tuple[int, ...] = (s0, s1)
+                    sa, sb = style_map[s0], style_map[s1]
+                else:
+                    key = (s1, s0)
+                    sa, sb = style_map[s1], style_map[s0]
+                cached_style = id_style_cache_get(key)
+                if cached_style is not None:
+                    return cached_style
+                if sb._null and not sa._link:
+                    current_style = sa
+                elif sa._null and not sb._link:
+                    current_style = sb
+                else:
+                    current_style = _apply_winning_link_id(key, sa + sb)
+                id_style_cache[key] = current_style
+                return current_style
+            key = tuple(sorted(stack))
+            cached_style = id_style_cache_get(key)
             if cached_style is not None:
                 return cached_style
-            current_style = sa + sb
-            style_cache[pair] = current_style
+            current_style = _apply_winning_link_id(
+                key, combine(style_map[sid] for sid in key)
+            )
+            id_style_cache[key] = current_style
             return current_style
-        styles = tuple(style_map[_style_id] for _style_id in sorted(stack))
-        cached_style = style_cache_get(styles)
-        if cached_style is not None:
-            return cached_style
-        current_style = combine(styles)
-        style_cache[styles] = current_style
-        return current_style
+
+        get_current_style = _get_linked_style
+    else:
+        style_cache: dict[tuple[Style, ...], Style] = {}
+        style_cache_get = style_cache.get
+
+        def _get_plain_style() -> Style:
+            """Construct current style from stack."""
+            stack_len = len(stack)
+            if stack_len == 1:
+                return style_map[stack[0]]
+            if stack_len == 2:
+                s0, s1 = stack
+                if s0 < s1:
+                    sa, sb = style_map[s0], style_map[s1]
+                else:
+                    sa, sb = style_map[s1], style_map[s0]
+                if sb._null:
+                    return sa
+                if sa._null:
+                    return sb
+                pair: tuple[Style, ...] = (sa, sb)
+                cached_style = style_cache_get(pair)
+                if cached_style is not None:
+                    return cached_style
+                current_style = sa + sb
+                style_cache[pair] = current_style
+                return current_style
+            styles = tuple(style_map[_style_id] for _style_id in sorted(stack))
+            cached_style = style_cache_get(styles)
+            if cached_style is not None:
+                return cached_style
+            current_style = combine(styles)
+            style_cache[styles] = current_style
+            return current_style
+
+        get_current_style = _get_plain_style
 
     events = iter(spans)
     offset, leaving, style_id = next(events)
