@@ -1197,6 +1197,69 @@ def divide_line(
     """
     if width <= 0:
         return []
+    if text.isascii() and text.isprintable():
+        text_len = len(text)
+        if text_len <= width:
+            return []
+        if " " not in text:
+            return list(range(width, text_len, width)) if fold else []
+        ascii_breaks: list[int] = []
+        ascii_append = ascii_breaks.append
+        ascii_extend = ascii_breaks.extend
+        cell_offset = 0
+        pos = 0
+        if text[0] != " " and "  " not in text:
+            trimmed = text[:-1] if text[-1] == " " else text
+            for word_len in map(len, trimmed.split(" ")):
+                if width - cell_offset >= word_len:
+                    cell_offset += word_len + 1
+                elif word_len > width:
+                    if fold:
+                        ascii_extend(
+                            range(pos if pos else width, pos + word_len, width)
+                        )
+                        cell_offset = (word_len % width or width) + 1
+                    else:
+                        if pos:
+                            ascii_append(pos)
+                        cell_offset = word_len + 1
+                elif cell_offset and pos:
+                    ascii_append(pos)
+                    cell_offset = word_len + 1
+                pos += word_len + 1
+            return ascii_breaks
+        parts = text.split(" ")
+        part_count = len(parts)
+        idx = 0
+        while idx < part_count and not parts[idx]:
+            idx += 1
+        if idx == part_count:
+            return []
+        word_len = idx + len(parts[idx])
+        while True:
+            next_idx = idx + 1
+            while next_idx < part_count and not parts[next_idx]:
+                next_idx += 1
+            trail = next_idx - idx if next_idx < part_count else 0
+            if width - cell_offset >= word_len:
+                cell_offset += word_len + trail
+            elif word_len > width:
+                if fold:
+                    ascii_extend(range(pos if pos else width, pos + word_len, width))
+                    cell_offset = (word_len % width or width) + trail
+                else:
+                    if pos:
+                        ascii_append(pos)
+                    cell_offset = word_len + trail
+            elif cell_offset and pos:
+                ascii_append(pos)
+                cell_offset = word_len + trail
+            if next_idx == part_count:
+                break
+            pos += word_len + trail
+            idx = next_idx
+            word_len = len(parts[idx])
+        return ascii_breaks
     break_positions: list[int] = []  # offsets to insert the breaks at
     append = break_positions.append
     cell_offset = 0

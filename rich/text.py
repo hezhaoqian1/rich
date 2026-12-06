@@ -2337,6 +2337,241 @@ class Text(JupyterMixin):
 
         is_exact_text = type(self) is Text
         fold = wrap_overflow == "fold"
+        if is_exact_text and not self._spans and wrap_justify == "default":
+            plain = self.plain
+            if type(plain) is str and "\t" not in plain:
+                is_ascii_printable = plain.isascii() and plain.isprintable()
+                if is_ascii_printable or _CONTROL_STRIP_RE.search(plain) is None:
+                    has_newline = False if is_ascii_printable else "\n" in plain
+                    paragraphs: Iterable[str] = (
+                        plain.split("\n") if has_newline else (plain,)
+                    )
+                    _new_text = Text.__new__
+                    _Text = Text
+                    _cell_len = cell_len
+                    _set_cell_size = set_cell_size
+                    _divide_line = divide_line
+                    style = self.style
+                    self_justify = self.justify
+                    self_overflow = self.overflow
+                    meta_no_wrap = None if has_newline else self.no_wrap
+                    meta_end = "\n" if has_newline else self.end
+                    meta_tab_size = None if has_newline else self.tab_size
+                    is_ignore = wrap_overflow == "ignore"
+                    is_ellipsis = wrap_overflow == "ellipsis"
+                    can_fold_skip = not no_wrap and fold and width >= 2
+                    lines_list: list[Text] = []
+                    append_line = lines_list.append
+
+                    for line_plain in paragraphs:
+                        if is_ignore:
+                            chunk = line_plain
+                        elif width <= 0:
+                            chunk = ""
+                        elif no_wrap:
+                            if len(line_plain) * 2 <= width:
+                                chunk = line_plain
+                            elif is_ascii_printable or (
+                                line_plain.isascii() and line_plain.isprintable()
+                            ):
+                                if len(line_plain) > width:
+                                    chunk = (
+                                        f"{line_plain[: width - 1]}…"
+                                        if is_ellipsis
+                                        else line_plain[:width]
+                                    )
+                                else:
+                                    chunk = line_plain
+                            else:
+                                if resolved_version is None:
+                                    resolved_version = _resolve_unicode_version("auto")
+                                if _cell_len(line_plain, resolved_version) > width:
+                                    chunk = (
+                                        f"{_set_cell_size(line_plain, width - 1, resolved_version)}…"
+                                        if is_ellipsis
+                                        else _set_cell_size(
+                                            line_plain, width, resolved_version
+                                        )
+                                    )
+                                else:
+                                    chunk = line_plain
+                        elif len(line_plain) * 2 <= width:
+                            chunk = line_plain
+                        elif is_ascii_printable or (
+                            line_plain.isascii() and line_plain.isprintable()
+                        ):
+                            if len(line_plain) <= width:
+                                chunk = line_plain
+                            else:
+                                fast_offsets = _divide_line(
+                                    line_plain, width, fold=fold
+                                )
+                                if not fast_offsets:
+                                    chunk = line_plain
+                                    chunk_len = len(chunk)
+                                    if chunk and chunk_len > width and chunk[-1] == " ":
+                                        crop = min(
+                                            chunk_len - len(chunk.rstrip(" ")),
+                                            chunk_len - width,
+                                        )
+                                        chunk = chunk[: chunk_len - crop]
+                                        chunk_len -= crop
+                                    if chunk_len > width:
+                                        chunk = (
+                                            f"{chunk[: width - 1]}…"
+                                            if is_ellipsis
+                                            else chunk[:width]
+                                        )
+                                else:
+                                    prev = 0
+                                    for off in (*fast_offsets, len(line_plain)):
+                                        part = line_plain[prev:off]
+                                        prev = off
+                                        part_len = len(part)
+                                        if (
+                                            part
+                                            and part_len > width
+                                            and part[-1] == " "
+                                        ):
+                                            crop = min(
+                                                part_len - len(part.rstrip(" ")),
+                                                part_len - width,
+                                            )
+                                            part = part[: part_len - crop]
+                                            part_len -= crop
+                                        if part_len > width:
+                                            part = (
+                                                f"{part[: width - 1]}…"
+                                                if is_ellipsis
+                                                else part[:width]
+                                            )
+                                        line_obj = _new_text(_Text)
+                                        line_obj._text = [part]
+                                        line_obj.style = style
+                                        line_obj.justify = self_justify
+                                        line_obj.overflow = self_overflow
+                                        line_obj.no_wrap = None
+                                        line_obj.end = "\n"
+                                        line_obj.tab_size = None
+                                        line_obj._spans = []
+                                        line_obj._length = len(part)
+                                        append_line(line_obj)
+                                    continue
+                        else:
+                            if resolved_version is None:
+                                resolved_version = _resolve_unicode_version("auto")
+                            para_width = _cell_len(line_plain, resolved_version)
+                            if para_width <= width:
+                                chunk = line_plain
+                                chunk_len = len(chunk)
+                                if chunk and chunk_len > width and chunk[-1].isspace():
+                                    crop = min(
+                                        chunk_len - len(chunk.rstrip()),
+                                        chunk_len - width,
+                                    )
+                                    chunk = chunk[: chunk_len - crop]
+                            else:
+                                fast_offsets = _divide_line(
+                                    line_plain,
+                                    width,
+                                    fold=fold,
+                                    unicode_version=resolved_version,
+                                )
+                                if not fast_offsets:
+                                    chunk = line_plain
+                                    chunk_len = len(chunk)
+                                    stripped = False
+                                    if (
+                                        chunk
+                                        and chunk_len > width
+                                        and chunk[-1].isspace()
+                                    ):
+                                        crop = min(
+                                            chunk_len - len(chunk.rstrip()),
+                                            chunk_len - width,
+                                        )
+                                        chunk = chunk[: chunk_len - crop]
+                                        chunk_len -= crop
+                                        stripped = True
+                                    if not stripped or (
+                                        chunk_len * 2 > width
+                                        and _cell_len(chunk, resolved_version) > width
+                                    ):
+                                        chunk = (
+                                            f"{_set_cell_size(chunk, width - 1, resolved_version)}…"
+                                            if is_ellipsis
+                                            else _set_cell_size(
+                                                chunk, width, resolved_version
+                                            )
+                                        )
+                                else:
+                                    prev = 0
+                                    for off in (*fast_offsets, len(line_plain)):
+                                        raw_chunk = line_plain[prev:off]
+                                        prev = off
+                                        part = raw_chunk
+                                        part_len = len(part)
+                                        ends_with_space = (
+                                            bool(raw_chunk) and raw_chunk[-1].isspace()
+                                        )
+                                        if ends_with_space and part_len > width:
+                                            crop = min(
+                                                part_len - len(part.rstrip()),
+                                                part_len - width,
+                                            )
+                                            part = part[: part_len - crop]
+                                            part_len -= crop
+                                        if (
+                                            not (can_fold_skip and not ends_with_space)
+                                            and part_len * 2 > width
+                                        ):
+                                            if part.isascii() and part.isprintable():
+                                                if part_len > width:
+                                                    part = (
+                                                        f"{part[: width - 1]}…"
+                                                        if is_ellipsis
+                                                        else part[:width]
+                                                    )
+                                            elif (
+                                                _cell_len(part, resolved_version)
+                                                > width
+                                            ):
+                                                part = (
+                                                    f"{_set_cell_size(part, width - 1, resolved_version)}…"
+                                                    if is_ellipsis
+                                                    else _set_cell_size(
+                                                        part, width, resolved_version
+                                                    )
+                                                )
+                                        line_obj = _new_text(_Text)
+                                        line_obj._text = [part]
+                                        line_obj.style = style
+                                        line_obj.justify = self_justify
+                                        line_obj.overflow = self_overflow
+                                        line_obj.no_wrap = None
+                                        line_obj.end = "\n"
+                                        line_obj.tab_size = None
+                                        line_obj._spans = []
+                                        line_obj._length = len(part)
+                                        append_line(line_obj)
+                                    continue
+
+                        line_obj = _new_text(_Text)
+                        line_obj._text = [chunk]
+                        line_obj.style = style
+                        line_obj.justify = self_justify
+                        line_obj.overflow = self_overflow
+                        line_obj.no_wrap = meta_no_wrap
+                        line_obj.end = meta_end
+                        line_obj.tab_size = meta_tab_size
+                        line_obj._spans = []
+                        line_obj._length = len(chunk)
+                        append_line(line_obj)
+
+                    result = Lines.__new__(Lines)
+                    result._lines = lines_list
+                    return result, resolved_version
+
         lines = Lines()
         for line in self.split(allow_blank=True):
             line_plain = line.plain

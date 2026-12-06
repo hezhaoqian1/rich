@@ -5004,3 +5004,377 @@ def test_render_lines_fast_cross_segment_graphemes_exact_parity_and_width(
                                     )
                                     == width
                                 )
+
+
+class _SlowBaselineText(Text):
+    """Exact Text subclass used to force the un-accelerated Text._wrap_resolved path."""
+
+
+def _clone_as_slow_text(source: Text) -> _SlowBaselineText:
+    clone = _SlowBaselineText.__new__(_SlowBaselineText)
+    clone._text = source._text[:]
+    clone.style = source.style
+    clone.justify = source.justify
+    clone.overflow = source.overflow
+    clone.no_wrap = source.no_wrap
+    clone.end = source.end
+    clone.tab_size = source.tab_size
+    clone._spans = source._spans[:]
+    clone._length = source._length
+    return clone
+
+
+def _line_snapshot(
+    lines: Lines,
+) -> list[
+    tuple[
+        str,
+        list[Span],
+        int,
+        StyleType,
+        JustifyMethod | None,
+        OverflowMethod | None,
+        bool | None,
+        str,
+        int | None,
+    ]
+]:
+    return [
+        (
+            line.plain,
+            list(line._spans),
+            line._length,
+            line.style,
+            line.justify,
+            line.overflow,
+            line.no_wrap,
+            line.end,
+            line.tab_size,
+        )
+        for line in lines
+    ]
+
+
+def test_wrap_resolved_spanless_full_matrix_parity() -> None:
+    """Direct spanless Text._wrap_resolved matches un-accelerated subclass path across the full matrix."""
+    console = _make_console(width=20)
+    samples = (
+        "",
+        " ",
+        "   ",
+        "hello",
+        "hello   ",
+        "hello world",
+        " a  b ",
+        "ab   cd",
+        "abc  ",
+        "abc   ",
+        "a\nb",
+        "a\n",
+        "\n",
+        "a\u0301b\u0301c\u0301 ",
+        "中文",
+        "中文 ",
+        "中文   ",
+        "中文中文 ",
+        "\u3000\u3000\u3000",
+        "中\u0300\u0301\u0302文   ",
+        "中\u0300\u0301\u0302 ",
+        "abc\u3000",
+        "abcd\u3000",
+        "😀😀😀",
+        "a\tb",
+        "a\x1bb",
+        "a\x00b",
+    )
+    widths = (-1, 0, 1, 2, 3, 4, 5, 8)
+    overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+    justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+
+    for sample in samples:
+        src = Text(sample, style="green", end="", tab_size=4)
+        for width in widths:
+            for overflow in overflows:
+                for no_wrap in (False, True):
+                    for justify in justifies:
+                        fast_lines = src.wrap(
+                            console,
+                            width,
+                            justify=justify,
+                            overflow=overflow,
+                            no_wrap=no_wrap,
+                        )
+                        slow_lines = _clone_as_slow_text(src).wrap(
+                            console,
+                            width,
+                            justify=justify,
+                            overflow=overflow,
+                            no_wrap=no_wrap,
+                        )
+                        assert _line_snapshot(fast_lines) == _line_snapshot(
+                            slow_lines
+                        ), (
+                            f"Mismatch for {sample!r}, w={width}, overflow={overflow}, "
+                            f"no_wrap={no_wrap}, justify={justify}"
+                        )
+
+    # Explicit checks for pre-audit pitfalls #1, #2, and #4.
+    assert [ln.plain for ln in Text("hello").wrap(console, 0, overflow="ellipsis")] == [
+        ""
+    ]
+    assert [ln.plain for ln in Text("hello").wrap(console, -1, overflow="crop")] == [""]
+    assert [ln.plain for ln in Text("hello").wrap(console, 0, overflow="ignore")] == [
+        "hello"
+    ]
+    assert [
+        ln.plain
+        for ln in Text("hello   ").wrap(console, 5, no_wrap=True, overflow="ellipsis")
+    ] == ["hell…"]
+    assert [
+        ln.plain
+        for ln in Text("hello   ").wrap(console, 5, no_wrap=False, overflow="ellipsis")
+    ] == ["hello"]
+    assert [
+        ln.plain
+        for ln in Text("a\u0301b\u0301c\u0301 ").wrap(console, 4, no_wrap=False)
+    ] == ["a\u0301b\u0301c\u0301"]
+    assert [
+        ln.plain for ln in Text("a\u0301b\u0301c\u0301 ").wrap(console, 4, no_wrap=True)
+    ] == ["a\u0301b\u0301c\u0301 "]
+    assert [ln.plain for ln in Text("abc  ").wrap(console, 5, no_wrap=False)] == [
+        "abc  "
+    ]
+    assert [ln.plain for ln in Text("abc   ").wrap(console, 5, no_wrap=False)] == [
+        "abc  "
+    ]
+
+
+def test_wrap_resolved_metadata_links_raw_text_and_subclass() -> None:
+    """Spanless _wrap_resolved preserves metadata, linked Style identity, raw control fallback, and subclass hooks."""
+    console = _make_console(width=20)
+    link_style = Style(color="cyan", link="https://example.com")
+
+    meta_cases: tuple[tuple[str, int, bool, OverflowMethod, bool], ...] = (
+        ("", 5, False, "fold", True),
+        ("hi", 10, False, "fold", True),
+        ("hi", 4, False, "fold", True),
+        ("hello world", 5, True, "crop", True),
+        ("hello world", 5, False, "ignore", True),
+        ("hello", 0, False, "ellipsis", True),
+        ("hello world", 5, False, "fold", False),
+        ("中文", 4, False, "fold", True),
+        ("😀😀😀", 4, False, "crop", True),
+        ("中文中文", 4, False, "fold", False),
+        ("a\nb", 10, False, "fold", False),
+        ("a\nb", 10, True, "crop", False),
+        ("a\nb", 0, False, "ignore", False),
+        ("a\n", 10, False, "fold", False),
+        ("\n", 10, False, "fold", False),
+    )
+    for sample, width, no_wrap, overflow, expect_preserved in meta_cases:
+        src = Text(
+            sample,
+            style=link_style,
+            justify="default",
+            overflow="ellipsis",
+            no_wrap=False,
+            end="",
+            tab_size=4,
+        )
+        fast_lines = src.wrap(console, width, no_wrap=no_wrap, overflow=overflow)
+        slow_lines = _clone_as_slow_text(src).wrap(
+            console, width, no_wrap=no_wrap, overflow=overflow
+        )
+        assert _line_snapshot(fast_lines) == _line_snapshot(slow_lines)
+        for line in fast_lines:
+            assert line.style is link_style
+            assert line.justify == "default"
+            assert line.overflow == "ellipsis"
+            if expect_preserved:
+                assert (line.no_wrap, line.end, line.tab_size) == (False, "", 4)
+            else:
+                assert (line.no_wrap, line.end, line.tab_size) == (None, "\n", None)
+
+    # Raw mutated _text containing stripped control codes (\r), empty _text list, and tabs.
+    raw_crlf = Text("")
+    raw_crlf._text = ["a\r\nb"]
+    assert _line_snapshot(raw_crlf.wrap(console, 10)) == _line_snapshot(
+        _clone_as_slow_text(raw_crlf).wrap(console, 10)
+    )
+    assert [ln.plain for ln in raw_crlf.wrap(console, 10)] == ["a", "b"]
+
+    raw_empty = Text("placeholder")
+    raw_empty._text = []
+    assert _line_snapshot(raw_empty.wrap(console, 10)) == _line_snapshot(
+        _clone_as_slow_text(raw_empty).wrap(console, 10)
+    )
+    assert [ln.plain for ln in raw_empty.wrap(console, 10)] == [""]
+
+    tabbed = Text("a\tb\tc", style="magenta", end="", tab_size=4)
+    assert _line_snapshot(tabbed.wrap(console, 6, tab_size=4)) == _line_snapshot(
+        _clone_as_slow_text(tabbed).wrap(console, 6, tab_size=4)
+    )
+
+    # Incoming non-None resolved_version is preserved unchanged.
+    for sample, width in (
+        ("", 4),
+        ("hello world", 5),
+        ("中文", 0),
+        ("中", 2),
+        ("中文", 2),
+    ):
+        _, ver = Text(sample)._wrap_resolved(console, width, resolved_version="9.0.0")
+        assert ver == "9.0.0"
+
+    # Subclass overriding plain/split must NOT have plain evaluated before split().
+    events: list[str] = []
+
+    class _TrackingText(Text):
+        @property
+        def plain(self) -> str:
+            events.append("plain")
+            return super().plain
+
+        def split(
+            self,
+            separator: str = "\n",
+            *,
+            include_separator: bool = False,
+            allow_blank: bool = False,
+        ) -> Lines:
+            events.append("split")
+            return super().split(
+                separator,
+                include_separator=include_separator,
+                allow_blank=allow_blank,
+            )
+
+    tracked = _TrackingText("hello world")
+    wrapped = tracked.wrap(console, 5)
+    assert [ln.plain for ln in wrapped] == ["hello", "world"]
+    assert events[0] == "split"
+
+
+@pytest.mark.parametrize("unicode_version", UNICODE_VERSIONS)
+def test_wrap_resolved_non_ascii_all_21_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Spanless _wrap_resolved matches un-accelerated baseline across all 21 Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    console = _make_console(width=16)
+    samples = (
+        "中文测试文本",
+        "中文——测试……结束",
+        '他说：“你好”，检查".env"配置',
+        "1\ufe0f\u20e32\ufe0f\u20e33\ufe0f\u20e3",
+        "👨\u200d👩\u200d👧\u200d👦❤️\u200d🔥测试",
+        "👍🏽✌🏽测试",
+        "🇨🇳🇺🇸🇯🇵测试",
+        "中文中文 ",
+        "中\u0300\u0301\u0302文   ",
+        "a\u0301b\u0301c\u0301 d\u0301",
+        "a \u200d👩 b",
+        "  \u200d👩中",
+    )
+    overflows: tuple[OverflowMethod, ...] = ("fold", "crop", "ellipsis", "ignore")
+    for sample in samples:
+        src = Text(sample, style="yellow", end="", tab_size=4)
+        for width in (1, 2, 3, 4):
+            for overflow in overflows:
+                for no_wrap in (False, True):
+                    fast_lines, fast_ver = src._wrap_resolved(
+                        console, width, overflow=overflow, no_wrap=no_wrap
+                    )
+                    slow_lines = _clone_as_slow_text(src).wrap(
+                        console, width, overflow=overflow, no_wrap=no_wrap
+                    )
+                    assert _line_snapshot(fast_lines) == _line_snapshot(slow_lines)
+                    if fast_ver is not None:
+                        assert fast_ver == unicode_version
+
+
+def test_wrap_resolved_direct_fast_path_skips_split_divide_and_folded_cell_len(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct spanless fast path skips split/divide/rstrip_end/_truncate_resolved and redundant cell_len."""
+    console = _make_console(width=20)
+
+    def _fail(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError(
+            "un-accelerated helper must not run on spanless default wrap"
+        )
+
+    monkeypatch.setattr(Text, "split", _fail)
+    monkeypatch.setattr(Text, "divide", _fail)
+    monkeypatch.setattr(Text, "rstrip_end", _fail)
+    monkeypatch.setattr(Text, "_truncate_resolved", _fail)
+
+    ascii_doc = Text("the quick brown fox jumps over the lazy dog\n\nsecond line here")
+    ascii_lines = ascii_doc.wrap(console, 12, overflow="fold")
+    assert [ln.plain for ln in ascii_lines] == [
+        "the quick ",
+        "brown fox ",
+        "jumps over ",
+        "the lazy dog",
+        "",
+        "second line ",
+        "here",
+    ]
+
+    orig_cell_len = rich_text.cell_len
+    cell_len_calls: list[str] = []
+
+    def _counting_cell_len(value: str, unicode_version: str = "auto") -> int:
+        cell_len_calls.append(value)
+        return orig_cell_len(value, unicode_version)
+
+    monkeypatch.setattr(rich_text, "cell_len", _counting_cell_len)
+
+    # Folded CJK chunks without trailing spaces skip per-chunk cell_len (width >= 2).
+    cjk_text = Text("现代终端排版系统需要精确处理简体中文")
+    cjk_lines = cjk_text.wrap(console, 8, overflow="fold")
+    assert [ln.plain for ln in cjk_lines] == [
+        "现代终端",
+        "排版系统",
+        "需要精确",
+        "处理简体",
+        "中文",
+    ]
+    assert cell_len_calls == ["现代终端排版系统需要精确处理简体中文"]
+
+    # Folded chunk ending in whitespace MUST still run cell_len + truncation.
+    cell_len_calls.clear()
+    trailing_space_lines = Text("中文中文 ").wrap(console, 4, overflow="fold")
+    assert [ln.plain for ln in trailing_space_lines] == ["中文", "中文"]
+    assert "中文 " in cell_len_calls
+
+    # width=1 MUST NOT skip cell_len on folded wide chunks.
+    cell_len_calls.clear()
+    width_one_lines = Text("中文").wrap(console, 1, overflow="fold")
+    assert [ln.plain for ln in width_one_lines] == [" ", " "]
+    assert len(cell_len_calls) >= 2
+
+    # Unwrapped non-ASCII overflow (not offsets, not stripped) reuses para_width > width.
+    cell_len_calls.clear()
+    cropped_emoji = Text("😀😀😀").wrap(console, 4, overflow="crop", no_wrap=False)
+    assert [ln.plain for ln in cropped_emoji] == ["😀😀"]
+    assert cell_len_calls == ["😀😀😀"]
+
+    # _resolve_unicode_version must NOT be called on ASCII, empty, width <= 0, or len * 2 <= width.
+    def _fail_resolve(_version: str) -> str:
+        raise AssertionError("_resolve_unicode_version should not have been called")
+
+    monkeypatch.setattr(rich_text, "_resolve_unicode_version", _fail_resolve)
+    assert Text("")._wrap_resolved(console, 4)[1] is None
+    assert Text("hello world")._wrap_resolved(console, 5)[1] is None
+    assert Text("中文")._wrap_resolved(console, 0)[1] is None
+    assert Text("中文")._wrap_resolved(console, -1, no_wrap=True)[1] is None
+    assert Text("中")._wrap_resolved(console, 2)[1] is None
+    assert Text("中")._wrap_resolved(console, 2, no_wrap=True)[1] is None
+    assert Text("中文")._wrap_resolved(console, 2, overflow="ignore")[1] is None

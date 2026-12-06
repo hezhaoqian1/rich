@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import time
 from typing import Literal
 
 import pytest
 
+import rich._wrap as rich_wrap
 from rich import box
+from rich._loop import loop_last
 from rich._unicode_data._versions import VERSIONS
 from rich._wrap import divide_line
-from rich.cells import cell_len
+from rich.cells import cell_len, chop_cells
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -3922,3 +3925,183 @@ def test_balanced_straight_quotes_containers_complexity_and_unicode_versions() -
                     if fold and width >= 2:
                         for chunk in chunks:
                             assert cell_len(chunk.rstrip(), unicode_version) <= width
+
+
+def _regex_divide_line_ascii_baseline(
+    text: str, width: int, fold: bool = True, unicode_version: str = "auto"
+) -> list[int]:
+    """Reference regex implementation matching pre-4A divide_line for ASCII strings."""
+    if width <= 0:
+        return []
+    re_word = re.compile(r"\s*\S+\s*")
+    breaks: list[int] = []
+    cell_offset = 0
+    for match in re_word.finditer(text):
+        start = match.start()
+        word = match.group(0)
+        stripped = word.rstrip()
+        word_length = (
+            len(stripped)
+            if stripped.isascii() and stripped.isprintable()
+            else cell_len(stripped, unicode_version)
+        )
+        trailing = word[len(stripped) :]
+        trailing_width = (
+            len(trailing)
+            if trailing.isascii() and trailing.isprintable()
+            else cell_len(trailing, unicode_version)
+        )
+        word_full_length = word_length + trailing_width
+        if width - cell_offset >= word_length:
+            cell_offset += word_full_length
+        elif word_length > width:
+            if fold:
+                for last, chunk in loop_last(
+                    chop_cells(stripped, width, unicode_version)
+                ):
+                    if start:
+                        breaks.append(start)
+                    if last:
+                        cell_offset = cell_len(chunk, unicode_version) + trailing_width
+                    else:
+                        start += len(chunk)
+            else:
+                if start:
+                    breaks.append(start)
+                cell_offset = word_full_length
+        elif cell_offset and start:
+            breaks.append(start)
+            cell_offset = word_full_length
+    return breaks
+
+
+def test_divide_line_ascii_differential_and_trace_invariants() -> None:
+    """Zero-regex ASCII divide_line matches regex baseline across spaces, folds, controls, and versions."""
+    samples = (
+        "",
+        " ",
+        "   ",
+        "     ",
+        "x",
+        "x ",
+        " x",
+        " a  b ",
+        "  a  b  ",
+        "   a",
+        "abcdef",
+        "abcdefg",
+        "abc ",
+        "abc   ",
+        "ab   cd",
+        "a bcdef ",
+        "a bcdefg ",
+        "a b c d e",
+        "a b c ",
+        "hello world",
+        "a  b   c    d",
+        "     abcdef     ",
+        "ab cdefgh ij ",
+        "a\tb",
+        "a\nb",
+        "a\rb",
+        "a\vb",
+        "a\fb",
+        "a\x00b",
+        "a\x1bb",
+        "a\x1cb",
+        "a\x1fb",
+        "a\x7fb",
+        "   \t   ",
+        "ab\x1fcd ef",
+    )
+    widths = (-2, 0, 1, 2, 3, 4, 5, 6, 10)
+    for sample in samples:
+        for width in widths:
+            for fold in (True, False):
+                expected = _regex_divide_line_ascii_baseline(sample, width, fold=fold)
+                actual = divide_line(sample, width, fold=fold)
+                assert actual == expected, (
+                    f"Mismatch for {sample!r}, width={width}, fold={fold}: "
+                    f"{actual!r} != {expected!r}"
+                )
+                if width > 0:
+                    _assert_strictly_monotonic(actual, len(sample))
+                    assert "".join(_slice_by_breaks(sample, actual)) == sample
+
+    # Explicit trace invariants from Proposal #4A verified spec.
+    for width in (1, 2, 3):
+        for fold in (True, False):
+            assert divide_line("   ", width, fold=fold) == []
+    assert divide_line(" a  b ", 1, fold=True) == [1, 4]
+    assert divide_line(" a  b ", 1, fold=False) == [4]
+    for width in (2, 3, 4):
+        for fold in (True, False):
+            assert divide_line(" a  b ", width, fold=fold) == [4]
+    for width in (5, 6, 10):
+        for fold in (True, False):
+            assert divide_line(" a  b ", width, fold=fold) == []
+    assert divide_line("abcdef", 3, fold=True) == [3]
+    assert divide_line("abcdef", 3, fold=False) == []
+    for fold in (True, False):
+        assert divide_line("ab   cd", 4, fold=fold) == [5]
+        assert divide_line("abc ", 3, fold=fold) == []
+
+    # Identical results across all 21 Unicode versions for ASCII printable inputs.
+    ascii_samples = ("   ", " a  b ", "abcdef", "abc ", "ab   cd", "a bcdefg ")
+    for unicode_version in VERSIONS:
+        for sample in ascii_samples:
+            for width in (1, 2, 3, 4, 5):
+                for fold in (True, False):
+                    assert divide_line(
+                        sample, width, fold=fold, unicode_version=unicode_version
+                    ) == _regex_divide_line_ascii_baseline(
+                        sample, width, fold=fold, unicode_version=unicode_version
+                    )
+
+
+def test_divide_line_ascii_fast_path_bypasses_regex_and_version_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ASCII printable divide_line executes zero-regex path without calling _resolve_version or chop_cells."""
+
+    class _FailRegex:
+        def finditer(self, _text: str) -> list[re.Match[str]]:
+            raise AssertionError(
+                "re_word.finditer must not run on ASCII printable text"
+            )
+
+    def _fail_resolve(_version: str) -> str:
+        raise AssertionError("_resolve_version must not run on ASCII printable text")
+
+    def _fail_chop(_text: str, _width: int, _version: str = "auto") -> list[str]:
+        raise AssertionError("chop_cells must not run on ASCII printable text")
+
+    monkeypatch.setattr(rich_wrap, "re_word", _FailRegex())
+    monkeypatch.setattr(rich_wrap, "_resolve_version", _fail_resolve)
+    monkeypatch.setattr(rich_wrap, "chop_cells", _fail_chop)
+
+    cases = (
+        "",
+        "hello",
+        "   ",
+        "abcdef",
+        "abcdefg",
+        "abc ",
+        "the quick brown fox ",
+        " a  b ",
+        "  a  b  ",
+        "ab   cd",
+        "a bcdef ",
+        "a bcdefg ",
+    )
+    for sample in cases:
+        for width in (-1, 0, 1, 2, 3, 4, 5, 10):
+            for fold in (True, False):
+                assert divide_line(sample, width, fold=fold) == (
+                    _regex_divide_line_ascii_baseline(sample, width, fold=fold)
+                )
+
+    # Non-printable ASCII characters must NOT enter the ASCII printable fast path.
+    for non_printable in ("a\tb", "a\x1bb", "a\x7fb", "a\nb"):
+        with pytest.raises(AssertionError, match="re_word.finditer"):
+            divide_line(non_printable, 2, fold=True)
