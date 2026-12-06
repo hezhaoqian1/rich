@@ -2,7 +2,7 @@ from typing import TYPE_CHECKING
 
 from .align import AlignMethod
 from .box import ROUNDED, Box
-from .cells import cell_len, get_character_cell_size, split_text
+from .cells import cell_len, split_text
 from .jupyter import JupyterMixin
 from .measure import Measurement, measure_renderables
 from .padding import Padding, PaddingDimensions
@@ -238,9 +238,6 @@ class Panel(JupyterMixin):
             if padded_length is None:
                 padded_length = cell_len(padded_plain)
             if padded_length <= width:
-                if text.overflow == "ignore":
-                    text.overflow = "crop"
-                text.justify = None
                 excess_space = width - padded_length
             else:
                 can_unpad = (
@@ -252,11 +249,10 @@ class Panel(JupyterMixin):
                 if not raw_plain:
                     return None
 
-                has_zwj = "\u200d" in raw_plain
-                if can_unpad:
-                    raw_length = cell_len(raw_plain) if has_zwj else padded_length - 2
+                if can_unpad and "\u200d" in raw_plain:
+                    raw_length = cell_len(raw_plain)
                 else:
-                    raw_length = padded_length
+                    raw_length = padded_length - 2 if can_unpad else padded_length
                 if raw_length == 0:
                     return None
 
@@ -264,36 +260,34 @@ class Panel(JupyterMixin):
                     # Whitespace-only title/subtitle: crop without fabricating an ellipsis.
                     text.plain = split_text(padded_plain, width)[0]
                     text.overflow = "crop"
-                    text.justify = None
                     excess_space = 0
                 else:
                     is_ellipsis = text.overflow == "ellipsis"
                     target_width = width - 1 if is_ellipsis else width
 
-                    skip_padded = False
-                    if can_unpad and not has_zwj:
-                        if target_width <= 1:
-                            skip_padded = True
-                        elif target_width == 2:
-                            first_char = raw_plain[0]
-                            if first_char == " " or (
-                                not first_char.isascii()
-                                and get_character_cell_size(first_char) > 1
-                            ):
-                                skip_padded = True
-
-                    padded_prefix = ""
-                    padded_pair_trimmed = False
-                    padded_survives = False
-                    if not skip_padded and target_width > 0:
-                        padded_prefix = split_text(padded_plain, target_width)[0]
-                        if _is_split_cjk_pair(padded_plain, padded_prefix):
-                            padded_prefix = padded_prefix[:-1]
-                            padded_pair_trimmed = True
-                        padded_survives = _has_visible_content(
-                            padded_prefix,
-                            target_width - 1 if padded_pair_trimmed else target_width,
+                    def _crop_prefix(source: str) -> tuple[str, bool, bool]:
+                        if target_width <= 0:
+                            return "", False, False
+                        prefix = split_text(source, target_width)[0]
+                        trimmed = _is_split_cjk_pair(source, prefix)
+                        if trimmed:
+                            prefix = prefix[:-1]
+                        survives = _has_visible_content(
+                            prefix, target_width - 1 if trimmed else target_width
                         )
+                        return prefix, trimmed, survives
+
+                    def _finalize_prefix(
+                        source: str, prefix: str, trimmed: bool
+                    ) -> tuple[str, int]:
+                        if (
+                            not trimmed
+                            and is_ellipsis
+                            and prefix.endswith(" ")
+                            and not source.startswith(prefix)
+                        ):
+                            return f"{prefix[:-1]}…", 1
+                        return (f"{prefix}…" if is_ellipsis else prefix), int(trimmed)
 
                     def fits_literal_ellipsis() -> bool:
                         return (
@@ -305,64 +299,32 @@ class Panel(JupyterMixin):
                             )
                         )
 
-                    if padded_survives:
-                        if padded_pair_trimmed:
-                            excess_space = 1
-                        elif (
-                            is_ellipsis
-                            and padded_prefix.endswith(" ")
-                            and not padded_plain.startswith(padded_prefix)
-                        ):
-                            padded_prefix = padded_prefix[:-1]
-                            excess_space = 1
-                        else:
-                            excess_space = 0
-                        text.plain = (
-                            f"{padded_prefix}…" if is_ellipsis else padded_prefix
+                    prefix, trimmed, survives = _crop_prefix(padded_plain)
+                    if survives:
+                        text.plain, excess_space = _finalize_prefix(
+                            padded_plain, prefix, trimmed
                         )
-                        if text.overflow == "ignore":
-                            text.overflow = "crop"
-                        text.justify = None
                     elif can_unpad:
                         if raw_length <= width:
                             text = _unpad_text(text, raw_plain)
                             excess_space = width - raw_length
                         else:
-                            raw_prefix = (
-                                split_text(raw_plain, target_width)[0]
-                                if target_width > 0
-                                else ""
-                            )
-                            raw_pair_trimmed = _is_split_cjk_pair(raw_plain, raw_prefix)
-                            if raw_pair_trimmed:
-                                raw_prefix = raw_prefix[:-1]
-                            raw_survives = target_width > 0 and _has_visible_content(
-                                raw_prefix,
-                                target_width - 1 if raw_pair_trimmed else target_width,
-                            )
-                            if not raw_survives and not fits_literal_ellipsis():
+                            prefix, trimmed, survives = _crop_prefix(raw_plain)
+                            if not survives and not fits_literal_ellipsis():
                                 return None
-                            if raw_pair_trimmed:
-                                excess_space = 1
-                            elif (
-                                is_ellipsis
-                                and raw_prefix.endswith(" ")
-                                and not raw_plain.startswith(raw_prefix)
-                            ):
-                                raw_prefix = raw_prefix[:-1]
-                                excess_space = 1
-                            else:
-                                excess_space = 0
-                            final_plain = (
-                                f"{raw_prefix}…" if is_ellipsis else raw_prefix
+                            final_plain, excess_space = _finalize_prefix(
+                                raw_plain, prefix, trimmed
                             )
                             text = _unpad_text(text, final_plain)
                     elif not fits_literal_ellipsis():
                         return None
                     else:
-                        text.plain = f"{padded_prefix}…"
-                        text.justify = None
-                        excess_space = 1 if padded_pair_trimmed else 0
+                        text.plain = f"{prefix}…"
+                        excess_space = 1 if trimmed else 0
+
+            if text.overflow == "ignore":
+                text.overflow = "crop"
+            text.justify = None
 
             if text.style:
                 resolved_style = console.get_style(text.style)
