@@ -2491,7 +2491,9 @@ class Console:
                     for key, value in locals.items()
                     if not key.startswith("__")
                 }
-                renderables.append(render_scope(locals_map, title="[i]locals"))
+                renderables.append(
+                    render_scope(locals_map, title=Text.from_markup("[i]locals"))
+                )
 
             renderables = [
                 self._log_render(

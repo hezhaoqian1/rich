@@ -677,7 +677,9 @@ class Traceback:
             if stack.frames:
                 stack_renderable: ConsoleRenderable = Panel(
                     self._render_stack(stack),
-                    title="[traceback.title]Traceback [dim](most recent call last)",
+                    title=Text.from_markup(
+                        "[traceback.title]Traceback [dim](most recent call last)"
+                    ),
                     style=background_style,
                     border_style="traceback.border",
                     expand=True,

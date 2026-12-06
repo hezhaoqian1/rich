@@ -162,37 +162,52 @@ class Panel(JupyterMixin):
             expand=False,
         )
 
+    @staticmethod
+    def _format_label(
+        label: TextType | None,
+        console: "Console | None" = None,
+        markup: bool | None = None,
+    ) -> Text | None:
+        if not label:
+            return None
+        if isinstance(label, str):
+            text = (
+                console.render_str(label, markup=markup, highlight=False)
+                if console is not None
+                else Text.from_markup(label)
+            )
+        else:
+            text = label.copy()
+        text.end = ""
+        text.plain = text.plain.replace("\n", " ")
+        text.no_wrap = True
+        text.expand_tabs()
+        text.pad(1)
+        return text
+
+    def _resolve_labels(
+        self, console: "Console", options: "ConsoleOptions"
+    ) -> tuple[Text | None, Text | None]:
+        cls = type(self)
+        title = (
+            self._format_label(self.title, console, options.markup)
+            if cls._title is Panel._title
+            else self._title
+        )
+        subtitle = (
+            self._format_label(self.subtitle, console, options.markup)
+            if cls._subtitle is Panel._subtitle
+            else self._subtitle
+        )
+        return title, subtitle
+
     @property
     def _title(self) -> Text | None:
-        if self.title:
-            title_text = (
-                Text.from_markup(self.title)
-                if isinstance(self.title, str)
-                else self.title.copy()
-            )
-            title_text.end = ""
-            title_text.plain = title_text.plain.replace("\n", " ")
-            title_text.no_wrap = True
-            title_text.expand_tabs()
-            title_text.pad(1)
-            return title_text
-        return None
+        return self._format_label(self.title)
 
     @property
     def _subtitle(self) -> Text | None:
-        if self.subtitle:
-            subtitle_text = (
-                Text.from_markup(self.subtitle)
-                if isinstance(self.subtitle, str)
-                else self.subtitle.copy()
-            )
-            subtitle_text.end = ""
-            subtitle_text.plain = subtitle_text.plain.replace("\n", " ")
-            subtitle_text.no_wrap = True
-            subtitle_text.expand_tabs()
-            subtitle_text.pad(1)
-            return subtitle_text
-        return None
+        return self._format_label(self.subtitle)
 
     def __rich_console__(
         self, console: "Console", options: "ConsoleOptions"
@@ -360,8 +375,7 @@ class Panel(JupyterMixin):
                     )
             return text
 
-        title_text = self._title
-        subtitle_text = self._subtitle
+        title_text, subtitle_text = self._resolve_labels(console, options)
 
         child_width = (
             width - 2
@@ -452,8 +466,7 @@ class Panel(JupyterMixin):
         if self.width is not None:
             return Measurement(self.width, self.width)
 
-        _title = self._title
-        _subtitle = self._subtitle
+        _title, _subtitle = self._resolve_labels(console, options)
         _, right, _, left = Padding.unpack(self.padding)
         padding = left + right
 

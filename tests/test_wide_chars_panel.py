@@ -3083,3 +3083,512 @@ def test_panel_cjk_pairs_not_torn_across_all_unicode_versions(
                 assert "系统监控…─" not in plain_lines[2]
             else:
                 assert "系统监控……─" not in plain_lines[2]
+
+
+@pytest.mark.parametrize(
+    "title,subtitle",
+    [
+        ("[/var/log/中文.log]", "[/etc/配置/app.toml]"),
+        ("[bold red]中文标题[/bold red]", "[italic]副标题[/italic]"),
+        ("[dev/测试]", "[@张三]"),
+        ("[#1]", "[a/b/中文]"),
+    ],
+)
+def test_panel_console_markup_false_preserves_literal_brackets_and_measure(
+    title: str, subtitle: str
+) -> None:
+    """Console(markup=False) renders and measures Panel bracket titles/subtitles verbatim without MarkupError."""
+    console = Console(
+        file=io.StringIO(),
+        width=80,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        _environ={},
+    )
+    panel = Panel.fit("日志内容", title=title, subtitle=subtitle)
+    expected_width = max(
+        cell_len("日志内容") + 4, cell_len(title) + 6, cell_len(subtitle) + 6
+    )
+
+    assert console.measure(panel) == Measurement(expected_width, expected_width)
+    console.print(panel)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert len(lines) == 3
+    assert [cell_len(line) for line in lines] == [expected_width] * 3
+    assert f" {title} " in lines[0]
+    assert f" {subtitle} " in lines[2]
+
+    # Fixed-width Panel also truncates cleanly without raising MarkupError
+    fixed_console = Console(
+        file=io.StringIO(),
+        width=80,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        _environ={},
+    )
+    fixed_panel = Panel("日志内容", title=title, subtitle=subtitle, width=16)
+    assert fixed_console.measure(fixed_panel) == Measurement(16, 16)
+    fixed_console.print(fixed_panel)
+    fixed_lines = fixed_console.export_text(styles=False).splitlines()
+    assert len(fixed_lines) == 3
+    assert [cell_len(line) for line in fixed_lines] == [16, 16, 16]
+    assert fixed_lines[0].startswith("╭") and fixed_lines[0].endswith("╮")
+    assert fixed_lines[2].startswith("╰") and fixed_lines[2].endswith("╯")
+
+
+def test_panel_per_call_markup_override_and_no_highlighting() -> None:
+    """Per-call markup=False/True overrides console default in print/measure, and labels are never highlighted."""
+    # 1. Default Console(markup=True) overridden with markup=False
+    con_default = _make_console(width=80)
+    panel_literal = Panel.fit(
+        "日志内容",
+        title="[/var/log/中文.log]\n第二行\t列",
+        subtitle="[bold]中文副标题[/bold]",
+    )
+    expected_title = "[/var/log/中文.log] 第二行      列"
+    expected_subtitle = "[bold]中文副标题[/bold]"
+    expected_width = max(cell_len(expected_title) + 6, cell_len(expected_subtitle) + 6)
+
+    opts_no_markup = con_default.options.update(markup=False)
+    assert con_default.measure(panel_literal, options=opts_no_markup) == Measurement(
+        expected_width, expected_width
+    )
+    con_default.print(panel_literal, markup=False)
+    lines = con_default.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in lines] == [expected_width] * 3
+    assert f" {expected_title} " in lines[0]
+    assert f" {expected_subtitle} " in lines[2]
+
+    # 2. Nested Panel inherits per-call markup=False
+    con_nested = _make_console(width=80)
+    outer = Panel(
+        Panel.fit("内部", title="[/nested/中文.log]"),
+        title="[/outer/中文.log]",
+    )
+    con_nested.print(outer, markup=False)
+    nested_text = con_nested.export_text(styles=False)
+    assert "[/outer/中文.log]" in nested_text
+    assert "[/nested/中文.log]" in nested_text
+
+    # 3. Console(markup=False) overridden with markup=True parses markup and applies style
+    con_off = Console(
+        file=io.StringIO(),
+        width=80,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        _environ={},
+    )
+    styled_panel = Panel.fit(
+        "x",
+        title="[bold cyan]中文标题[/bold cyan]",
+        subtitle="[green]中文副题[/green]",
+        title_align="left",
+        subtitle_align="right",
+        border_style="yellow",
+    )
+    opts_markup = con_off.options.update(markup=True)
+    assert con_off.measure(styled_panel, options=opts_markup) == Measurement(14, 14)
+    rendered = con_off.render_lines(styled_panel, opts_markup, pad=False)
+    assert "".join(seg.text for seg in rendered[0]) == "╭─ 中文标题 ─╮"
+    assert "".join(seg.text for seg in rendered[2]) == "╰─ 中文副题 ─╯"
+    assert any(
+        seg.text == "中文标题" and seg.style == Style.parse("bold cyan")
+        for seg in rendered[0]
+    )
+    assert any(
+        seg.text == "中文副题" and seg.style == Style.parse("green")
+        for seg in rendered[2]
+    )
+
+    # 4. Highlighting stays disabled on string titles/subtitles even when Console(highlight=True)
+    for markup_flag in (True, False):
+        con_hl = Console(
+            file=io.StringIO(),
+            width=80,
+            height=25,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=markup_flag,
+            highlight=True,
+            _environ={},
+        )
+        hl_panel = Panel.fit(
+            "x",
+            title="12345 /var/log/中文.log True",
+            subtitle="https://example.com 404",
+            border_style="blue",
+        )
+        hl_lines = con_hl.render_lines(hl_panel, con_hl.options, pad=False)
+        blue = Style.parse("blue")
+        assert all(seg.style == blue for seg in hl_lines[0])
+        assert all(seg.style == blue for seg in hl_lines[2])
+
+    # 5. Default Console(markup=True) with options.markup=None preserves styles, alignments, and measurement
+    con_std = _make_console(width=24)
+    default_panel = Panel(
+        "x",
+        title="[bold red]中文[/bold red]",
+        title_align="left",
+        subtitle="[cyan]副题[/cyan]",
+        subtitle_align="right",
+        border_style="yellow",
+        width=20,
+    )
+    assert con_std.measure(default_panel) == Measurement(20, 20)
+    std_lines = con_std.render_lines(default_panel, con_std.options, pad=False)
+    assert "".join(seg.text for seg in std_lines[0]) == "╭─ 中文 ───────────╮"
+    assert "".join(seg.text for seg in std_lines[2]) == "╰─────────── 副题 ─╯"
+    assert any(
+        seg.text == "中文" and seg.style == Style.parse("bold red")
+        for seg in std_lines[0]
+    )
+    assert any(
+        seg.text == "副题" and seg.style == Style.parse("cyan") for seg in std_lines[2]
+    )
+
+
+@pytest.mark.parametrize("markup_flag", [True, False])
+def test_panel_console_emoji_false_and_emoji_variant_widths(
+    markup_flag: bool,
+) -> None:
+    """Panel honors Console(emoji=False) and Console(emoji_variant=...) in both render and measure."""
+    # 1. emoji=False keeps emoji codes literal
+    con_no_emoji = Console(
+        file=io.StringIO(),
+        width=80,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=markup_flag,
+        emoji=False,
+        _environ={},
+    )
+    title_code = ":warning: 告警"
+    subtitle_code = ":rocket: 发布"
+    p_no_emoji = Panel.fit("x", title=title_code, subtitle=subtitle_code)
+    expected_no_emoji_width = cell_len(title_code) + 6  # 14 + 6 = 20
+    assert con_no_emoji.measure(p_no_emoji) == Measurement(
+        expected_no_emoji_width, expected_no_emoji_width
+    )
+    con_no_emoji.print(p_no_emoji)
+    no_emoji_lines = con_no_emoji.export_text(styles=False).splitlines()
+    assert [cell_len(line) for line in no_emoji_lines] == [expected_no_emoji_width] * 3
+    assert f" {title_code} " in no_emoji_lines[0]
+    assert f" {subtitle_code} " in no_emoji_lines[2]
+
+    # When markup=True and emoji=False, markup styles still apply while emoji codes stay literal
+    if markup_flag:
+        styled_no_emoji = Panel.fit("x", title="[bold]:warning: 告警[/bold]")
+        rendered = con_no_emoji.render_lines(
+            styled_no_emoji, con_no_emoji.options, pad=False
+        )
+        assert any(
+            seg.text == ":warning: 告警" and seg.style == Style.parse("bold")
+            for seg in rendered[0]
+        )
+
+    # 2. emoji_variant="emoji" (⚠️ width 2) vs "text" (⚠︎ width 1) vs None (⚠ width 1)
+    from rich.emoji import EmojiVariant
+
+    variants: tuple[tuple[EmojiVariant | None, str, int], ...] = (
+        ("emoji", "\u26a0\ufe0f 告警", 13),  # 2 + 1 + 4 + 6
+        ("text", "\u26a0\ufe0e 告警", 12),  # 1 + 1 + 4 + 6
+        (None, "\u26a0 告警", 12),  # 1 + 1 + 4 + 6
+    )
+    for variant, expected_label, expected_width in variants:
+        con_var = Console(
+            file=io.StringIO(),
+            width=80,
+            height=25,
+            record=True,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=markup_flag,
+            emoji=True,
+            emoji_variant=variant,
+            _environ={},
+        )
+        p_var = Panel.fit("x", title=":warning: 告警", subtitle=":warning: 告警")
+        assert con_var.measure(p_var) == Measurement(expected_width, expected_width)
+        con_var.print(p_var)
+        var_lines = con_var.export_text(styles=False).splitlines()
+        assert [cell_len(line) for line in var_lines] == [expected_width] * 3
+        assert f" {expected_label} " in var_lines[0]
+        assert f" {expected_label} " in var_lines[2]
+
+        # Narrow fixed-width clipping stays exact for both width-2 and width-1 variants
+        con_fixed = Console(
+            file=io.StringIO(),
+            width=80,
+            height=25,
+            record=True,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=markup_flag,
+            emoji=True,
+            emoji_variant=variant,
+            _environ={},
+        )
+        con_fixed.print(
+            Panel("x", title=":warning: 告警", subtitle=":warning: 告警", width=11)
+        )
+        fixed_lines = con_fixed.export_text(styles=False).splitlines()
+        assert [cell_len(line) for line in fixed_lines] == [11, 11, 11]
+        assert fixed_lines[0].startswith("╭") and fixed_lines[0].endswith("╮")
+        assert fixed_lines[2].startswith("╰") and fixed_lines[2].endswith("╯")
+
+
+def test_panel_text_labels_not_parsed_or_mutated_and_subclass_compat() -> None:
+    """Text titles/subtitles bypass markup/emoji without mutation; _title/_subtitle compat & overrides remain intact."""
+    raw_title = "[/var/log/中文.log] :warning:\n换行\t制表"
+    raw_subtitle = "[bold]副标题[/bold] :warning:"
+    orig_title_spans = [Span(0, 5, "bold")]
+    orig_subtitle_spans = [Span(0, 6, "italic")]
+    title_obj = Text(raw_title, style="cyan", spans=list(orig_title_spans))
+    subtitle_obj = Text(raw_subtitle, style="green", spans=list(orig_subtitle_spans))
+    panel = Panel.fit("内容", title=title_obj, subtitle=subtitle_obj)
+
+    for markup_flag, emoji_flag, print_markup in (
+        (True, True, None),
+        (False, False, None),
+        (True, True, False),
+    ):
+        con = Console(
+            file=io.StringIO(),
+            width=100,
+            height=25,
+            record=True,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=markup_flag,
+            emoji=emoji_flag,
+            emoji_variant="emoji",
+            _environ={},
+        )
+        con.print(panel, markup=print_markup)
+        lines = con.export_text(styles=False).splitlines()
+        expected_title = "[/var/log/中文.log] :warning: 换行      制表"
+        assert f" {expected_title} " in lines[0]
+        assert f" {raw_subtitle} " in lines[2]
+        assert "\u26a0" not in lines[0]
+        assert "\u26a0" not in lines[2]
+        assert title_obj.plain == raw_title
+        assert title_obj.style == "cyan"
+        assert title_obj.spans == orig_title_spans
+        assert title_obj.end == "\n"
+        assert title_obj.no_wrap is None
+        assert subtitle_obj.plain == raw_subtitle
+        assert subtitle_obj.style == "green"
+        assert subtitle_obj.spans == orig_subtitle_spans
+        assert subtitle_obj.end == "\n"
+        assert subtitle_obj.no_wrap is None
+
+    # Direct _title / _subtitle properties stay backwards compatible
+    prop_panel = Panel("x", title="[bold]中文[/bold]", subtitle="[red]副题[/red]")
+    prop_title = prop_panel._title
+    prop_subtitle = prop_panel._subtitle
+    assert prop_title is not None and prop_title.plain == " 中文 "
+    assert prop_title.spans == [Span(1, 3, "bold")]
+    assert prop_subtitle is not None and prop_subtitle.plain == " 副题 "
+    assert prop_subtitle.spans == [Span(1, 3, "red")]
+    for empty in (None, "", Text("")):
+        empty_panel = Panel("x", title=empty, subtitle=empty)
+        assert empty_panel._title is None
+        assert empty_panel._subtitle is None
+
+    # Empty labels under Console(markup=False) produce identical solid borders
+    con_empty = Console(
+        file=io.StringIO(),
+        width=40,
+        record=True,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+    )
+    con_none = Console(
+        file=io.StringIO(),
+        width=40,
+        record=True,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+    )
+    con_empty.print(Panel.fit("x", title="", subtitle=Text("")))
+    con_none.print(Panel.fit("x", title=None, subtitle=None))
+    assert con_empty.export_text(styles=False) == con_none.export_text(styles=False)
+
+    # Subclass overriding only _title or only _subtitle still dispatches the override
+    # while honoring markup=False on the non-overridden label
+    class _TitleOnlyOverridePanel(Panel):
+        @property
+        def _title(self) -> Text | None:
+            return Text("自定义标题", end="", no_wrap=True)
+
+    class _SubtitleOnlyOverridePanel(Panel):
+        @property
+        def _subtitle(self) -> Text | None:
+            return Text("自定义副题", end="", no_wrap=True)
+
+    # Plain subclass without overrides inherits console.render_str behavior for both
+    class _PlainSubPanel(Panel):
+        pass
+
+    con_sub = Console(
+        file=io.StringIO(),
+        width=60,
+        record=True,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+    )
+    override_panel = _TitleOnlyOverridePanel("x", subtitle="[/var/log/中文.log]")
+    expected_sub_w = cell_len("[/var/log/中文.log]") + 6
+    assert con_sub.measure(override_panel) == Measurement(
+        expected_sub_w, expected_sub_w
+    )
+    con_sub.print(override_panel)
+    sub_lines = con_sub.export_text(styles=False).splitlines()
+    assert "─自定义标题─" in sub_lines[0]
+    assert " [/var/log/中文.log] " in sub_lines[2]
+
+    con_sub2 = Console(
+        file=io.StringIO(),
+        width=60,
+        record=True,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+    )
+    override_sub_panel = _SubtitleOnlyOverridePanel("x", title="[/var/log/中文.log]")
+    assert con_sub2.measure(override_sub_panel) == Measurement(
+        expected_sub_w, expected_sub_w
+    )
+    con_sub2.print(override_sub_panel)
+    sub2_lines = con_sub2.export_text(styles=False).splitlines()
+    assert " [/var/log/中文.log] " in sub2_lines[0]
+    assert "─自定义副题─" in sub2_lines[2]
+
+    con_plain_sub = Console(
+        file=io.StringIO(),
+        width=60,
+        record=True,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+    )
+    con_plain_sub.print(
+        _PlainSubPanel.fit("x", title="[/a/中文.log]", subtitle="[/b/中文.log]")
+    )
+    plain_sub_lines = con_plain_sub.export_text(styles=False).splitlines()
+    assert " [/a/中文.log] " in plain_sub_lines[0]
+    assert " [/b/中文.log] " in plain_sub_lines[2]
+
+
+def test_traceback_panel_title_renders_styled_when_markup_disabled() -> None:
+    """Traceback's internal Panel title stays styled when markup is disabled."""
+    from rich.traceback import Traceback
+
+    def _boom() -> None:
+        raise ValueError("boom")
+
+    def _make_tb_console(*, markup: bool) -> Console:
+        return Console(
+            file=io.StringIO(),
+            width=80,
+            record=True,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=markup,
+            _environ={},
+        )
+
+    con_ref = _make_tb_console(markup=True)
+    con_no_markup = _make_tb_console(markup=False)
+    con_print_no_markup = _make_tb_console(markup=True)
+
+    try:
+        _boom()
+    except ValueError:
+        con_ref.print_exception()
+        con_no_markup.print_exception()
+        con_print_no_markup.print(Traceback(), markup=False)
+
+    expected_styled_top = con_ref.export_text(styles=True).splitlines()[0]
+    for con in (con_no_markup, con_print_no_markup):
+        plain_top = con.export_text(clear=False, styles=False).splitlines()[0]
+        styled_top = con.export_text(clear=False, styles=True).splitlines()[0]
+        assert " Traceback (most recent call last) " in plain_top
+        assert "[traceback.title]" not in plain_top
+        assert "[dim]" not in plain_top
+        assert styled_top == expected_styled_top
+        assert "\x1b[" in styled_top
+
+
+def test_console_log_locals_panel_title_renders_italic_when_markup_disabled() -> None:
+    """Console(markup=False).log(..., log_locals=True) renders italic 'locals' with un-italicized pad spaces."""
+
+    def _make_log_console(*, markup: bool) -> tuple[Console, io.StringIO]:
+        stream = io.StringIO()
+        console = Console(
+            file=stream,
+            width=80,
+            record=True,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            log_time_format="[TIME]",
+            log_path=False,
+            markup=markup,
+            _environ={},
+        )
+        return console, stream
+
+    def _log_literal(console: Console) -> None:
+        item = "中文变量"
+        assert item
+        console.log("中文日志 [/tmp/a]", log_locals=True)
+
+    def _log_reference(console: Console) -> None:
+        item = "中文变量"
+        assert item
+        console.log("中文日志", log_locals=True)
+
+    con_no_markup, stream_no_markup = _make_log_console(markup=False)
+    con_ref, stream_ref = _make_log_console(markup=True)
+
+    _log_literal(con_no_markup)
+    _log_reference(con_ref)
+
+    plain_no_markup = con_no_markup.export_text(styles=False)
+    assert "中文日志 [/tmp/a]" in plain_no_markup
+    assert " locals " in plain_no_markup
+    assert "[i]locals" not in plain_no_markup
+
+    styled_lines_no_markup = stream_no_markup.getvalue().splitlines()
+    styled_lines_ref = stream_ref.getvalue().splitlines()
+    top_no_markup = next(line for line in styled_lines_no_markup if "╭" in line)
+    top_ref = next(line for line in styled_lines_ref if "╭" in line)
+
+    assert "[i]locals" not in top_no_markup
+    assert "\x1b[34m \x1b[0m\x1b[3;34mlocals\x1b[0m\x1b[34m \x1b[0m" in top_no_markup
+    assert top_no_markup == top_ref
