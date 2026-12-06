@@ -168,73 +168,44 @@ class Lines:
                         line.plain = ""
                     continue
                 if plain.isascii() and plain.isprintable():
+                    version: str | None = None
                     length = len(plain)
-                    if _overflow != "ignore" and length > width:
-                        if _overflow == "ellipsis":
-                            line.plain = f"{plain[: width - 1]}…"
-                        else:
-                            line.plain = plain[:width]
-                        continue
-                    excess = width - length
-                    if excess > 0:
-                        if is_center:
-                            left = excess // 2
-                            right = excess - left
-                            if left:
-                                padded = f"{' ' * left}{plain}{' ' * right}"
-                                line._text = [padded]
-                                line._length = len(padded)
-                                if line._spans:
-                                    line._spans[:] = [
-                                        _Span(start + left, end + left, style)
-                                        for start, end, style in line._spans
-                                    ]
-                            else:
-                                line.pad_right(right)
-                        else:
-                            line.pad_left(excess)
                 else:
                     if resolved_version is None:
                         resolved_version = _resolve_unicode_version("auto")
-                    length = cell_len(plain, resolved_version)
-                    if _overflow != "ignore" and length > width:
-                        if _overflow == "ellipsis":
-                            line.plain = (
-                                set_cell_size(plain, width - 1, resolved_version) + "…"
-                            )
-                        else:
-                            line.plain = set_cell_size(plain, width, resolved_version)
-                        continue
-                    excess = width - length
-                    if excess > 0:
-                        if is_center:
-                            left = excess // 2
-                            if (
-                                left > 0
-                                and plain
-                                and "\u200d" in plain
-                                and get_character_cell_size(plain[0], resolved_version)
-                                == 0
-                            ):
-                                line.pad_left(left)
-                                line.pad_right(
-                                    width - cell_len(line.plain, resolved_version)
-                                )
-                            else:
-                                right = excess - left
-                                if left:
-                                    padded = f"{' ' * left}{plain}{' ' * right}"
-                                    line._text = [padded]
-                                    line._length = len(padded)
-                                    if line._spans:
-                                        line._spans[:] = [
-                                            _Span(start + left, end + left, style)
-                                            for start, end, style in line._spans
-                                        ]
-                                else:
-                                    line.pad_right(right)
-                        else:
-                            line.pad_left(excess)
+                    version = resolved_version
+                    length = cell_len(plain, version)
+                if _overflow != "ignore" and length > width:
+                    target = width - 1 if _overflow == "ellipsis" else width
+                    cropped = (
+                        plain[:target]
+                        if version is None
+                        else set_cell_size(plain, target, version)
+                    )
+                    line.plain = f"{cropped}…" if _overflow == "ellipsis" else cropped
+                    continue
+                excess = width - length
+                if excess > 0:
+                    if not is_center:
+                        line.pad_left(excess)
+                    elif (left := excess // 2) == 0:
+                        line.pad_right(excess)
+                    elif (
+                        version is not None
+                        and "\u200d" in plain
+                        and get_character_cell_size(plain[0], version) == 0
+                    ):
+                        line.pad_left(left)
+                        line.pad_right(width - cell_len(line.plain, version))
+                    else:
+                        padded = f"{' ' * left}{plain}{' ' * (excess - left)}"
+                        line._text = [padded]
+                        line._length = len(padded)
+                        if line._spans:
+                            line._spans[:] = [
+                                _Span(start + left, end + left, style)
+                                for start, end, style in line._spans
+                            ]
         elif justify == "full":
             for line_index, line in enumerate(self._lines):
                 if line_index == len(self._lines) - 1:
@@ -255,9 +226,7 @@ class Lines:
                                 body = line
                             words = list(body.split(" "))
                             if plain.isprintable():
-                                words_size = leading_len + sum(
-                                    len(word.plain) for word in words
-                                )
+                                words_size = len(plain) - len(words) + 1
                             else:
                                 if resolved_version is None:
                                     resolved_version = _resolve_unicode_version("auto")
