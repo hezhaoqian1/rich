@@ -33,17 +33,17 @@ from rich.containers import Lines
 from rich.padding import Padding, PaddingDimensions
 
 from ._loop import loop_first
-from .cells import cell_len, split_graphemes
+from .cells import cell_len
 from .color import Color, blend_rgb
 from .jupyter import JupyterMixin
 from .measure import Measurement
 from .segment import Segment, Segments
 from .style import Style, StyleType
 from .text import (
-    _CONTROL_CHARS_RE,
     _PROTECTED_GRAPHEME_RE,
     Span,
     Text,
+    _iter_protected_grapheme_spans,
     _may_split_grapheme,
 )
 
@@ -906,38 +906,6 @@ def _expand_tabs(code: str, tab_size: int) -> str:
     return "".join(chunks)
 
 
-def _add_protected_grapheme_starts(
-    snap_to: dict[int, int], chunk: str, chunk_start: int
-) -> None:
-    """Map interior offsets of protected multi-codepoint graphemes to their start."""
-    if chunk.isascii() or _PROTECTED_GRAPHEME_RE.search(chunk) is None:
-        return
-    graphemes, _ = split_graphemes(chunk)
-    search_protected = _PROTECTED_GRAPHEME_RE.search
-    for g_start, g_end, _ in graphemes:
-        if g_end - g_start > 1 and search_protected(chunk, g_start, g_end) is not None:
-            abs_start = chunk_start + g_start
-            for offset in range(abs_start + 1, chunk_start + g_end):
-                snap_to[offset] = abs_start
-
-
-def _protected_grapheme_starts(plain: str) -> dict[int, int]:
-    """Return mapping from interior indices of protected graphemes to grapheme start."""
-    snap_to: dict[int, int] = {}
-    chunk_start = 0
-    for match in _CONTROL_CHARS_RE.finditer(plain):
-        chunk_end = match.start()
-        if chunk_end > chunk_start:
-            _add_protected_grapheme_starts(
-                snap_to, plain[chunk_start:chunk_end], chunk_start
-            )
-        chunk_start = match.end()
-    if chunk_start < len(plain):
-        chunk = plain[chunk_start:] if chunk_start else plain
-        _add_protected_grapheme_starts(snap_to, chunk, chunk_start)
-    return snap_to
-
-
 def _snap_spans_to_grapheme_boundaries(text: Text) -> None:
     """Snap span boundaries inside protected graphemes to the grapheme start."""
     spans = text.spans
@@ -958,7 +926,11 @@ def _snap_spans_to_grapheme_boundaries(text: Text) -> None:
                 may_split(plain, start, plain_len) or may_split(plain, end, plain_len)
             ):
                 continue
-            snap_to = _protected_grapheme_starts(plain)
+            snap_to = {
+                offset: g_start
+                for g_start, g_end in _iter_protected_grapheme_spans(plain)
+                for offset in range(g_start + 1, g_end)
+            }
             if not snap_to:
                 return
         new_start = snap_to.get(start, start)

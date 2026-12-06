@@ -53,21 +53,8 @@ def _may_split_grapheme(plain: str, index: int, plain_len: int) -> bool:
     )
 
 
-def _add_protected_interior_offsets(
-    interior: set[int], chunk: str, chunk_start: int
-) -> None:
-    """Add interior offsets of protected multi-codepoint graphemes in ``chunk``."""
-    if chunk.isascii() or _PROTECTED_GRAPHEME_RE.search(chunk) is None:
-        return
-    graphemes, _ = split_graphemes(chunk)
-    search_protected = _PROTECTED_GRAPHEME_RE.search
-    for g_start, g_end, _ in graphemes:
-        if g_end - g_start > 1 and search_protected(chunk, g_start, g_end) is not None:
-            interior.update(range(chunk_start + g_start + 1, chunk_start + g_end))
-
-
-def _interior_grapheme_offsets(plain: str) -> set[int]:
-    """Return string indices strictly inside protected multi-codepoint graphemes.
+def _iter_protected_grapheme_spans(plain: str) -> Iterable[tuple[int, int]]:
+    """Yield ``(start, end)`` spans of protected multi-codepoint graphemes.
 
     Only graphemes containing emoji presentation, joining, keycap, skin-tone,
     Regional Indicator, or tag codepoints are protected; ordinary width-additive
@@ -77,19 +64,32 @@ def _interior_grapheme_offsets(plain: str) -> set[int]:
     carriage returns) are treated as hard boundaries so multiline text is not
     merged across line breaks.
     """
-    interior: set[int] = set()
+    search_control = _CONTROL_CHARS_RE.search
+    search_protected = _PROTECTED_GRAPHEME_RE.search
+    length = len(plain)
     chunk_start = 0
-    for match in _CONTROL_CHARS_RE.finditer(plain):
-        chunk_end = match.start()
+    while chunk_start < length:
+        match = search_control(plain, chunk_start)
+        chunk_end, next_start = match.span() if match is not None else (length, length)
         if chunk_end > chunk_start:
-            _add_protected_interior_offsets(
-                interior, plain[chunk_start:chunk_end], chunk_start
-            )
-        chunk_start = match.end()
-    if chunk_start < len(plain):
-        chunk = plain[chunk_start:] if chunk_start else plain
-        _add_protected_interior_offsets(interior, chunk, chunk_start)
-    return interior
+            chunk = plain[chunk_start:chunk_end]
+            if not chunk.isascii() and search_protected(chunk) is not None:
+                for g_start, g_end, _ in split_graphemes(chunk)[0]:
+                    if (
+                        g_end - g_start > 1
+                        and search_protected(chunk, g_start, g_end) is not None
+                    ):
+                        yield chunk_start + g_start, chunk_start + g_end
+        chunk_start = next_start
+
+
+def _interior_grapheme_offsets(plain: str) -> set[int]:
+    """Return string indices strictly inside protected multi-codepoint graphemes."""
+    return {
+        offset
+        for start, end in _iter_protected_grapheme_spans(plain)
+        for offset in range(start + 1, end)
+    }
 
 
 def _make_protected_splitter(plain: str) -> Callable[[int, int], bool] | None:
