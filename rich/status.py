@@ -1,5 +1,6 @@
 from types import TracebackType
 
+from . import get_console
 from .console import Console, RenderableType
 from .jupyter import JupyterMixin
 from .live import Live
@@ -32,13 +33,28 @@ class Status(JupyterMixin):
         self.status = status
         self.spinner_style = spinner_style
         self.speed = speed
-        self._spinner = Spinner(spinner, text=status, style=spinner_style, speed=speed)
+        live_console = console if console is not None else get_console()
+        self._spinner = Spinner(
+            spinner,
+            text=self._render_status(status, live_console),
+            style=spinner_style,
+            speed=speed,
+        )
         self._live = Live(
             self.renderable,
-            console=console,
+            console=live_console,
             refresh_per_second=refresh_per_second,
             transient=True,
         )
+
+    def _render_status(
+        self, status: RenderableType, console: Console | None = None
+    ) -> RenderableType:
+        if isinstance(status, str):
+            return (self.console if console is None else console).render_str(
+                status, highlight=False
+            )
+        return status
 
     @property
     def renderable(self) -> Spinner:
@@ -73,11 +89,18 @@ class Status(JupyterMixin):
             self.speed = speed
         if spinner is not None:
             self._spinner = Spinner(
-                spinner, text=self.status, style=self.spinner_style, speed=self.speed
+                spinner,
+                text=self._render_status(self.status),
+                style=self.spinner_style,
+                speed=self.speed,
             )
             self._live.update(self.renderable, refresh=True)
         else:
-            self._spinner.update(text=status, style=spinner_style, speed=speed)
+            self._spinner.update(
+                text=None if status is None else self._render_status(status),
+                style=spinner_style,
+                speed=speed,
+            )
 
     def start(self) -> None:
         """Start the status animation."""

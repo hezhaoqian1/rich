@@ -777,3 +777,261 @@ def test_spinner_update_omitted_text_keeps_cjk_and_falsy_updates_work() -> None:
         rendered = pre_frozen.render(t)
         assert isinstance(rendered, Text)
         assert rendered.plain == "⠋"
+
+
+def test_status_honors_console_markup_false_for_cjk_paths_and_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Status init, update, and spinner swap honor Console(markup=False) without MarkupError."""
+    import rich
+
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=60,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    status = console.status("正在同步 [/data/中文]", spinner_style="")
+    assert status.status == "正在同步 [/data/中文]"
+    console.print(status)
+    assert buf.getvalue() == "⠋ 正在同步 [/data/中文]\n"
+
+    buf.seek(0)
+    buf.truncate(0)
+    status.update("处理 [/tmp/日志.txt]")
+    assert status.status == "处理 [/tmp/日志.txt]"
+    console.print(status)
+    assert buf.getvalue() == "⠋ 处理 [/tmp/日志.txt]\n"
+
+    # Swapping spinner rebuilds Spinner from self.status and must keep markup=False.
+    buf.seek(0)
+    buf.truncate(0)
+    status.update(spinner="line")
+    assert status.status == "处理 [/tmp/日志.txt]"
+    console.print(status)
+    assert buf.getvalue() == "- 处理 [/tmp/日志.txt]\n"
+
+    # Valid-looking markup tags stay literal when markup=False.
+    buf.seek(0)
+    buf.truncate(0)
+    status.update("[bold]纯文本[/bold]")
+    assert status.status == "[bold]纯文本[/bold]"
+    console.print(status)
+    assert buf.getvalue() == "- [bold]纯文本[/bold]\n"
+
+    # markup=False with emoji=True keeps brackets literal while still expanding emoji.
+    buf.seek(0)
+    buf.truncate(0)
+    mixed = console.status("正在同步 [/data/中文] :rocket:", spinner_style="")
+    console.print(mixed)
+    assert buf.getvalue() == "⠋ 正在同步 [/data/中文] 🚀\n"
+
+    # markup=False with emoji=False keeps both brackets and emoji shortcodes literal.
+    buf_plain = io.StringIO()
+    console_plain = Console(
+        file=buf_plain,
+        width=60,
+        color_system=None,
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        emoji=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    plain_status = console_plain.status("正在同步 [/data/中文] :rocket:")
+    console_plain.print(plain_status)
+    assert buf_plain.getvalue() == "⠋ 正在同步 [/data/中文] :rocket:\n"
+
+    # console=None resolves the global console (e.g. after rich.reconfigure(markup=False)).
+    buf_global = io.StringIO()
+    global_console = Console(
+        file=buf_global,
+        width=60,
+        color_system=None,
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        emoji=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    monkeypatch.setattr(rich, "_console", global_console)
+    global_status = Status("正在同步 [/data/中文] :rocket:")
+    assert global_status.console is global_console
+    global_console.print(global_status)
+    assert buf_global.getvalue() == "⠋ 正在同步 [/data/中文] :rocket:\n"
+
+
+def test_status_honors_console_emoji_false_and_preserves_markup() -> None:
+    """Status honors Console(emoji=False) while still parsing markup when markup=True."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=60,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        emoji=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    status = console.status(":rocket: 同步中", spinner_style="")
+    assert status.status == ":rocket: 同步中"
+    console.print(status)
+    assert buf.getvalue() == "⠋ :rocket: 同步中\n"
+
+    buf.seek(0)
+    buf.truncate(0)
+    status.update("[bold]:rocket: 完成[/bold]")
+    assert status.status == "[bold]:rocket: 完成[/bold]"
+    console.print(status)
+    assert buf.getvalue() == "⠋ \x1b[1m:rocket: 完成\x1b[0m\n"
+
+    buf.seek(0)
+    buf.truncate(0)
+    status.update(spinner="line")
+    console.print(status)
+    assert buf.getvalue() == "- \x1b[1m:rocket: 完成\x1b[0m\n"
+
+
+def test_status_honors_console_emoji_variant_widths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Status honors Console(emoji_variant='text' vs 'emoji') in rendered output and measurement."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+
+    variant_cases: tuple[tuple[Literal["text", "emoji"], str, int], ...] = (
+        ("text", "\u26a0\ufe0e", 1),
+        ("emoji", "\u26a0\ufe0f", 2),
+    )
+    for emoji_variant, expected_glyph, expected_glyph_width in variant_cases:
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=40,
+            color_system=None,
+            force_terminal=True,
+            legacy_windows=False,
+            emoji_variant=emoji_variant,
+            _environ={},
+            get_time=lambda: 0.0,
+        )
+        status = console.status(":warning: 告警")
+        assert status.status == ":warning: 告警"
+        assert isinstance(status.renderable.text, Text)
+        assert status.renderable.text.plain == f"{expected_glyph} 告警"
+        assert cell_len(expected_glyph) == expected_glyph_width
+        expected_max = 1 + 1 + expected_glyph_width + 1 + 4
+        assert Measurement.get(
+            console, console.options, status.renderable
+        ) == Measurement(4, expected_max)
+
+        console.print(status)
+        line = buf.getvalue().rstrip("\n")
+        assert line == f"⠋ {expected_glyph} 告警"
+        assert cell_len(line) == expected_max
+
+        # Updating status string and swapping spinner both keep emoji_variant.
+        buf.seek(0)
+        buf.truncate(0)
+        status.update(":warning: 重试")
+        console.print(status)
+        assert buf.getvalue() == f"⠋ {expected_glyph} 重试\n"
+
+        buf.seek(0)
+        buf.truncate(0)
+        status.update(spinner="line")
+        console.print(status)
+        assert buf.getvalue() == f"- {expected_glyph} 重试\n"
+
+    # markup=False also forwards emoji_variant during emoji replacement.
+    buf_nomarkup = io.StringIO()
+    console_nomarkup = Console(
+        file=buf_nomarkup,
+        width=40,
+        color_system=None,
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        emoji_variant="emoji",
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    status_nomarkup = console_nomarkup.status(":warning: [/data/中文]")
+    console_nomarkup.print(status_nomarkup)
+    assert buf_nomarkup.getvalue() == "⠋ \u26a0\ufe0f [/data/中文]\n"
+
+
+def test_status_empty_string_text_passthrough_and_default_markup() -> None:
+    """Empty strings stay bare frames, Text passes through unmutated, and default markup still works."""
+    buf_plain = io.StringIO()
+    console_plain = Console(
+        file=buf_plain,
+        width=40,
+        color_system=None,
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        emoji=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    empty_status = console_plain.status("")
+    assert empty_status.status == ""
+    assert Measurement.get(
+        console_plain, console_plain.options, empty_status.renderable
+    ) == Measurement(1, 1)
+    console_plain.print(empty_status)
+    assert buf_plain.getvalue() == "⠋\n"
+
+    empty_status.update("处理 [/tmp/日志.txt]")
+    empty_status.update("")
+    assert empty_status.status == ""
+    buf_plain.seek(0)
+    buf_plain.truncate(0)
+    console_plain.print(empty_status)
+    assert buf_plain.getvalue() == "⠋\n"
+
+    # Pre-built Text object passes through untouched with identity preserved (no re-parsing).
+    buf_default = io.StringIO()
+    console_default = Console(
+        file=buf_default,
+        width=60,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    raw_text = Text("[bold]原始[/bold] [/bad] :rocket:", style="cyan")
+    original_spans = list(raw_text.spans)
+    text_status = console_default.status(raw_text, spinner_style="")
+    assert text_status.status is raw_text
+    assert text_status.renderable.text is raw_text
+    assert raw_text.plain == "[bold]原始[/bold] [/bad] :rocket:"
+    assert raw_text.spans == original_spans
+    text_status.update(spinner="line")
+    assert text_status.renderable.text is raw_text
+    updated_text = Text("更新 [/path/中文] :warning:", style="green")
+    text_status.update(updated_text)
+    assert text_status.status is updated_text
+    assert text_status.renderable.text is updated_text
+    assert updated_text.plain == "更新 [/path/中文] :warning:"
+
+    # Default Console() keeps markup + emoji parsing active without auto-highlighting numbers.
+    buf_default.seek(0)
+    buf_default.truncate(0)
+    markup_status = console_default.status(
+        "[bold]同步 123[/bold] :rocket:", spinner_style=""
+    )
+    assert markup_status.status == "[bold]同步 123[/bold] :rocket:"
+    assert isinstance(markup_status.renderable.text, Text)
+    assert len(markup_status.renderable.text.spans) == 1
+    console_default.print(markup_status)
+    assert buf_default.getvalue() == "⠋ \x1b[1m同步 123\x1b[0m 🚀\n"
