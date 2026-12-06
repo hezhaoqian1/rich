@@ -60,7 +60,7 @@ class Tree(JupyterMixin):
         style: StyleType | None = None,
         guide_style: StyleType | None = None,
         expanded: bool = True,
-        highlight: bool | None = False,
+        highlight: bool | None = None,
     ) -> "Tree":
         """Add a child tree.
 
@@ -69,7 +69,7 @@ class Tree(JupyterMixin):
             style (StyleType, optional): Style of this tree. Defaults to "tree".
             guide_style (StyleType, optional): Style of the guide lines. Defaults to "tree.line".
             expanded (bool, optional): Also display children. Defaults to True.
-            highlight (bool | None, optional): Highlight renderable (if str). Defaults to False.
+            highlight (bool | None, optional): Highlight renderable (if str), inheriting from parent if None. Defaults to None.
 
         Returns:
             Tree: A new child Tree, which may be further modified.
@@ -144,7 +144,7 @@ class Tree(JupyterMixin):
                 options.update(
                     width=options.max_width
                     - sum(level.cell_length for level in prefix),
-                    highlight=self.highlight,
+                    highlight=node.highlight,
                     height=None,
                 ),
                 pad=options.justify is not None,

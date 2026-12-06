@@ -732,3 +732,222 @@ def test_emoji_guide_tree_with_columns_child_across_all_unicode_versions(
         panel_lines = _render_lines(_make_console(width=width + 4), Panel.fit(tree))
         assert len(panel_lines) == len(rendered) + 2
         assert all(cell_len(line) == expected_max + 4 for line in panel_lines)
+
+
+def _render_styled_lines(
+    renderable: RenderableType,
+    *,
+    width: int = 80,
+    console_markup: bool = True,
+    print_markup: bool | None = None,
+    use_log: bool = False,
+) -> tuple[list[str], list[str]]:
+    console = Console(
+        file=io.StringIO(),
+        width=width,
+        height=40,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="standard",
+        markup=console_markup,
+        log_time=False,
+        log_path=False,
+        _environ={},
+    )
+    if use_log:
+        console.log(renderable, markup=print_markup)
+    else:
+        console.print(renderable, markup=print_markup)
+    return (
+        console.export_text(clear=False, styles=False).splitlines(),
+        console.export_text(styles=True).splitlines(),
+    )
+
+
+def test_tree_per_node_highlight_overrides() -> None:
+    """Tree.add inherits parent highlight by default and honors per-node overrides."""
+    root_off = Tree("根节点 100", highlight=False)
+    child_on = root_off.add("子节点 /data/中文 123", highlight=True)
+    child_plain = root_off.add("普通节点 /data/中文 456")
+
+    assert root_off.highlight is False
+    assert child_on.highlight is True
+    assert child_plain.highlight is False
+
+    plain_lines, styled_lines = _render_styled_lines(root_off)
+    assert plain_lines == [
+        "根节点 100",
+        "├── 子节点 /data/中文 123",
+        "└── 普通节点 /data/中文 456",
+    ]
+    assert "\x1b[" not in styled_lines[0]
+    assert "\x1b[1;36m123\x1b[0m" in styled_lines[1]
+    assert "\x1b[" not in styled_lines[2]
+
+    # Standalone child rendering preserves its resolved highlight flag.
+    _, child_on_styled = _render_styled_lines(child_on)
+    _, child_plain_styled = _render_styled_lines(child_plain)
+    assert "\x1b[1;36m123\x1b[0m" in child_on_styled[0]
+    assert "\x1b[" not in child_plain_styled[0]
+
+    root_on = Tree("root 100", highlight=True)
+    child_inherited = root_on.add("子节点 200")
+    child_off = root_on.add("子节点 300", highlight=False)
+
+    assert root_on.highlight is True
+    assert child_inherited.highlight is True
+    assert child_off.highlight is False
+
+    plain_on, styled_on = _render_styled_lines(root_on)
+    assert plain_on == [
+        "root 100",
+        "├── 子节点 200",
+        "└── 子节点 300",
+    ]
+    assert "\x1b[1;36m100\x1b[0m" in styled_on[0]
+    assert "\x1b[1;36m200\x1b[0m" in styled_on[1]
+    assert "\x1b[" not in styled_on[2]
+
+    # Standalone console.print(child) preserves inherited highlight=True and explicit False.
+    _, inherited_styled = _render_styled_lines(child_inherited)
+    _, off_styled = _render_styled_lines(child_off)
+    assert "\x1b[1;36m200\x1b[0m" in inherited_styled[0]
+    assert "\x1b[" not in off_styled[0]
+
+
+def test_tree_highlight_inheritance_across_nested_grandchildren() -> None:
+    """Omitting highlight in Tree.add inherits from the parent node at every depth."""
+    root_on = Tree("根 1", highlight=True)
+    child_on = root_on.add("子 2")
+    grand_on = child_on.add("孙 3")
+    child_muted = root_on.add("关 4", highlight=False)
+    grand_muted = child_muted.add("关孙 5")
+
+    assert (child_on.highlight, grand_on.highlight) == (True, True)
+    assert (child_muted.highlight, grand_muted.highlight) == (False, False)
+
+    _, styled_on = _render_styled_lines(root_on)
+    assert "\x1b[1;36m1\x1b[0m" in styled_on[0]
+    assert "\x1b[1;36m2\x1b[0m" in styled_on[1]
+    assert "\x1b[1;36m3\x1b[0m" in styled_on[2]
+    assert "\x1b[" not in styled_on[3]
+    assert "\x1b[" not in styled_on[4]
+
+    root_off = Tree("根 1", highlight=False)
+    child_off = root_off.add("子 2")
+    grand_off = child_off.add("孙 3")
+    child_lit = root_off.add("开 4", highlight=True)
+    grand_lit = child_lit.add("开孙 5")
+
+    assert (child_off.highlight, grand_off.highlight) == (False, False)
+    assert (child_lit.highlight, grand_lit.highlight) == (True, True)
+
+    _, styled_off = _render_styled_lines(root_off)
+    assert "\x1b[" not in styled_off[0]
+    assert "\x1b[" not in styled_off[1]
+    assert "\x1b[" not in styled_off[2]
+    assert "\x1b[1;36m4\x1b[0m" in styled_off[3]
+    assert "\x1b[1;36m5\x1b[0m" in styled_off[4]
+
+
+def test_tree_highlight_preserved_inside_containers() -> None:
+    """Tree node.highlight is preserved inside enclosing containers that set options.highlight."""
+    tree_on = Tree("root 100", highlight=True)
+    tree_on.add("子节点 200")
+    tree_on.add("子节点 300", highlight=False)
+
+    table_default = Table()
+    table_default.add_column("树")
+    table_default.add_row(tree_on)
+
+    outer_off = Tree("外层 999", highlight=False)
+    outer_off.add(tree_on)
+
+    # Containers with default highlight=False must not suppress inner Tree(highlight=True).
+    containers_off: list[tuple[RenderableType, bool]] = [
+        (Panel(tree_on), False),
+        (Panel.fit(tree_on), False),
+        (table_default, False),
+        (Columns([tree_on]), False),
+        (tree_on, True),  # console.log wraps in LogRender Table.grid (highlight=False)
+        (outer_off, False),
+    ]
+    for renderable, use_log in containers_off:
+        _, styled_lines = _render_styled_lines(renderable, use_log=use_log)
+        styled_output = "\n".join(styled_lines)
+        assert "\x1b[1;36m100\x1b[0m" in styled_output
+        assert "\x1b[1;36m200\x1b[0m" in styled_output
+        assert "\x1b[1;36m300\x1b[0m" not in styled_output
+        assert "子节点 300" in styled_output
+        if renderable is outer_off:
+            assert "\x1b[" not in styled_lines[0]
+            assert "外层 999" in styled_lines[0]
+
+    # Symmetrically, containers with highlight=True must not force highlight on Tree(highlight=False).
+    tree_off = Tree("inner 123", highlight=False)
+    tree_off.add("子节点 456")
+    tree_off.add("高亮节点 789", highlight=True)
+
+    table_on = Table(highlight=True)
+    table_on.add_column("树")
+    table_on.add_row(tree_off)
+
+    outer_on = Tree("外层 999", highlight=True)
+    outer_on.add(tree_off)
+
+    containers_on: list[RenderableType] = [
+        Panel(tree_off, highlight=True),
+        table_on,
+        outer_on,
+    ]
+    for renderable in containers_on:
+        _, styled_lines = _render_styled_lines(renderable)
+        styled_output = "\n".join(styled_lines)
+        assert "\x1b[1;36m123\x1b[0m" not in styled_output
+        assert "inner 123" in styled_output
+        assert "\x1b[1;36m456\x1b[0m" not in styled_output
+        assert "子节点 456" in styled_output
+        assert "\x1b[1;36m789\x1b[0m" in styled_output
+        if renderable is outer_on:
+            assert "\x1b[1;36m999\x1b[0m" in styled_lines[0]
+
+
+def test_tree_markup_false_bracket_safety() -> None:
+    """Bracket-heavy CJK paths preserve literal brackets and per-node highlight under markup=False."""
+    bracket_tree = Tree("根节点 [/data/中文] 123", highlight=True)
+    bracket_tree.add("子节点 [/var/log/中文.log] 456", highlight=False)
+    bracket_tree.add("继承节点 [/tmp/测试] 789")
+    expected_plain = [
+        "根节点 [/data/中文] 123",
+        "├── 子节点 [/var/log/中文.log] 456",
+        "└── 继承节点 [/tmp/测试] 789",
+    ]
+
+    # Console(markup=False) preserves literal brackets and respects per-node highlight.
+    plain_console, styled_console = _render_styled_lines(
+        bracket_tree, console_markup=False
+    )
+    assert plain_console == expected_plain
+    assert "\x1b[1;36m123\x1b[0m" in styled_console[0]
+    assert "\x1b[" not in styled_console[1]
+    assert "\x1b[1;36m789\x1b[0m" in styled_console[2]
+
+    # Per-call console.print(..., markup=False) preserves literal brackets and per-node highlight.
+    plain_call, styled_call = _render_styled_lines(bracket_tree, print_markup=False)
+    assert plain_call == expected_plain
+    assert "\x1b[1;36m123\x1b[0m" in styled_call[0]
+    assert "\x1b[" not in styled_call[1]
+    assert "\x1b[1;36m789\x1b[0m" in styled_call[2]
+
+    markup_off_console = Console(
+        file=io.StringIO(),
+        width=80,
+        markup=False,
+        color_system="standard",
+        _environ={},
+    )
+    measurement = Measurement.get(
+        markup_off_console, markup_off_console.options, bracket_tree
+    )
+    assert measurement.maximum == max(cell_len(line) for line in expected_plain)
