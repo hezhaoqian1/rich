@@ -414,25 +414,70 @@ class Table(JupyterMixin):
             return False
         return True
 
-    def _reuse_initial_measurement(
+    def _remeasure_columns(
         self,
-        column: Column,
-        init_r: Measurement,
-        target_width: int,
-        default_fast_env: bool,
-    ) -> Measurement | None:
-        """Clamp initial column measurement when safe to reuse without re-measuring."""
-        if column.width is not None or (
-            default_fast_env
-            and type(column) is Column
-            and self._is_plain_text_column(column)
-        ):
-            return (
-                init_r
-                if (init_r.maximum <= target_width and init_r.minimum <= target_width)
-                else init_r.with_maximum(target_width)
+        console: "Console",
+        options: "ConsoleOptions",
+        target_widths: Sequence[int],
+        initial_ranges: list[Measurement],
+        initial_max_width: int,
+        cached: tuple[list[int], list[Measurement]] | None = None,
+        reuse_exact: bool = False,
+    ) -> list[Measurement]:
+        """Re-measure columns at target widths, reusing initial or cached results."""
+        columns = self.columns
+        _measure_column = self._measure_column
+        default_measure = type(self)._measure_column is Table._measure_column
+        default_fast_env = False
+        if default_measure:
+            from .console import Console
+
+            default_fast_env = (
+                type(self)._get_cells is Table._get_cells and type(console) is Console
             )
-        return None
+        cached_widths, cached_ranges = cached if cached is not None else (None, None)
+        last_width: int | None = None
+        last_options: "ConsoleOptions | None" = None
+        results: list[Measurement] = []
+        append = results.append
+        for index, (width, column, init_r) in enumerate(
+            zip(target_widths, columns, initial_ranges)
+        ):
+            if default_measure:
+                clamped_w = width if width > 0 else 0
+                if clamped_w < 1:
+                    append(Measurement(0, 0))
+                    continue
+                if reuse_exact and width == initial_max_width:
+                    append(init_r)
+                    continue
+                if clamped_w <= initial_max_width:
+                    if (
+                        cached_widths is not None
+                        and cached_ranges is not None
+                        and max(0, cached_widths[index]) == clamped_w
+                    ):
+                        append(cached_ranges[index])
+                        continue
+                    if column.width is not None or (
+                        default_fast_env
+                        and type(column) is Column
+                        and self._is_plain_text_column(column)
+                    ):
+                        append(
+                            init_r
+                            if (
+                                init_r.maximum <= clamped_w
+                                and init_r.minimum <= clamped_w
+                            )
+                            else init_r.with_maximum(clamped_w)
+                        )
+                        continue
+            if last_options is None or width != last_width:
+                last_width = width
+                last_options = options.update_width(width)
+            append(_measure_column(console, last_options, column))
+        return results
 
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
@@ -447,14 +492,14 @@ class Table(JupyterMixin):
 
         extra_width = self._extra_width
         avail_options = options.update_width(max_width - extra_width)
-        _measure_column = self._measure_column
         columns = self.columns
 
         if type(self)._calculate_column_widths is not Table._calculate_column_widths:
             max_width_sum = sum(self._calculate_column_widths(console, avail_options))
             final_options = options.update_width(max_width_sum)
             measurements = [
-                _measure_column(console, final_options, column) for column in columns
+                self._measure_column(console, final_options, column)
+                for column in columns
             ]
         else:
             (
@@ -463,49 +508,20 @@ class Table(JupyterMixin):
                 collapsed_widths,
                 collapsed_ranges,
             ) = self._calculate_column_widths_info(console, avail_options)
-            final_total_width = sum(widths)
-            available_width = avail_options.max_width
-            default_measure_col = type(self)._measure_column is Table._measure_column
-
-            if default_measure_col and final_total_width < 1:
-                measurements = [Measurement(0, 0)] * len(columns)
-            elif default_measure_col and final_total_width == available_width:
-                measurements = initial_ranges
-            elif not default_measure_col or final_total_width > available_width:
-                final_options = options.update_width(final_total_width)
-                measurements = [
-                    _measure_column(console, final_options, column)
-                    for column in columns
-                ]
-            else:
-                from .console import Console
-
-                default_fast_env = (
-                    type(self)._get_cells is Table._get_cells
-                    and type(console) is Console
-                )
-                final_options_lazy: "ConsoleOptions | None" = None
-                measurements = []
-                append_measurement = measurements.append
-                for index, (column, init_r) in enumerate(zip(columns, initial_ranges)):
-                    if (
-                        collapsed_widths is not None
-                        and collapsed_ranges is not None
-                        and max(0, collapsed_widths[index]) == final_total_width
-                    ):
-                        append_measurement(collapsed_ranges[index])
-                        continue
-                    reused = self._reuse_initial_measurement(
-                        column, init_r, final_total_width, default_fast_env
-                    )
-                    if reused is not None:
-                        append_measurement(reused)
-                    else:
-                        if final_options_lazy is None:
-                            final_options_lazy = options.update_width(final_total_width)
-                        append_measurement(
-                            _measure_column(console, final_options_lazy, column)
-                        )
+            cached = (
+                (collapsed_widths, collapsed_ranges)
+                if collapsed_widths is not None and collapsed_ranges is not None
+                else None
+            )
+            measurements = self._remeasure_columns(
+                console,
+                options,
+                [sum(widths)] * len(columns),
+                initial_ranges,
+                avail_options.max_width,
+                cached=cached,
+                reuse_exact=True,
+            )
 
         minimum_width = (
             sum(measurement.minimum for measurement in measurements) + extra_width
@@ -761,41 +777,9 @@ class Table(JupyterMixin):
                 widths = ratio_reduce(excess_width, [1] * len(widths), widths, widths)
 
             collapsed_widths = widths
-            if type(self)._measure_column is Table._measure_column:
-                from .console import Console
-
-                default_fast_env = (
-                    type(self)._get_cells is Table._get_cells
-                    and type(console) is Console
-                )
-                collapsed_ranges = []
-                append_collapsed = collapsed_ranges.append
-                for width, column, init_r in zip(
-                    collapsed_widths, columns, initial_ranges
-                ):
-                    clamped_w = width if width > 0 else 0
-                    if clamped_w < 1:
-                        append_collapsed(Measurement(0, 0))
-                        continue
-                    reused = (
-                        self._reuse_initial_measurement(
-                            column, init_r, clamped_w, default_fast_env
-                        )
-                        if clamped_w <= max_width
-                        else None
-                    )
-                    append_collapsed(
-                        reused
-                        if reused is not None
-                        else self._measure_column(
-                            console, options.update_width(width), column
-                        )
-                    )
-            else:
-                collapsed_ranges = [
-                    self._measure_column(console, options.update_width(width), column)
-                    for width, column in zip(collapsed_widths, columns)
-                ]
+            collapsed_ranges = self._remeasure_columns(
+                console, options, collapsed_widths, initial_ranges, max_width
+            )
             widths = [_range.maximum or 0 for _range in collapsed_ranges]
             table_width = sum(widths)
 
@@ -863,41 +847,7 @@ class Table(JupyterMixin):
         self, console: "Console", column_index: int, column: Column
     ) -> Iterable[_Cell]:
         """Get all the cells with padding and optional header."""
-
-        collapse_padding = self.collapse_padding
-        pad_edge = self.pad_edge
-        padding = self.padding
-        any_padding = any(padding)
-
-        first_column = column_index == 0
-        last_column = column_index == len(self.columns) - 1
-
-        _padding_cache: dict[tuple[bool, bool], tuple[int, int, int, int]] = {}
-
-        def get_padding(first_row: bool, last_row: bool) -> tuple[int, int, int, int]:
-            cached = _padding_cache.get((first_row, last_row))
-            if cached:
-                return cached
-            top, right, bottom, left = padding
-
-            if collapse_padding:
-                if not first_column:
-                    left = max(0, left - right)
-                if not last_row:
-                    bottom = max(0, top - bottom)
-
-            if not pad_edge:
-                if first_column:
-                    left = 0
-                if last_column:
-                    right = 0
-                if first_row:
-                    top = 0
-                if last_row:
-                    bottom = 0
-            _padding = (top, right, bottom, left)
-            _padding_cache[(first_row, last_row)] = _padding
-            return _padding
+        any_padding = any(self.padding)
 
         raw_cells: list[tuple[StyleType, "RenderableType"]] = []
         _append = raw_cells.append
@@ -918,10 +868,12 @@ class Table(JupyterMixin):
 
         if any_padding:
             _Padding = Padding
+            pad_left, pad_right = self._get_column_horizontal_padding(column_index)
             for first, last, (style, renderable) in loop_first_last(raw_cells):
+                pad_top, pad_bottom = self._get_row_vertical_padding(first, last)
                 yield _Cell(
                     style,
-                    _Padding(renderable, get_padding(first, last)),
+                    _Padding(renderable, (pad_top, pad_right, pad_bottom, pad_left)),
                     getattr(renderable, "vertical", None) or column.vertical,
                 )
         else:
@@ -946,6 +898,23 @@ class Table(JupyterMixin):
                 pad_right = 0
 
         return pad_left, pad_right
+
+    def _get_row_vertical_padding(
+        self, first_row: bool, last_row: bool
+    ) -> tuple[int, int]:
+        """Get (pad_top, pad_bottom) for a row."""
+        pad_top, _, pad_bottom, _ = self.padding
+
+        if self.collapse_padding and not last_row:
+            pad_bottom = max(0, pad_top - pad_bottom)
+
+        if not self.pad_edge:
+            if first_row:
+                pad_top = 0
+            if last_row:
+                pad_bottom = 0
+
+        return pad_top, pad_bottom
 
     def _get_padding_width(self, column_index: int) -> int:
         """Get extra width from padding."""
@@ -1182,10 +1151,7 @@ class Table(JupyterMixin):
                 else (0, 0)
             )
 
-            col_width = width if width > 0 else 0
-            inner_width = col_width - pad_left - pad_right
-            if inner_width < 0:
-                inner_width = 0
+            inner_width = max(0, max(0, width) - pad_left - pad_right)
 
             col_options = options.update(
                 width=inner_width,
@@ -1210,7 +1176,6 @@ class Table(JupyterMixin):
             can_plain_str = (
                 inner_width >= 1
                 and not has_empty_theme
-                and col_options.height is None
                 and (
                     not (
                         col_options.highlight
@@ -1348,9 +1313,6 @@ class Table(JupyterMixin):
                 yield new_line
             return
 
-        collapse_padding = self.collapse_padding
-        pad_edge = self.pad_edge
-
         col_specs = (
             self._build_column_render_specs(
                 console, options, widths, col_cells_lists, any_padding
@@ -1381,7 +1343,6 @@ class Table(JupyterMixin):
         emoji_replace = _emoji_replace
         possible_markup_search = _POSSIBLE_MARKUP_RE.search
         unicode_version: str | None = None
-        align_top = _Segment.align_top
         set_shape = _Segment.set_shape
 
         rows = self.rows
@@ -1526,14 +1487,9 @@ class Table(JupyterMixin):
                                 out = plain_text.rstrip().rjust(inner_width)
                             elif justify == "center":
                                 stripped = plain_text.rstrip()
-                                excess = inner_width - len(stripped)
-                                left_pad = excess // 2
-                                out = (
-                                    " " * left_pad
-                                    + stripped
-                                    + " " * (excess - left_pad)
-                                    if excess
-                                    else stripped
+                                left_pad = (inner_width - len(stripped)) // 2
+                                out = stripped.rjust(len(stripped) + left_pad).ljust(
+                                    inner_width
                                 )
                             elif len(plain_text) == inner_width:
                                 out = plain_text
@@ -1595,19 +1551,11 @@ class Table(JupyterMixin):
                     )
 
             if use_direct_render:
-                if any_padding:
-                    pad_top = pad_top_base
-                    pad_bottom = pad_bottom_base
-                    if collapse_padding and not last:
-                        pad_bottom = max(0, pad_top - pad_bottom)
-                    if not pad_edge:
-                        if first:
-                            pad_top = 0
-                        if last:
-                            pad_bottom = 0
-                else:
-                    pad_top = 0
-                    pad_bottom = 0
+                pad_top, pad_bottom = (
+                    self._get_row_vertical_padding(first, last)
+                    if (pad_top_base or pad_bottom_base)
+                    else (0, 0)
+                )
 
                 has_vpad = pad_top > 0 or pad_bottom > 0
                 is_data_row = not header_row and not footer_row
@@ -1705,30 +1653,18 @@ class Table(JupyterMixin):
                             ):
                                 justify = spec.plain_justify
                                 if justify == "left":
-                                    wrap_lines = [
-                                        (plain_text.ljust(inner_width), inner_width)
-                                    ]
+                                    out = plain_text.ljust(inner_width)
                                 elif justify == "right":
-                                    wrap_lines = [
-                                        (
-                                            plain_text.rstrip().rjust(inner_width),
-                                            inner_width,
-                                        )
-                                    ]
+                                    out = plain_text.rstrip().rjust(inner_width)
                                 elif justify == "center":
                                     stripped = plain_text.rstrip()
-                                    excess = inner_width - len(stripped)
-                                    left_pad = excess // 2
-                                    out = (
-                                        " " * left_pad
-                                        + stripped
-                                        + " " * (excess - left_pad)
-                                        if excess
-                                        else stripped
-                                    )
-                                    wrap_lines = [(out, inner_width)]
+                                    left_pad = (inner_width - len(stripped)) // 2
+                                    out = stripped.rjust(
+                                        len(stripped) + left_pad
+                                    ).ljust(inner_width)
                                 else:
-                                    wrap_lines = [(plain_text, len(plain_text))]
+                                    out = plain_text
+                                wrap_lines = [(out, len(out))]
                             else:
                                 wrap_result = wrap_plain_str_lines(
                                     plain_text,
@@ -1809,12 +1745,8 @@ class Table(JupyterMixin):
                                 if (has_row_style or align_base._link)
                                 else align_base
                             )
-                            cells[col_index] = (
-                                align_top(cell, spec.width, row_height, align_style)
-                                if vertical == "top"
-                                else _align_cell(
-                                    cell, vertical, spec.width, row_height, align_style
-                                )
+                            cells[col_index] = _align_cell(
+                                cell, vertical, spec.width, row_height, align_style
                             )
             else:
                 cells = []
