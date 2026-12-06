@@ -832,6 +832,23 @@ def set_cell_size(text: str, total: int, unicode_version: str = "auto") -> str:
     return text
 
 
+def _is_split_cjk_pair(source: str, prefix: str) -> bool:
+    """Return True if ``prefix`` splits an exact 2-char ``——`` or ``……`` pair in ``source``."""
+    if not prefix:
+        return False
+    ch = prefix[-1]
+    if ch not in ("—", "…"):
+        return False
+    prefix_len = len(prefix)
+    return (
+        prefix_len < len(source)
+        and source.startswith(prefix)
+        and source[prefix_len] == ch
+        and (prefix_len < 2 or (prefix[-2] != ch and prefix[-2] != "\u200d"))
+        and (prefix_len + 1 >= len(source) or source[prefix_len + 1] != ch)
+    )
+
+
 def chop_cells(text: str, width: int, unicode_version: str = "auto") -> list[str]:
     """Split text into lines such that each line fits within the available (cell) width.
 

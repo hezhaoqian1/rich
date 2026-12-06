@@ -5849,3 +5849,498 @@ def test_osc8_full_justify_preserves_link_id_on_expanded_spaces() -> None:
     assert at_base is not base_link and at_base._link_id == base_link._link_id
     assert at_bold.bold is True and at_bold._link_id == base_link._link_id
     assert at_inner is not inner_link and at_inner._link_id == inner_link._link_id
+
+
+def test_truncate_preserves_exact_cjk_pairs_ellipsis_and_crop() -> None:
+    """Text.truncate backs up instead of splitting exact 2-char '——'/'……' pairs."""
+    cases: list[tuple[str, int, OverflowMethod, str, str]] = [
+        # (source, max_width, overflow, expected_unpadded, expected_padded)
+        ("中文——说明", 6, "ellipsis", "中文…", "中文… "),
+        ("中文……说明", 6, "ellipsis", "中文…", "中文… "),
+        ("中文……", 6, "ellipsis", "中文……", "中文……"),
+        ("中文——", 6, "ellipsis", "中文——", "中文——"),
+        ("中文——说明", 7, "ellipsis", "中文——…", "中文——…"),
+        ("中文……说明", 7, "ellipsis", "中文………", "中文………"),
+        ("中文——说明", 5, "crop", "中文", "中文 "),
+        ("中文……说明", 5, "crop", "中文", "中文 "),
+        ("中文——说明", 5, "fold", "中文", "中文 "),
+        ("中文——说明", 6, "crop", "中文——", "中文——"),
+        ("中文……说明", 6, "crop", "中文……", "中文……"),
+        ("中文——", 5, "crop", "中文", "中文 "),
+        ("中文……", 5, "crop", "中文", "中文 "),
+        # Adjacent distinct pairs
+        ("a——……b", 2, "crop", "a", "a "),
+        ("a——……b", 3, "ellipsis", "a…", "a… "),
+        ("a——……b", 3, "crop", "a——", "a——"),
+        ("a——……b", 4, "ellipsis", "a——…", "a——…"),
+        ("a——……b", 4, "crop", "a——", "a—— "),
+        ("a——……b", 5, "ellipsis", "a——…", "a——… "),
+        # Single chars and 3-/4-char runs are NOT exact 2-char pairs
+        ("中文—说明", 6, "ellipsis", "中文—…", "中文—…"),
+        ("中文…说明", 6, "ellipsis", "中文……", "中文……"),
+        ("中文———说明", 6, "ellipsis", "中文—…", "中文—…"),
+        ("中文———说明", 7, "ellipsis", "中文——…", "中文——…"),
+        ("中文————说明", 6, "ellipsis", "中文—…", "中文—…"),
+        ("中文————说明", 7, "ellipsis", "中文——…", "中文——…"),
+        ("中文………说明", 6, "ellipsis", "中文……", "中文……"),
+        ("中文………说明", 7, "ellipsis", "中文………", "中文………"),
+        ("中文…………说明", 6, "ellipsis", "中文……", "中文……"),
+        ("中文———说明", 5, "crop", "中文—", "中文—"),
+        ("中文————说明", 5, "crop", "中文—", "中文—"),
+        ("中文………说明", 5, "crop", "中文…", "中文…"),
+        # Narrow widths 1 and 2
+        ("——说明", 1, "crop", "", " "),
+        ("……说明", 1, "crop", "", " "),
+        ("——说明", 1, "ellipsis", "…", "…"),
+        ("……说明", 1, "ellipsis", "…", "…"),
+        ("——说明", 2, "crop", "——", "——"),
+        ("……说明", 2, "crop", "……", "……"),
+        ("——说明", 2, "ellipsis", "…", "… "),
+        ("……说明", 2, "ellipsis", "…", "… "),
+        ("——", 1, "crop", "", " "),
+        ("……", 1, "crop", "", " "),
+        ("——", 1, "ellipsis", "…", "…"),
+        # Zero-width prefix, real space, and combining mark cases
+        ("\u200b——说明", 1, "crop", "\u200b", "\u200b "),
+        ("\u200b——说明", 2, "ellipsis", "\u200b…", "\u200b… "),
+        ("中 ——说明", 5, "ellipsis", "中 …", "中 … "),
+        ("a—\u0301—b", 2, "crop", "a—\u0301", "a—\u0301"),
+        ("a——\u0301b", 2, "crop", "a", "a "),
+        ("a——\u0301b", 3, "ellipsis", "a…", "a… "),
+        # Existing synthetic ghost space on split wide char remains untouched
+        ("中——说明", 2, "ellipsis", " …", " …"),
+        # Ignore overflow leaves text untouched
+        ("中文——说明", 6, "ignore", "中文——说明", "中文——说明"),
+    ]
+    for source, width, overflow, exp_unpadded, exp_padded in cases:
+        t_unpadded = Text(source)
+        t_unpadded.truncate(width, overflow=overflow, pad=False)
+        assert t_unpadded.plain == exp_unpadded, (source, width, overflow, False)
+        if overflow != "ignore":
+            assert cell_len(t_unpadded.plain) <= width
+
+        t_padded = Text(source)
+        t_padded.truncate(width, overflow=overflow, pad=True)
+        assert t_padded.plain == exp_padded, (source, width, overflow, True)
+        if overflow != "ignore":
+            assert cell_len(t_padded.plain) == width
+
+    # ZWJ-preceded dashes must not be stripped (no dangling trailing ZWJ, exact padded width)
+    for sample in ("😀\u200d——说明", "\u200d——说明", "a\u200d——b", "—\u200d——b"):
+        for width in range(1, cell_len(sample) + 1):
+            for overflow in ("crop", "ellipsis"):
+                overflow_mode: OverflowMethod = overflow
+                t_unpad = Text(sample)
+                t_unpad.truncate(width, overflow=overflow_mode, pad=False)
+                assert not t_unpad.plain.endswith("\u200d")
+                assert not t_unpad.plain.endswith("\u200d…")
+                t_pad = Text(sample)
+                t_pad.truncate(width, overflow=overflow_mode, pad=True)
+                assert cell_len(t_pad.plain) == width
+
+
+def test_truncate_cjk_pair_styled_spans_and_justify_padding() -> None:
+    """Trimmed CJK pairs clamp spans before padding and preserve left/center/right widths."""
+    spans = [Span(0, 6, "red"), Span(2, 4, "bold"), Span(4, 6, "blue")]
+
+    ell = Text("中文——说明", spans=list(spans))
+    ell.truncate(6, overflow="ellipsis", pad=True)
+    assert ell.plain == "中文… "
+    assert cell_len(ell.plain) == 6
+    assert ell.spans == [Span(0, 3, "red"), Span(2, 3, "bold")]
+
+    crop = Text("中文……说明", spans=list(spans))
+    crop.truncate(5, overflow="crop", pad=True)
+    assert crop.plain == "中文 "
+    assert cell_len(crop.plain) == 5
+    assert crop.spans == [Span(0, 2, "red")]
+
+    console = _make_console(width=20)
+    expected_justify: dict[
+        tuple[JustifyMethod, OverflowMethod, int], tuple[str, list[Span]]
+    ] = {
+        ("left", "ellipsis", 6): ("中文… ", [Span(0, 3, "red"), Span(2, 3, "bold")]),
+        ("center", "ellipsis", 6): ("中文… ", [Span(0, 3, "red"), Span(2, 3, "bold")]),
+        ("right", "ellipsis", 6): (" 中文…", [Span(1, 4, "red"), Span(3, 4, "bold")]),
+        ("left", "crop", 5): ("中文 ", [Span(0, 2, "red")]),
+        ("center", "crop", 5): ("中文 ", [Span(0, 2, "red")]),
+        ("right", "crop", 5): (" 中文", [Span(1, 3, "red")]),
+    }
+    for sample in ("中文——说明", "中文……说明"):
+        for (justify, overflow, width), (
+            exp_plain,
+            exp_spans,
+        ) in expected_justify.items():
+            fast_lines = Lines([Text(sample, spans=list(spans))])
+            fast_lines.justify(console, width, justify=justify, overflow=overflow)
+            slow_lines = Lines([_clone_as_slow_text(Text(sample, spans=list(spans)))])
+            slow_lines.justify(console, width, justify=justify, overflow=overflow)
+            assert fast_lines[0].plain == exp_plain
+            assert fast_lines[0].spans == exp_spans
+            assert cell_len(fast_lines[0].plain) == width
+            assert slow_lines[0].plain == fast_lines[0].plain
+            assert slow_lines[0].spans == fast_lines[0].spans
+
+    for sample in ("——说明", "……说明"):
+        for width, overflow in ((1, "crop"), (2, "ellipsis")):
+            overflow_mode: OverflowMethod = overflow
+            for justify in ("left", "center", "right"):
+                justify_mode: JustifyMethod = justify
+                fast_lines = Lines([Text(sample, spans=[Span(0, 4, "green")])])
+                fast_lines.justify(
+                    console, width, justify=justify_mode, overflow=overflow_mode
+                )
+                slow_lines = Lines(
+                    [_clone_as_slow_text(Text(sample, spans=[Span(0, 4, "green")]))]
+                )
+                slow_lines.justify(
+                    console, width, justify=justify_mode, overflow=overflow_mode
+                )
+                assert cell_len(fast_lines[0].plain) == width
+                assert fast_lines[0].plain == slow_lines[0].plain
+                assert fast_lines[0].spans == slow_lines[0].spans
+
+
+def test_table_and_console_render_lines_cjk_pair_truncation_parity() -> None:
+    """Table direct/template/slow paths and Console.render_lines match byte-for-byte."""
+    from rich.table import Column, _Cell
+
+    class _SlowTable(Table):
+        def _get_cells(
+            self, console: Console, column_index: int, column: Column
+        ) -> Iterable[_Cell]:
+            return super()._get_cells(console, column_index, column)
+
+    def _render_table(
+        rows: list[str],
+        *,
+        width: int,
+        justify: JustifyMethod,
+        overflow: OverflowMethod,
+        as_text: bool,
+        slow_subclass: bool = False,
+    ) -> list[str]:
+        table_cls = _SlowTable if slow_subclass else Table
+        table = table_cls(box=box.SQUARE, show_header=False)
+        table.add_column(width=width, justify=justify, overflow=overflow, no_wrap=True)
+        for row in rows:
+            table.add_row(Text(row) if as_text else row)
+        con = _make_console(width=40)
+        con.print(table)
+        return con.export_text(styles=False).splitlines()
+
+    sample_rows = [
+        "中文——说明",  # first row (non-template)
+        "中文……说明",  # middle row (template row fast path)
+        "中文——说明",  # middle row (template row fast path)
+        "中文……",  # exact fit untruncated (must differ from "中文……说明"!)
+        "中文———说明",  # 3-char run (not an exact pair)
+        "中文……说明",  # last row (non-template)
+    ]
+    for justify in ("left", "center", "right"):
+        justify_mode: JustifyMethod = justify
+        fast_out = _render_table(
+            sample_rows,
+            width=6,
+            justify=justify_mode,
+            overflow="ellipsis",
+            as_text=False,
+        )
+        slow_out = _render_table(
+            sample_rows,
+            width=6,
+            justify=justify_mode,
+            overflow="ellipsis",
+            as_text=True,
+        )
+        sub_out = _render_table(
+            sample_rows,
+            width=6,
+            justify=justify_mode,
+            overflow="ellipsis",
+            as_text=False,
+            slow_subclass=True,
+        )
+        assert fast_out == slow_out == sub_out
+        assert len({cell_len(line) for line in fast_out}) == 1
+        expected_trunc = "│  中文… │" if justify_mode == "right" else "│ 中文…  │"
+        assert fast_out[1] == expected_trunc
+        assert fast_out[2] == expected_trunc
+        assert fast_out[3] == expected_trunc
+        assert fast_out[4] == "│ 中文…… │"
+        assert fast_out[5] == "│ 中文—… │"
+        assert fast_out[6] == expected_trunc
+
+        crop_fast = _render_table(
+            ["中文——说明", "中文……说明", "中文——说明"],
+            width=5,
+            justify=justify_mode,
+            overflow="crop",
+            as_text=False,
+        )
+        crop_slow = _render_table(
+            ["中文——说明", "中文……说明", "中文——说明"],
+            width=5,
+            justify=justify_mode,
+            overflow="crop",
+            as_text=True,
+        )
+        assert crop_fast == crop_slow
+        exp_crop = "│  中文 │" if justify_mode == "right" else "│ 中文  │"
+        assert crop_fast[1:4] == [exp_crop, exp_crop, exp_crop]
+
+    # Narrow Table cells (width=1, 2) for leading pairs
+    narrow_specs: tuple[tuple[int, OverflowMethod], ...] = (
+        (1, "crop"),
+        (1, "ellipsis"),
+        (2, "crop"),
+        (2, "ellipsis"),
+    )
+    table_justifies: tuple[JustifyMethod, ...] = ("left", "center", "right")
+    for width, overflow_mode in narrow_specs:
+        for justify_mode in table_justifies:
+            rows = ["——说明", "……说明", "——"]
+            fast_out = _render_table(
+                rows,
+                width=width,
+                justify=justify_mode,
+                overflow=overflow_mode,
+                as_text=False,
+            )
+            slow_out = _render_table(
+                rows,
+                width=width,
+                justify=justify_mode,
+                overflow=overflow_mode,
+                as_text=True,
+            )
+            assert fast_out == slow_out
+            assert len({cell_len(line) for line in fast_out}) == 1
+
+    # Console.render_lines exact segment-for-segment parity (plain str vs Text)
+    con = _make_console(width=20)
+    cell_style = Style(color="cyan")
+    samples = (
+        "中文——说明",
+        "中文……说明",
+        "中文———说明",
+        "——",
+        "……",
+        "——\n……",
+        "中文——说明\n中文……说明",
+        "\u200d👩——b",
+    )
+    all_justifies: tuple[JustifyMethod, ...] = (
+        "default",
+        "left",
+        "center",
+        "right",
+        "full",
+    )
+    all_overflows: tuple[OverflowMethod, ...] = ("ellipsis", "crop", "fold")
+    for sample in samples:
+        for width in (1, 2, 3, 5, 6, 7):
+            for j_mode in all_justifies:
+                for o_mode in all_overflows:
+                    for no_wrap in (True, False):
+                        opts = con.options.update(
+                            width=width,
+                            justify=j_mode,
+                            overflow=o_mode,
+                            no_wrap=no_wrap,
+                        )
+                        for pad in (True, False):
+                            for new_lines in (False, True):
+                                str_lines = con.render_lines(
+                                    sample,
+                                    opts,
+                                    style=cell_style,
+                                    pad=pad,
+                                    new_lines=new_lines,
+                                )
+                                txt_lines = con.render_lines(
+                                    Text(sample),
+                                    opts,
+                                    style=cell_style,
+                                    pad=pad,
+                                    new_lines=new_lines,
+                                )
+                                assert str_lines == txt_lines, (
+                                    sample,
+                                    width,
+                                    j_mode,
+                                    o_mode,
+                                    no_wrap,
+                                    pad,
+                                    new_lines,
+                                )
+
+
+def test_rule_reuses_shared_is_split_cjk_pair_and_preserves_zwj_dash() -> None:
+    """Rule title truncation delegates to rich.cells._is_split_cjk_pair including ZWJ guard."""
+    from rich.rule import Rule, _truncate_title
+
+    assert rich_cells._is_split_cjk_pair("中文——说明", "中文—") is True
+    assert rich_cells._is_split_cjk_pair("😀\u200d——说明", "😀\u200d—") is False
+
+    con = _make_console(width=10)
+    con.print(Rule("中文——说明"))
+    assert con.export_text(styles=False).splitlines() == ["─ 中文… ──"]
+
+    for width in range(4, 14):
+        con_zwj = _make_console(width=width)
+        con_zwj.print(Rule("😀\u200d——东京"))
+        line = con_zwj.export_text(styles=False).splitlines()[0]
+        assert cell_len(line) == width
+        assert "\u200d…" not in line
+
+        con_lead = _make_console(width=width)
+        con_lead.print(Rule("\u200d——东京", align="left"))
+        lead_line = con_lead.export_text(styles=False).splitlines()[0]
+        assert cell_len(lead_line) == width
+        assert "\u200d…" not in lead_line
+
+    zwj_title = Text("\u200d——东京")
+    _truncate_title(zwj_title, 2)
+    assert zwj_title.plain == "\u200d—…"
+    assert cell_len(zwj_title.plain) == 2
+
+
+@pytest.mark.parametrize("unicode_version", UNICODE_VERSIONS)
+def test_cjk_pair_truncation_all_21_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """CJK pair truncation stays consistent across all 21 Unicode versions (4.1.0..17.0.0)."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    con = _make_console(width=20)
+
+    for sample in ("中文——说明", "中文……说明"):
+        t_ell = Text(sample)
+        t_ell.truncate(6, overflow="ellipsis", pad=True)
+        assert t_ell.plain == "中文… "
+        t_crop = Text(sample)
+        t_crop.truncate(5, overflow="crop", pad=True)
+        assert t_crop.plain == "中文 "
+
+    samples = (
+        "中文——说明",
+        "中文……说明",
+        "中文———说明",
+        "中文————说明",
+        "中文………说明",
+        "😀\u200d——说明",
+        "\u200d👩——说明",
+        "——说明",
+    )
+    for sample in samples:
+        for width in (1, 2, 5, 6, 7):
+            for overflow in ("ellipsis", "crop"):
+                o_mode: OverflowMethod = overflow
+                src = Text(sample)
+                fast_wrapped, _ = src._wrap_resolved(
+                    con, width, overflow=o_mode, no_wrap=True
+                )
+                slow_wrapped = _clone_as_slow_text(src).wrap(
+                    con, width, overflow=o_mode, no_wrap=True
+                )
+                assert [ln.plain for ln in fast_wrapped] == [
+                    ln.plain for ln in slow_wrapped
+                ]
+                for justify in ("left", "center", "right"):
+                    j_mode: JustifyMethod = justify
+                    opts = con.options.update(
+                        width=width, justify=j_mode, overflow=o_mode, no_wrap=True
+                    )
+                    assert con.render_lines(sample, opts) == con.render_lines(
+                        Text(sample), opts
+                    )
+
+
+def test_rule_dash_and_ellipsis_fill_preserved_without_unstyled_space() -> None:
+    """Rule preserves em-dash/ellipsis fill characters and styling instead of trimming synthetic pairs."""
+    from rich.rule import Rule
+
+    rule_style = Style(color="red")
+
+    def _render_rule(rule: Rule, width: int) -> tuple[str, list[Segment]]:
+        con = _make_console(width=width)
+        segments = [seg for seg in con.render(rule) if seg.text != "\n"]
+        return "".join(seg.text for seg in segments), segments
+
+    for ch in ("—", "…"):
+        # Exact-fit centered width=9 (right_length=1 -> repeated fill synthesizes pair)
+        plain, segments = _render_rule(Rule("Title", characters=ch, style="red"), 9)
+        assert plain == f"{ch} Title {ch}"
+        assert segments[-1] == Segment(f" {ch}", rule_style)
+
+        # Overflowing centered width=16 (truncate_width=12, right_length=1)
+        plain, segments = _render_rule(
+            Rule("A very long rule title", characters=ch, style="red"), 16
+        )
+        assert plain == f"{ch} A very long… {ch}"
+        assert cell_len(plain) == 16
+        assert segments[-1] == Segment(f" {ch}", rule_style)
+
+        # Exact-fit align="left" (right_length=1)
+        plain, segments = _render_rule(
+            Rule("Title", characters=ch, align="left", style="red"), 7
+        )
+        assert plain == f"Title {ch}"
+        assert segments[-1] == Segment(ch, rule_style)
+
+        # Overflowing align="left" (truncate_width=8, right_length=1)
+        plain, segments = _render_rule(
+            Rule("A very long rule title", characters=ch, align="left", style="red"), 10
+        )
+        assert plain == f"A very … {ch}"
+        assert cell_len(plain) == 10
+        assert segments[-1] == Segment(ch, rule_style)
+
+        # Title-less width=1 and non-positive _rule_line widths
+        bare_rule = Rule(characters=ch, style="red")
+        plain, segments = _render_rule(bare_rule, 1)
+        assert plain == ch
+        assert segments == [Segment(ch, rule_style)]
+        assert bare_rule._rule_line(1, 0, ch).plain == ""
+        assert bare_rule._rule_line(1, -1, ch).plain == ""
+
+    # Paired characters="——" at width=6 (centered, left, title-less) and width=1
+    plain, segments = _render_rule(Rule("AB", characters="——", style="red"), 6)
+    assert plain == "— AB —"
+    assert segments[-1] == Segment(" —", rule_style)
+
+    plain, segments = _render_rule(
+        Rule("ABCD", characters="——", align="left", style="red"), 6
+    )
+    assert plain == "ABCD —"
+    assert segments[-1] == Segment("—", rule_style)
+
+    plain, segments = _render_rule(Rule(characters="——", style="red"), 6)
+    assert plain == "——————"
+    assert segments == [Segment("——————", rule_style)]
+
+    plain, segments = _render_rule(Rule(characters="——", style="red"), 1)
+    assert plain == "—"
+    assert segments == [Segment("—", rule_style)]
+
+    # Multi-char characters="·——" at width=8 (width % 3 == 2) and aligned right_length=8
+    plain, segments = _render_rule(Rule(characters="·——", style="red"), 8)
+    assert plain == "·——·——·—"
+    assert segments == [Segment("·——·——·—", rule_style)]
+
+    plain, segments = _render_rule(
+        Rule("A", characters="·——", align="left", style="red"), 10
+    )
+    assert plain == "A ·——·——·—"
+    assert segments[-1] == Segment("·——·——·—", rule_style)
+
+    plain, segments = _render_rule(
+        Rule("A", characters="·——", align="center", style="red"), 19
+    )
+    assert plain == "·——·——·— A ·——·——·—"
+    assert segments[-1] == Segment(" ·——·——·—", rule_style)
+
+    # Control codes in characters remain stripped before cropping
+    plain, segments = _render_rule(Rule("Title", characters="\r—", style="red"), 9)
+    assert plain == "— Title —"
+    assert segments[-1] == Segment(" —", rule_style)

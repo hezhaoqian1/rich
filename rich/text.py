@@ -12,6 +12,7 @@ from ._unicode_data import _resolve_version as _resolve_unicode_version
 from ._wrap import divide_line
 from .align import AlignMethod
 from .cells import (
+    _is_split_cjk_pair,
     cell_len,
     get_character_cell_size,
     set_cell_size,
@@ -496,11 +497,11 @@ def _crop_str(
     """Crop ``text`` to ``width`` cells, appending an ellipsis when requested."""
     if unicode_version is None:
         return f"{text[: width - 1]}…" if is_ellipsis else text[:width]
-    return (
-        f"{set_cell_size(text, width - 1, unicode_version)}…"
-        if is_ellipsis
-        else set_cell_size(text, width, unicode_version)
-    )
+    target = width - 1 if is_ellipsis else width
+    prefix = set_cell_size(text, target, unicode_version)
+    if _is_split_cjk_pair(text, prefix):
+        prefix = prefix[:-1]
+    return f"{prefix}…" if is_ellipsis else prefix
 
 
 def _make_divided_lines(
@@ -1692,7 +1693,16 @@ class Text(JupyterMixin):
                 resolved_version = _resolve_unicode_version("auto")
             length = cell_len(plain, resolved_version)
             if length > max_width:
-                self.plain = _crop_str(plain, max_width, is_ellipsis, resolved_version)
+                target = max_width - 1 if is_ellipsis else max_width
+                prefix = set_cell_size(plain, target, resolved_version)
+                trimmed = _is_split_cjk_pair(plain, prefix)
+                if trimmed:
+                    prefix = prefix[:-1]
+                self.plain = f"{prefix}…" if is_ellipsis else prefix
+                if pad and trimmed:
+                    padded = f"{self.plain} "
+                    self._text = [padded]
+                    self._length = len(padded)
                 return resolved_version
         if pad and length < max_width:
             padded = f"{plain}{' ' * (max_width - length)}"

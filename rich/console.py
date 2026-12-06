@@ -37,7 +37,13 @@ from ._pick import pick_bool
 from ._unicode_data import _resolve_version as _resolve_unicode_version
 from ._wrap import divide_line
 from .align import Align, AlignMethod
-from .cells import cell_len, get_character_cell_size, set_cell_size, split_graphemes
+from .cells import (
+    _is_split_cjk_pair,
+    cell_len,
+    get_character_cell_size,
+    set_cell_size,
+    split_graphemes,
+)
 from .color import ColorSystem, blend_rgb
 from .control import Control
 from .emoji import EmojiVariant
@@ -218,8 +224,15 @@ def _wrap_plain_str_lines(
                     if chunk_version is None
                     else _set_cell_size(chunk, target, chunk_version)
                 )
-                append_pair((f"{head}…" if ellipsis else head, width))
-                continue
+                trimmed = chunk_version is not None and _is_split_cjk_pair(chunk, head)
+                if trimmed:
+                    head = head[:-1]
+                out = f"{head}…" if ellipsis else head
+                if not trimmed:
+                    append_pair((out, width))
+                    continue
+                chunk = out
+                c_width = width - 1
             excess = width - c_width
             if center_or_right:
                 if excess <= 0:

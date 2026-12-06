@@ -1,5 +1,11 @@
 from .align import AlignMethod
-from .cells import _is_single_cell_widths, cell_len, set_cell_size, split_graphemes
+from .cells import (
+    _is_single_cell_widths,
+    _is_split_cjk_pair,
+    cell_len,
+    set_cell_size,
+    split_graphemes,
+)
 from .console import Console, ConsoleOptions, RenderResult
 from .jupyter import JupyterMixin
 from .measure import Measurement
@@ -45,14 +51,7 @@ def _truncate_title(title_text: Text, max_width: int) -> None:
     prefix = set_cell_size(plain, max_width - 1)
     if prefix.endswith(" ") and not plain.startswith(prefix):
         prefix = prefix[:-1]
-    elif (
-        prefix
-        and prefix[-1] in ("—", "…")
-        and len(prefix) < len(plain)
-        and plain[len(prefix)] == prefix[-1]
-        and (len(prefix) < 2 or prefix[-2] != prefix[-1])
-        and (len(prefix) + 1 >= len(plain) or plain[len(prefix) + 1] != prefix[-1])
-    ):
+    elif _is_split_cjk_pair(plain, prefix):
         prefix = prefix[:-1]
     title_text.plain = f"{prefix}…"
 
@@ -141,7 +140,7 @@ class Rule(JupyterMixin):
             left_plain = _left_rule_chars(characters, chars_len, side_width - 1)
             right_length = width - cell_len(left_plain) - cell_len(title_text.plain) - 2
             right = Text(characters * (right_length // chars_len + 1))
-            right.truncate(right_length)
+            right.plain = set_cell_size(right.plain, right_length)
             rule_text.append(left_plain + " ", self.style)
             rule_text.append(title_text)
             rule_text.append(" " + right.plain, self.style)
@@ -151,7 +150,7 @@ class Rule(JupyterMixin):
             rule_text.append(" ")
             right_length = width - rule_text.cell_len
             right = Text(characters * (right_length // chars_len + 1))
-            right.truncate(right_length)
+            right.plain = set_cell_size(right.plain, right_length)
             rule_text.append(right.plain, self.style)
         elif self.align == "right":
             _truncate_title(title_text, truncate_width)
@@ -174,7 +173,6 @@ class Rule(JupyterMixin):
             no_wrap=True,
             end=self.end,
         )
-        rule_text.truncate(width)
         rule_text.plain = set_cell_size(rule_text.plain, width)
         return rule_text
 

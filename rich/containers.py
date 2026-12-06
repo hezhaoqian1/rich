@@ -12,7 +12,13 @@ if TYPE_CHECKING:
     from .text import Span, Text
 
 from ._unicode_data import _resolve_version as _resolve_unicode_version
-from .cells import cell_len, get_character_cell_size, set_cell_size, split_graphemes
+from .cells import (
+    _is_split_cjk_pair,
+    cell_len,
+    get_character_cell_size,
+    set_cell_size,
+    split_graphemes,
+)
 from .measure import Measurement
 
 T = TypeVar("T")
@@ -182,8 +188,14 @@ class Lines:
                         if version is None
                         else set_cell_size(plain, target, version)
                     )
+                    trimmed = version is not None and _is_split_cjk_pair(plain, cropped)
+                    if trimmed:
+                        cropped = cropped[:-1]
                     line.plain = f"{cropped}…" if _overflow == "ellipsis" else cropped
-                    continue
+                    if not trimmed:
+                        continue
+                    plain = line.plain
+                    length = width - 1
                 excess = width - length
                 if excess > 0:
                     if not is_center:
