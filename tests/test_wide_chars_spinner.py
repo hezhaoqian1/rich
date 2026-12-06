@@ -157,7 +157,7 @@ def test_measure_does_not_mutate_spinner_state_or_consume_pending_speed() -> Non
     assert fresh.start_time is None
     assert fresh.speed == 1.0
     assert fresh.frame_no_offset == 0.0
-    assert fresh._update_speed == 0.0
+    assert fresh._update_speed is None
 
     console.print(Panel.fit(fresh))
     lines = buf.getvalue().splitlines()
@@ -190,7 +190,7 @@ def test_measure_does_not_mutate_spinner_state_or_consume_pending_speed() -> Non
     assert running.start_time == 1.2
     assert running.speed == 2.0
     assert running.frame_no_offset == pytest.approx(2.5)
-    assert running._update_speed == 0.0
+    assert running._update_speed is None
 
     # Next render advances at speed=2.0 (+40ms -> +1.0 frame -> frame_no=3.5 -> frame 3 "⠸").
     rendered_next = running.render(1.24)
@@ -545,3 +545,235 @@ def test_weather_spinner_status_line_count_stable_at_width_22(
         assert set(line_counts) == {
             expected_lines
         }, f"width={console_width}: unstable line counts {line_counts}"
+
+
+def test_status_update_falsy_values_match_spinner_recreation() -> None:
+    """Status.update(status='', spinner_style='', speed=0.0) clears text/style and freezes frame."""
+    current_time = 0.0
+    buf_inplace = io.StringIO()
+    console_inplace = Console(
+        file=buf_inplace,
+        width=40,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+        get_time=lambda: current_time,
+    )
+    buf_recreate = io.StringIO()
+    console_recreate = Console(
+        file=buf_recreate,
+        width=40,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+        get_time=lambda: current_time,
+    )
+
+    status_inplace = Status(
+        "加载中…🚀", console=console_inplace, spinner_style="red", speed=1.0
+    )
+    status_recreate = Status(
+        "加载中…🚀", console=console_recreate, spinner_style="red", speed=1.0
+    )
+    prev_spinner = status_inplace.renderable
+
+    console_inplace.print(status_inplace)
+    assert buf_inplace.getvalue() == "\x1b[31m⠋\x1b[0m 加载中…🚀\n"
+    assert Measurement.get(
+        console_inplace, console_inplace.options, status_inplace.renderable
+    ) == Measurement(9, 11)
+
+    status_inplace.update(status="", spinner_style="", speed=0.0)
+    status_recreate.update(status="", spinner="dots", spinner_style="", speed=0.0)
+
+    assert status_inplace.renderable is prev_spinner
+    assert status_inplace.status == status_recreate.status == ""
+    assert status_inplace.spinner_style == status_recreate.spinner_style == ""
+    assert status_inplace.speed == status_recreate.speed == 0.0
+    assert Measurement.get(
+        console_inplace, console_inplace.options, status_inplace.renderable
+    ) == Measurement(1, 1)
+
+    for t in (0.0, 0.24, 1.60):
+        current_time = t
+        buf_inplace.seek(0)
+        buf_inplace.truncate(0)
+        buf_recreate.seek(0)
+        buf_recreate.truncate(0)
+        console_inplace.print(status_inplace)
+        console_recreate.print(status_recreate)
+        assert buf_inplace.getvalue() == "⠋\n"
+        assert buf_inplace.getvalue() == buf_recreate.getvalue()
+
+    status_inplace.update(status="完成✅")
+    buf_inplace.seek(0)
+    buf_inplace.truncate(0)
+    console_inplace.print(status_inplace)
+    assert buf_inplace.getvalue() == "⠋ 完成✅\n"
+    assert Measurement.get(
+        console_inplace, console_inplace.options, status_inplace.renderable
+    ) == Measurement(6, 8)
+
+
+def test_status_update_speed_only_preserves_text_and_style_and_resumes_smoothly() -> (
+    None
+):
+    """Status.update(speed=...) freezes and resumes smoothly without clearing text or style."""
+    current_time = 0.0
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=40,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+        get_time=lambda: current_time,
+    )
+    status = Status("加载中…🚀", console=console, spinner_style="red", speed=1.0)
+
+    def _render_at(t: float) -> str:
+        nonlocal current_time
+        current_time = t
+        buf.seek(0)
+        buf.truncate(0)
+        console.print(status)
+        return buf.getvalue()
+
+    assert _render_at(0.0) == "\x1b[31m⠋\x1b[0m 加载中…🚀\n"
+
+    # Freeze after 2 frames (+160ms at speed=1.0 -> frame 2 '⠹').
+    status.update(speed=0.0)
+    assert _render_at(0.16) == "\x1b[31m⠹\x1b[0m 加载中…🚀\n"
+    assert status.renderable.speed == 0.0
+    assert status.renderable.frame_no_offset == pytest.approx(2.0)
+    assert status.renderable._update_speed is None
+
+    # Remains frozen across large time advance.
+    assert _render_at(1.60) == "\x1b[31m⠹\x1b[0m 加载中…🚀\n"
+
+    # Resume at 2x speed without clearing Chinese/emoji text or red style.
+    # At 2x (40ms/frame): +30ms stays frame 2 ('⠹'), +50ms reaches frame 3 ('⠸').
+    status.update(speed=2.0)
+    assert _render_at(1.60) == "\x1b[31m⠹\x1b[0m 加载中…🚀\n"
+    assert status.renderable.speed == 2.0
+    assert _render_at(1.63) == "\x1b[31m⠹\x1b[0m 加载中…🚀\n"
+    assert _render_at(1.65) == "\x1b[31m⠸\x1b[0m 加载中…🚀\n"
+
+    # Updating text only must not set a spurious pending speed update or clobber one.
+    status.update(status="完成✅")
+    assert status.renderable._update_speed is None
+    status.update(speed=3.0)
+    status.update(status="加载中…🚀")
+    assert status.renderable._update_speed == 3.0
+
+
+def test_status_and_spinner_update_empty_text_object_and_null_style() -> None:
+    """Text('') and Style.null() clear existing text and style on both Status and Spinner."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=40,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    status = Status("加载中…🚀", console=console, spinner_style="red", speed=1.0)
+    empty_text = Text("")
+    null_style = Style.null()
+    status.update(status=empty_text, spinner_style=null_style)
+    assert status.status is empty_text
+    assert status.renderable.text is empty_text
+    assert status.spinner_style == null_style
+    assert status.renderable.style == null_style
+    console.print(status)
+    assert buf.getvalue() == "⠋\n"
+
+    spinner = Spinner("dots", text="加载中…🚀", style="red", speed=1.0)
+    spinner.update(text=empty_text, style=null_style)
+    assert spinner.text is empty_text
+    assert spinner.style == null_style
+    buf.seek(0)
+    buf.truncate(0)
+    console.print(spinner)
+    assert buf.getvalue() == "⠋\n"
+
+
+def test_spinner_update_omitted_text_keeps_cjk_and_falsy_updates_work() -> None:
+    """Spinner.update preserves text when omitted and honors text='', style='', speed=0.0."""
+    current_time = 0.0
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=40,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+        get_time=lambda: current_time,
+    )
+    spinner = Spinner("dots", text="加载中…🚀", style="red", speed=1.0)
+
+    def _render_at(t: float) -> str:
+        nonlocal current_time
+        current_time = t
+        buf.seek(0)
+        buf.truncate(0)
+        console.print(spinner)
+        return buf.getvalue()
+
+    # Omitting text keeps existing Chinese/emoji text intact.
+    spinner.update(style="blue")
+    assert _render_at(0.0) == "\x1b[34m⠋\x1b[0m 加载中…🚀\n"
+
+    # Explicit None arguments are no-ops.
+    spinner.update(text=None, style=None, speed=None)
+    assert _render_at(0.0) == "\x1b[34m⠋\x1b[0m 加载中…🚀\n"
+    assert spinner._update_speed is None
+
+    # Explicit empty string clears text cleanly with no trailing space.
+    spinner.update(text="")
+    assert _render_at(0.0) == "\x1b[34m⠋\x1b[0m\n"
+
+    # Explicit empty style clears blue styling.
+    spinner.update(style="")
+    assert _render_at(0.0) == "⠋\n"
+
+    # Overwriting pending speed=2.0 with speed=0.0 before render honors 0.0; measure leaves it pending.
+    spinner.update(speed=2.0)
+    spinner.update(speed=0.0)
+    assert spinner._update_speed == 0.0
+    assert Measurement.get(console, console.options, spinner) == Measurement(1, 1)
+    assert spinner._update_speed == 0.0
+
+    # Render at +240ms (+3 frames at old speed=1.0 -> frame 3 '⠸'), then freeze across time advances.
+    assert _render_at(0.24) == "⠸\n"
+    assert spinner.speed == 0.0
+    assert spinner._update_speed is None
+    assert _render_at(2.00) == "⠸\n"
+    assert _render_at(10.00) == "⠸\n"
+
+    # Resume at speed=1.0 cleanly with no frame jump or division by zero (80ms/frame).
+    spinner.update(speed=1.0)
+    assert _render_at(10.00) == "⠸\n"
+    assert spinner.speed == 1.0
+    assert _render_at(10.07) == "⠸\n"
+    assert _render_at(10.09) == "⠼\n"
+
+    # Fresh spinner initialized with speed=0.0 or frozen before first render stays on frame 0.
+    init_frozen = Spinner("dots", text="", style="", speed=0.0)
+    for t in (5.0, 15.0):
+        rendered = init_frozen.render(t)
+        assert isinstance(rendered, Text)
+        assert rendered.plain == "⠋"
+
+    pre_frozen = Spinner("dots", speed=1.0)
+    pre_frozen.update(speed=0.0)
+    for t in (5.0, 15.0):
+        rendered = pre_frozen.render(t)
+        assert isinstance(rendered, Text)
+        assert rendered.plain == "⠋"

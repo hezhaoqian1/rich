@@ -46,7 +46,7 @@ class Spinner:
         self.style = style
         self.speed = speed
         self.frame_no_offset: float = 0.0
-        self._update_speed = 0.0
+        self._update_speed: float | None = None
 
     def __rich_console__(
         self, console: "Console", options: "ConsoleOptions"
@@ -93,33 +93,33 @@ class Spinner:
         ) + self.frame_no_offset
         frame_text = self.frames[int(frame_no) % len(self.frames)]
 
-        if self._update_speed:
+        if self._update_speed is not None:
             self.frame_no_offset = frame_no
             self.start_time = time
             self.speed = self._update_speed
-            self._update_speed = 0.0
+            self._update_speed = None
 
         return self._compose_frame(frame_text)
 
     def update(
         self,
         *,
-        text: "RenderableType" = "",
+        text: "RenderableType | None" = None,
         style: "StyleType | None" = None,
         speed: float | None = None,
     ) -> None:
         """Updates attributes of a spinner after it has been started.
 
         Args:
-            text (RenderableType, optional): A renderable to display at the right of the spinner (str or Text typically). Defaults to "".
-            style (StyleType, optional): Style for spinner animation. Defaults to None.
-            speed (float, optional): Speed factor for animation. Defaults to None.
+            text (RenderableType | None, optional): A renderable to display at the right of the spinner (str or Text typically), or None for no change. Defaults to None.
+            style (StyleType | None, optional): Style for spinner animation, or None for no change. Defaults to None.
+            speed (float | None, optional): Speed factor for animation, or None for no change. Defaults to None.
         """
-        if text:
+        if text is not None:
             self.text = Text.from_markup(text) if isinstance(text, str) else text
-        if style:
+        if style is not None:
             self.style = style
-        if speed:
+        if speed is not None:
             self._update_speed = speed
 
 
