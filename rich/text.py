@@ -1,3 +1,4 @@
+import copy
 import re
 from bisect import bisect_left, bisect_right
 from functools import lru_cache, reduce
@@ -253,6 +254,24 @@ def _resolve_style(
     return console.get_style(style, default=_NULL_STYLE)
 
 
+def _resolve_linked_style(
+    console: "Console",
+    style: StyleType,
+    theme_get: Callable[[str], Style | None] | None,
+) -> Style | None:
+    """Return a fresh copy if ``style`` resolves to a linked Style, else ``None``."""
+    if not style:
+        return None
+    if isinstance(style, Style):
+        return style.copy() if style._link else None
+    resolved = theme_get(style) if theme_get is not None else None
+    if resolved is None:
+        if theme_get is not None and "link" not in style.lower():
+            return None
+        resolved = _resolve_style(console, style, theme_get)
+    return resolved.copy() if resolved._link else None
+
+
 def _resolve_joined_base_style(
     console: "Console",
     style: StyleType,
@@ -279,6 +298,7 @@ def _render_spans(
     *,
     is_disjoint: bool | None = None,
     theme_get: Callable[[str], Style | None] | None = None,
+    preserve_link_ids: bool = False,
 ) -> list[Segment]:
     """Render non-empty spans over ``text`` with ``base_style``."""
     _Segment = Segment
@@ -311,7 +331,9 @@ def _render_spans(
                 seg_style = span_style
             elif base_has_link or span_style._link:
                 seg_style = base_style + span_style
-                if base_has_link and not span_style._link:
+                if span_style._link and preserve_link_ids:
+                    seg_style._link_id = span_style._link_id
+                elif base_has_link and not span_style._link:
                     seg_style._link_id = base_style._link_id
             else:
                 if combined_cache is None:
@@ -369,11 +391,14 @@ def _render_spans(
             if current_style._link:
                 for sid in reversed(key):
                     if style_map[sid]._link:
-                        link_id = span_link_ids.get(sid)
-                        if link_id is None:
-                            span_link_ids[sid] = current_style._link_id
+                        if preserve_link_ids:
+                            current_style._link_id = style_map[sid]._link_id
                         else:
-                            current_style._link_id = link_id
+                            link_id = span_link_ids.get(sid)
+                            if link_id is None:
+                                span_link_ids[sid] = current_style._link_id
+                            else:
+                                current_style._link_id = link_id
                         break
             id_style_cache[key] = current_style
             return current_style
@@ -423,6 +448,7 @@ def _render_line_segments(
     *,
     is_disjoint: bool | None = None,
     theme_get: Callable[[str], Style | None] | None = None,
+    preserve_link_ids: bool = False,
 ) -> list[Segment]:
     """Render a single line with joined-base style semantics."""
     if not spans:
@@ -444,6 +470,7 @@ def _render_line_segments(
         end,
         is_disjoint=is_disjoint,
         theme_get=theme_get,
+        preserve_link_ids=preserve_link_ids,
     )
 
 
@@ -973,10 +1000,17 @@ class Text(JupyterMixin):
         if offset < 0:
             offset = len(self) + offset
         get_style = console.get_style
-        style = get_style(self.style).copy()
+        base = get_style(self.style)
+        style = base.copy()
+        if base._link:
+            style._link_id = base._link_id
         for start, end, span_style in self._spans:
             if end > offset >= start:
-                style += get_style(span_style, default="")
+                resolved = get_style(span_style, default="")
+                prev_id = style._link_id
+                style += resolved
+                if style._link:
+                    style._link_id = resolved._link_id if resolved._link else prev_id
         return style
 
     def extend_style(self, spaces: int) -> None:
@@ -1231,8 +1265,35 @@ class Text(JupyterMixin):
     ) -> Iterable[Segment]:
         tab_size: int = console.tab_size if self.tab_size is None else self.tab_size
         is_exact_text = type(self) is Text
+        theme_get = _get_console_theme_get(console)
+        target = self
+        preserve_link_ids = False
+        if self._spans or self.style:
+            new_style = _resolve_linked_style(console, self.style, theme_get)
+            raw_spans = self._spans
+            new_spans: list[Span] | None = None
+            for idx, span in enumerate(raw_spans):
+                linked = _resolve_linked_style(console, span.style, theme_get)
+                if linked is not None:
+                    if new_spans is None:
+                        new_spans = raw_spans[:idx]
+                    new_spans.append(Span(span.start, span.end, linked))
+                elif new_spans is not None:
+                    new_spans.append(span)
+            if new_style is not None or new_spans is not None:
+                if is_exact_text:
+                    target = Text.__new__(Text)
+                    target.justify, target.overflow = self.justify, self.overflow
+                    target.no_wrap, target.end = self.no_wrap, self.end
+                    target.tab_size, target._length = self.tab_size, self._length
+                else:
+                    target = copy.copy(self)
+                target._text = [self.plain]
+                target.style = self.style if new_style is None else new_style
+                target._spans = raw_spans[:] if new_spans is None else new_spans
+                preserve_link_ids = True
         if is_exact_text:
-            lines, _ = self._wrap_resolved(
+            lines, _ = target._wrap_resolved(
                 console,
                 options.max_width,
                 justify=justify,
@@ -1249,7 +1310,8 @@ class Text(JupyterMixin):
                         line.style,
                         line._spans,
                         self.end,
-                        theme_get=_get_console_theme_get(console),
+                        theme_get=theme_get,
+                        preserve_link_ids=preserve_link_ids,
                     )
                 )
             if not self._spans and not self.style and justify != "full":
@@ -1260,7 +1322,7 @@ class Text(JupyterMixin):
                     else (Segment(joined),)
                 )
         else:
-            lines = self.wrap(
+            lines = target.wrap(
                 console,
                 options.max_width,
                 justify=justify,
@@ -1269,6 +1331,18 @@ class Text(JupyterMixin):
                 no_wrap=no_wrap,
             )
         all_lines = Text("\n").join(lines)
+        if preserve_link_ids and all_lines._spans:
+            return iter(
+                _render_spans(
+                    console,
+                    all_lines.plain,
+                    all_lines._spans,
+                    _resolve_style(console, all_lines.style, theme_get),
+                    self.end,
+                    theme_get=theme_get,
+                    preserve_link_ids=True,
+                )
+            )
         return all_lines.render(console, end=self.end)
 
     def _render_lines_fast(
@@ -1369,7 +1443,9 @@ class Text(JupyterMixin):
                         "",
                         theme_get=theme_get,
                     )
-                    if (outer_style is not None or line_count > 1) and any(
+                    if (
+                        outer_style is not None or line_count > 1 or "\t" in self.plain
+                    ) and any(
                         seg.style is not None and seg.style._link for seg in line_segs
                     ):
                         return None

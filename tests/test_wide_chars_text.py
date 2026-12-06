@@ -30,6 +30,7 @@ from rich.panel import Panel
 from rich.pretty import Pretty
 from rich.segment import Segment
 from rich.style import Style, StyleType
+from rich.styled import Styled
 from rich.table import Table
 from rich.text import Span, Text, _compile_named_groups
 from rich.theme import Theme
@@ -5378,3 +5379,473 @@ def test_wrap_resolved_direct_fast_path_skips_split_divide_and_folded_cell_len(
     assert Text("中")._wrap_resolved(console, 2)[1] is None
     assert Text("中")._wrap_resolved(console, 2, no_wrap=True)[1] is None
     assert Text("中文")._wrap_resolved(console, 2, overflow="ignore")[1] is None
+
+
+_ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _capture_osc8_matches(
+    renderable: Text | Table | Panel | Styled | str,
+    *,
+    width: int,
+    style: StyleType | None = None,
+    theme: Theme | None = None,
+    justify: JustifyMethod | None = None,
+) -> list[tuple[str, str, str]]:
+    buf = io.StringIO()
+    con = Console(
+        file=buf,
+        width=width,
+        height=40,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        theme=theme,
+        _environ={},
+    )
+    con.print(renderable, style=style, justify=justify, end="")
+    return [
+        (link_id, url, _ANSI_SGR_RE.sub("", body))
+        for link_id, url, body in _OSC8_LINK_RE.findall(buf.getvalue())
+    ]
+
+
+def test_osc8_crossline_single_link_preserves_link_id_across_containers() -> None:
+    """A single wrapped/multiline/tabbed CJK link keeps one OSC-8 _link_id across containers."""
+    url = "https://example.com"
+    plain_long = "很长的中文文档超链接在窄表格里折行"
+    long_markup = f"[link={url}]{plain_long}[/link]"
+    long_text = Text.from_markup(long_markup)
+
+    def _make_table(cell: Text | str, *, header: Text | str = "标题") -> Table:
+        tbl = Table(header_style="bold", row_styles=["on grey15", "on black"])
+        tbl.add_column(header, style="cyan")
+        tbl.add_row(cell)
+        return tbl
+
+    # 1. Single wrapped CJK link across Console.print (Text & markup str), style=, Table, Panel, Styled
+    cases: list[tuple[Text | Table | Panel | Styled | str, int, StyleType | None]] = [
+        (long_text, 12, None),
+        (long_markup, 12, None),
+        (long_text, 12, "italic"),
+        (_make_table(long_text), 16, None),
+        (_make_table(long_markup), 16, None),
+        (Panel(long_text, style="on black"), 16, None),
+        (Styled(long_text, "italic"), 12, None),
+    ]
+    for renderable, width, print_style in cases:
+        matches = _capture_osc8_matches(renderable, width=width, style=print_style)
+        assert len(matches) >= 2
+        ids = [m[0] for m in matches]
+        assert all(m[1] == url for m in matches)
+        assert ids[0] != "" and len(set(ids)) == 1
+        assert "".join(m[2] for m in matches) == plain_long
+
+    # Wrapped hyperlink inside Table header_style="bold"
+    hdr_table = _make_table("内容", header=long_markup)
+    hdr_matches = _capture_osc8_matches(hdr_table, width=16)
+    assert len(hdr_matches) >= 2
+    assert hdr_matches[0][0] != "" and len({m[0] for m in hdr_matches}) == 1
+    assert "".join(m[2] for m in hdr_matches) == plain_long
+
+    # 2. Wrapped CJK link with inner [bold] across all containers
+    inner_bold = Text.from_markup(f"[link={url}]中文[bold]加粗[/bold]折行文档[/link]")
+    for renderable, width, print_style in (
+        (inner_bold, 8, None),
+        (inner_bold, 8, "italic"),
+        (_make_table(inner_bold), 12, None),
+        (Panel(inner_bold, style="on black"), 12, None),
+        (Styled(inner_bold, "italic"), 8, None),
+    ):
+        matches = _capture_osc8_matches(renderable, width=width, style=print_style)
+        assert len(matches) >= 3
+        assert all(m[1] == url for m in matches)
+        assert matches[0][0] != "" and len({m[0] for m in matches}) == 1
+        assert "".join(m[2] for m in matches) == "中文加粗折行文档"
+
+    # 3. Single link spanning an explicit newline
+    multiline = Text.from_markup(f"[link={url}]第一行\n第二行[/link]")
+    for renderable, width, print_style in (
+        (multiline, 20, None),
+        (multiline, 20, "italic"),
+        (_make_table(multiline), 20, None),
+        (Panel(multiline, style="on black"), 20, None),
+        (Styled(multiline, "italic"), 20, None),
+    ):
+        matches = _capture_osc8_matches(renderable, width=width, style=print_style)
+        assert len(matches) == 2
+        assert [m[2] for m in matches] == ["第一行", "第二行"]
+        assert matches[0][0] != "" and matches[0][0] == matches[1][0]
+
+    # 4. Linked base Text.style wrapping across lines keeps one fresh _link_id
+    base_link = Style(link="https://base.example")
+    base_text = Text(plain_long, style=base_link)
+    base_matches = _capture_osc8_matches(base_text, width=12)
+    assert len(base_matches) >= 2
+    assert len({m[0] for m in base_matches}) == 1
+    assert base_matches[0][0] not in ("", base_link._link_id)
+    assert "".join(m[2] for m in base_matches) == plain_long
+
+    # 5. Single-line tabbed link keeps one _link_id via Console.print and Console.render_lines
+    tabbed = Text.from_markup(f"[link={url}]中文\t文档[/link]")
+    tab_matches = _capture_osc8_matches(tabbed, width=30)
+    assert len(tab_matches) >= 1
+    assert tab_matches[0][0] != "" and len({m[0] for m in tab_matches}) == 1
+    con = _make_console(width=30)
+    tab_lines = con.render_lines(tabbed, con.options.update(width=30), pad=False)
+    assert len(tab_lines) == 1
+    tab_link_ids = {
+        seg.style._link_id
+        for seg in tab_lines[0]
+        if seg.style is not None and seg.style.link == url
+    }
+    assert len(tab_link_ids) == 1 and "" not in tab_link_ids
+
+    # 6. Themed link style (without "link" in name) wrapping across lines
+    theme = Theme({"doc_ref": "link https://themed.example"})
+    for themed_text in (
+        Text(plain_long, style="doc_ref"),
+        Text.from_markup(f"[doc_ref]{plain_long}[/doc_ref]"),
+    ):
+        themed_matches = _capture_osc8_matches(themed_text, width=12, theme=theme)
+        assert len(themed_matches) >= 2
+        assert all(m[1] == "https://themed.example" for m in themed_matches)
+        assert themed_matches[0][0] != "" and len({m[0] for m in themed_matches}) == 1
+
+    # 7. Nested links wrapping across lines keep distinct outer and inner _link_ids
+    nested = Text.from_markup(
+        "[link=https://outer.example]前文很长"
+        "[link=https://inner.example]中间很长折行[/link]"
+        "后文很长[/link]"
+    )
+    nested_matches = _capture_osc8_matches(nested, width=8)
+    outer_ids = {m[0] for m in nested_matches if m[1] == "https://outer.example"}
+    inner_ids = {m[0] for m in nested_matches if m[1] == "https://inner.example"}
+    assert len(outer_ids) == 1 and len(inner_ids) == 1
+    assert outer_ids != inner_ids
+
+    # 8. Text subclass also preserves cross-line _link_id continuity
+    sub_text = _ForcedSlowText(
+        plain_long, spans=[Span(0, len(plain_long), f"link {url}")]
+    )
+    sub_matches = _capture_osc8_matches(sub_text, width=12)
+    assert len(sub_matches) >= 2
+    assert sub_matches[0][0] != "" and len({m[0] for m in sub_matches}) == 1
+
+
+def test_osc8_crossline_separate_prints_and_distinct_same_url_links() -> None:
+    """Separate console.print calls emit fresh IDs and distinct same-URL spans stay distinct."""
+    url = "https://example.com"
+    wrapped = Text.from_markup(f"[link={url}]很长的中文文档超链接在窄表格里折行[/link]")
+    orig_style = wrapped.style
+    orig_spans = list(wrapped._spans)
+
+    first_matches = _capture_osc8_matches(wrapped, width=12)
+    second_matches = _capture_osc8_matches(wrapped, width=12)
+    assert len(first_matches) >= 2 and len(second_matches) >= 2
+    first_ids = {m[0] for m in first_matches}
+    second_ids = {m[0] for m in second_matches}
+    assert len(first_ids) == 1 and len(second_ids) == 1
+    assert first_ids != second_ids
+    assert wrapped.style == orig_style
+    assert wrapped._spans == orig_spans
+
+    # Separate prints of a single-line link also emit fresh distinct IDs
+    single = Text.from_markup(f"[link={url}]文档[/link]")
+    s1 = _capture_osc8_matches(single, width=20)
+    s2 = _capture_osc8_matches(single, width=20)
+    assert len(s1) == 1 and len(s2) == 1 and s1[0][0] != s2[0][0]
+
+    # Distinct same-URL links remain distinct (adjacent, multiline, and inside styled containers)
+    for markup in (
+        f"[link={url}]文档一[/link] [link={url}]文档二[/link]",
+        f"[link={url}]第一行[/link]\n[link={url}]第二行[/link]",
+    ):
+        txt = Text.from_markup(markup)
+        tbl = Table(header_style="bold")
+        tbl.add_column("列", style="cyan")
+        tbl.add_row(txt)
+        for renderable, width, print_style in (
+            (txt, 20, None),
+            (txt, 8, "italic"),
+            (Panel(txt, style="on black"), 20, None),
+            (tbl, 20, None),
+        ):
+            matches = _capture_osc8_matches(renderable, width=width, style=print_style)
+            assert len(matches) == 2
+            assert matches[0][0] != "" and matches[1][0] != ""
+            assert matches[0][0] != matches[1][0]
+
+    # Reusing the same Style(link=url) instance across two separate spans
+    shared = Style(link=url)
+    assembled_short = Text.assemble(("文档一", shared), " ", ("文档二", shared))
+    short_matches = _capture_osc8_matches(assembled_short, width=30)
+    assert [m[2] for m in short_matches] == ["文档一", "文档二"]
+    assert len({short_matches[0][0], short_matches[1][0], shared._link_id}) == 3
+
+    # Wrapped reused Style(link=url): each span stays internally continuous yet distinct from the other
+    assembled_long = Text.assemble(
+        ("第一篇很长的中文文档", shared), "\n", ("第二篇很长的中文文档", shared)
+    )
+    long_matches = _capture_osc8_matches(assembled_long, width=10)
+    assert len(long_matches) >= 4
+    doc1_ids: list[str] = []
+    doc2_ids: list[str] = []
+    seen_doc1 = ""
+    for link_id, _, body in long_matches:
+        if len(seen_doc1) < len("第一篇很长的中文文档"):
+            seen_doc1 += body
+            doc1_ids.append(link_id)
+        else:
+            doc2_ids.append(link_id)
+    assert seen_doc1 == "第一篇很长的中文文档"
+    assert len(set(doc1_ids)) == 1 and len(set(doc2_ids)) == 1
+    assert len({doc1_ids[0], doc2_ids[0], shared._link_id}) == 3
+
+    # Direct Text.render(console) preserves default preserve_link_ids=False semantics
+    con = _make_console(width=30)
+    direct_segs = [
+        seg
+        for seg in assembled_short.render(con)
+        if seg.style is not None and seg.style.link == url
+    ]
+    assert [seg.text for seg in direct_segs] == ["文档一", "文档二"]
+    assert direct_segs[0].style is not None and direct_segs[1].style is not None
+    assert direct_segs[0].style._link_id != direct_segs[1].style._link_id
+
+
+def test_osc8_slotted_text_subclass_and_grandchild_preserve_slots_and_link_id() -> None:
+    """Slotted Text subclasses (and dict grandchildren) render links without AttributeError."""
+    url = "https://example.com"
+    recorded: list[tuple[str, str, int, str | None]] = []
+
+    class _SlottedTaggedText(Text):
+        __slots__ = ("tag", "optional_slot")
+
+        def __init__(
+            self,
+            text: str = "",
+            *,
+            tag: str,
+            style: StyleType = "",
+            spans: list[Span] | None = None,
+        ) -> None:
+            super().__init__(text, style=style, spans=spans)
+            self.tag = tag
+            # Leave optional_slot unset to ensure sparse slots copy cleanly.
+
+        def wrap(
+            self,
+            console: Console,
+            width: int,
+            *,
+            justify: JustifyMethod | None = None,
+            overflow: OverflowMethod | None = None,
+            tab_size: int = 8,
+            no_wrap: bool | None = None,
+        ) -> Lines:
+            recorded.append(
+                (self.tag, getattr(self, "optional_slot", "<unset>"), len(self), None)
+            )
+            return super().wrap(
+                console,
+                width,
+                justify=justify,
+                overflow=overflow,
+                tab_size=tab_size,
+                no_wrap=no_wrap,
+            )
+
+    class _GrandchildTaggedText(_SlottedTaggedText):
+        def __init__(
+            self,
+            text: str = "",
+            *,
+            tag: str,
+            extra: str,
+            style: StyleType = "",
+            spans: list[Span] | None = None,
+        ) -> None:
+            super().__init__(text, tag=tag, style=style, spans=spans)
+            self.extra = extra
+
+        def wrap(
+            self,
+            console: Console,
+            width: int,
+            *,
+            justify: JustifyMethod | None = None,
+            overflow: OverflowMethod | None = None,
+            tab_size: int = 8,
+            no_wrap: bool | None = None,
+        ) -> Lines:
+            recorded.append(
+                (
+                    self.tag,
+                    getattr(self, "optional_slot", "<unset>"),
+                    len(self),
+                    self.extra,
+                )
+            )
+            return Text.wrap(
+                self,
+                console,
+                width,
+                justify=justify,
+                overflow=overflow,
+                tab_size=tab_size,
+                no_wrap=no_wrap,
+            )
+
+    def _render_link_segments(obj: Text, width: int) -> list[Segment]:
+        con = _make_console(width=width)
+        return [
+            seg
+            for seg in con.render(obj, con.options.update(width=width))
+            if seg.style is not None and seg.style.link == url
+        ]
+
+    # 1. Pure slotted subclass: single-line and wrapped link (span + base style + Panel)
+    plain_long = "很长的中文文档超链接在窄表格里折行"
+    slotted_single = _SlottedTaggedText(
+        "文档", tag="single", spans=[Span(0, 2, f"link {url}")]
+    )
+    assert not hasattr(slotted_single, "__dict__")
+    single_segs = _render_link_segments(slotted_single, width=20)
+    assert len(single_segs) == 1
+    assert single_segs[0].style is not None and single_segs[0].style._link_id != ""
+    assert single_segs[0].text == "文档"
+
+    slotted_wrapped = _SlottedTaggedText(
+        plain_long, tag="wrapped", spans=[Span(0, len(plain_long), f"link {url}")]
+    )
+    orig_spans = list(slotted_wrapped._spans)
+    wrapped_segs = _render_link_segments(slotted_wrapped, width=12)
+    assert len(wrapped_segs) >= 2
+    wrapped_ids = {seg.style._link_id for seg in wrapped_segs if seg.style is not None}
+    assert len(wrapped_ids) == 1 and "" not in wrapped_ids
+    assert "".join(seg.text for seg in wrapped_segs) == plain_long
+    assert slotted_wrapped._spans == orig_spans
+
+    panel_matches = _capture_osc8_matches(Panel(slotted_wrapped), width=16)
+    assert len(panel_matches) >= 2
+    assert all(m[1] == url for m in panel_matches)
+    assert panel_matches[0][0] != "" and len({m[0] for m in panel_matches}) == 1
+    assert "".join(m[2] for m in panel_matches) == plain_long
+
+    # Also verify initialized optional_slot survives copy.copy(self)
+    base_link = Style(link=url)
+    slotted_base = _SlottedTaggedText(plain_long, tag="base", style=base_link)
+    slotted_base.optional_slot = "present"
+    base_segs = _render_link_segments(slotted_base, width=12)
+    assert len(base_segs) >= 2
+    base_ids = {seg.style._link_id for seg in base_segs if seg.style is not None}
+    assert len(base_ids) == 1 and base_ids != {""} and base_ids != {base_link._link_id}
+    assert slotted_base.optional_slot == "present"
+
+    # 2. Grandchild with inherited __slots__ AND its own __dict__
+    grandchild = _GrandchildTaggedText(
+        plain_long,
+        tag="inherited",
+        extra="dict-value",
+        spans=[Span(0, len(plain_long), f"link {url}")],
+    )
+    assert hasattr(grandchild, "__dict__")
+    gc_segs = _render_link_segments(grandchild, width=12)
+    assert len(gc_segs) >= 2
+    gc_ids = {seg.style._link_id for seg in gc_segs if seg.style is not None}
+    assert len(gc_ids) == 1 and "" not in gc_ids
+    assert "".join(seg.text for seg in gc_segs) == plain_long
+
+    assert recorded == [
+        ("single", "<unset>", 2, None),
+        ("wrapped", "<unset>", len(plain_long), None),
+        ("wrapped", "<unset>", len(plain_long), None),
+        ("base", "present", len(plain_long), None),
+        ("inherited", "<unset>", len(plain_long), "dict-value"),
+    ]
+
+
+def test_osc8_full_justify_preserves_link_id_on_expanded_spaces() -> None:
+    """justify='full' keeps one OSC-8 _link_id across words and expanded inter-word spaces."""
+    url = "https://example.com"
+    base_url = "https://base.example"
+    base_link = Style(link=base_url)
+
+    cases: list[tuple[Text, int, str, str | None]] = [
+        (
+            Text.from_markup(
+                f"[link={url}]one two three four five[/link]", justify="full"
+            ),
+            12,
+            url,
+            None,
+        ),
+        (
+            Text("one two three four five", style=base_link, justify="full"),
+            12,
+            base_url,
+            base_link._link_id,
+        ),
+        (
+            Text(
+                "one two three four five",
+                style=base_link,
+                spans=[Span(0, 23, "bold")],
+                justify="full",
+            ),
+            12,
+            base_url,
+            base_link._link_id,
+        ),
+        (
+            Text.from_markup(f"[link={url}]中文 文档 折行 测试[/link]", justify="full"),
+            12,
+            url,
+            None,
+        ),
+    ]
+
+    for text, width, expected_url, forbidden_id in cases:
+        con = _make_console(width=width)
+        opts = con.options.update(width=width, justify="full")
+        link_segs = [
+            seg
+            for seg in con.render(text, opts)
+            if seg.style is not None and seg.style.link == expected_url
+        ]
+        assert len(link_segs) >= 3
+        assert any("  " in seg.text for seg in link_segs)
+        seg_ids = {seg.style._link_id for seg in link_segs if seg.style is not None}
+        assert len(seg_ids) == 1
+        only_id = next(iter(seg_ids))
+        assert only_id != ""
+        if forbidden_id is not None:
+            assert only_id != forbidden_id
+
+        for ansi_matches in (
+            _capture_osc8_matches(text, width=width, justify="full"),
+            _capture_osc8_matches(Panel(text), width=width + 4),
+        ):
+            assert len(ansi_matches) >= 2
+            assert all(m[1] == expected_url for m in ansi_matches)
+            assert any("  " in m[2] for m in ansi_matches)
+            assert ansi_matches[0][0] != "" and len({m[0] for m in ansi_matches}) == 1
+            if forbidden_id is not None:
+                assert ansi_matches[0][0] != forbidden_id
+
+    # Direct get_style_at_offset preserves pre-resolved _link_id on base, bold overlay, and inner link
+    con = _make_console(width=20)
+    inner_link = Style(link="https://inner.example")
+    styled_text = Text(
+        "abcdef",
+        style=base_link,
+        spans=[Span(1, 5, "bold"), Span(3, 5, inner_link)],
+    )
+    at_base = styled_text.get_style_at_offset(con, 0)
+    at_bold = styled_text.get_style_at_offset(con, 2)
+    at_inner = styled_text.get_style_at_offset(con, 4)
+    assert at_base is not base_link and at_base._link_id == base_link._link_id
+    assert at_bold.bold is True and at_bold._link_id == base_link._link_id
+    assert at_inner is not inner_link and at_inner._link_id == inner_link._link_id

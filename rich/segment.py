@@ -379,23 +379,28 @@ class Segment(NamedTuple):
         Returns:
             Iterable[Segments]: A new iterable of segments (possibly the same iterable).
         """
-        result_segments = segments
-        if style:
-            apply = style.__add__
-            result_segments = (
-                cls(text, None if control is not None else apply(_style), control)
-                for text, _style, control in result_segments
-            )
-        if post_style:
-            result_segments = (
-                (
-                    cls(text, None, control)
-                    if control is not None
-                    else cls(text, _style + post_style if _style else post_style, None)
-                )
-                for text, _style, control in result_segments
-            )
-        return result_segments
+        if not style and not post_style:
+            return segments
+        apply = style.__add__ if style else None
+        keep_post_link = bool(post_style and not post_style._link)
+
+        def _apply() -> Iterable["Segment"]:
+            for text, _style, control in segments:
+                if control is not None:
+                    yield cls(text, None, control)
+                    continue
+                if apply is not None:
+                    prev, _style = _style, apply(_style)
+                    if prev is not None and prev._link:
+                        _style._link_id = prev._link_id
+                if post_style:
+                    prev = _style
+                    _style = prev + post_style if prev else post_style
+                    if keep_post_link and prev and prev._link:
+                        _style._link_id = prev._link_id
+                yield cls(text, _style, None)
+
+        return _apply()
 
     @classmethod
     def filter_control(

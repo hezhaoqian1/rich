@@ -2913,3 +2913,129 @@ def test_cross_segment_grapheme_all_21_unicode_versions(
                             )
                             == length
                         )
+
+
+def test_apply_style_preserves_winning_osc8_link_id() -> None:
+    """Segment.apply_style preserves winning segment OSC-8 _link_id across pre/post styles."""
+    shared_link = Style(link="https://example.com")
+    original_id = shared_link._link_id
+    other_link = Style(link="https://example.com")
+    assert original_id != "" and other_link._link_id != ""
+    assert original_id != other_link._link_id
+
+    # Identity shortcut when neither style nor post_style is active
+    base_segs = [Segment("中文", shared_link)]
+    assert Segment.apply_style(base_segs, None, None) is base_segs
+    assert Segment.apply_style(base_segs, Style.null(), Style.null()) is base_segs
+
+    # Pre-style without link preserves shared _link_id across multiple segments
+    pre_out = list(
+        Segment.apply_style(
+            [Segment("第一行", shared_link), Segment("第二行", shared_link)],
+            style=Style(bold=True),
+        )
+    )
+    assert [seg.text for seg in pre_out] == ["第一行", "第二行"]
+    for seg in pre_out:
+        assert seg.style is not None
+        assert seg.style.bold is True
+        assert seg.style.link == "https://example.com"
+        assert seg.style._link_id == original_id
+    assert shared_link._link_id == original_id
+    assert shared_link.bold is None
+
+    # Pre-style preserves distinct _link_ids for distinct same-URL links
+    distinct_pre = list(
+        Segment.apply_style(
+            [Segment("文档一", shared_link), Segment("文档二", other_link)],
+            style=Style(color="cyan"),
+        )
+    )
+    assert distinct_pre[0].style is not None and distinct_pre[1].style is not None
+    assert distinct_pre[0].style._link_id == original_id
+    assert distinct_pre[1].style._link_id == other_link._link_id
+
+    # Pre-style WITH link: adds fresh distinct _link_ids to unlinked segs, yields to inner link
+    outer_link = Style(link="https://outer.example")
+    mixed_pre = list(
+        Segment.apply_style(
+            [
+                Segment("plain", None),
+                Segment("bold", Style(bold=True)),
+                Segment("inner", shared_link),
+            ],
+            style=outer_link,
+        )
+    )
+    s_plain, s_bold, s_inner = (seg.style for seg in mixed_pre)
+    assert s_plain is not None and s_bold is not None and s_inner is not None
+    assert s_plain.link == s_bold.link == "https://outer.example"
+    assert s_plain._link_id != "" and s_bold._link_id != ""
+    assert s_plain._link_id != s_bold._link_id
+    assert s_inner.link == "https://example.com"
+    assert s_inner._link_id == original_id
+
+    # Post-style without link preserves segment _link_id and styles None/null segments
+    post_italic = Style(italic=True)
+    post_out = list(
+        Segment.apply_style(
+            [
+                Segment("第一行", shared_link),
+                Segment("第二行", shared_link),
+                Segment("文档二", other_link),
+                Segment("none", None),
+                Segment("null", Style.null()),
+            ],
+            post_style=post_italic,
+        )
+    )
+    assert post_out[0].style is not None and post_out[1].style is not None
+    assert post_out[2].style is not None
+    assert post_out[0].style.italic is True and post_out[1].style.italic is True
+    assert post_out[0].style._link_id == original_id
+    assert post_out[1].style._link_id == original_id
+    assert post_out[2].style._link_id == other_link._link_id
+    assert post_out[3].style == post_italic
+    assert post_out[4].style == post_italic
+
+    # Post-style WITH link overrides segment link with a fresh _link_id
+    post_link = Style(link="https://post.example")
+    override_out = list(
+        Segment.apply_style([Segment("中文", shared_link)], post_style=post_link)
+    )
+    assert override_out[0].style is not None
+    assert override_out[0].style.link == "https://post.example"
+    assert override_out[0].style._link_id not in ("", original_id)
+
+    # Combined pre-style + non-link post-style preserves _link_id and control segments stay unstyled
+    ctrl: list[ControlCode] = [(ControlType.HOME,)]
+    both_out = list(
+        Segment.apply_style(
+            [
+                Segment("第一行", shared_link),
+                Segment("第二行", shared_link),
+                Segment("", shared_link, ctrl),
+            ],
+            style=Style(bold=True),
+            post_style=Style(underline=True),
+        )
+    )
+    for seg in both_out[:2]:
+        assert seg.style is not None
+        assert seg.style.bold is True and seg.style.underline is True
+        assert seg.style._link_id == original_id
+    assert both_out[2] == Segment("", None, ctrl)
+
+    # Remains lazy on generator inputs
+    consumed = 0
+
+    def _gen() -> Iterable[Segment]:
+        nonlocal consumed
+        for label in ("a", "b", "c"):
+            consumed += 1
+            yield Segment(label, shared_link)
+
+    lazy_iter = iter(Segment.apply_style(_gen(), style=Style(bold=True)))
+    first = next(lazy_iter)
+    assert consumed == 1
+    assert first.style is not None and first.style._link_id == original_id
