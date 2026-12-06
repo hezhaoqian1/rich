@@ -33,6 +33,7 @@ from .control import strip_control_codes
 from .highlighter import NullHighlighter, ReprHighlighter
 from .jupyter import JupyterMixin, JupyterRenderable
 from .measure import Measurement
+from .segment import Segment
 from .text import Text
 
 if TYPE_CHECKING:
@@ -348,17 +349,14 @@ class Pretty(JupyterMixin):
             max_depth=self.max_depth,
             expand_all=self.expand_all,
         )
-        has_grapheme_modifier = (
-            not pretty_str.isascii()
-            and _RE_GRAPHEME_MODIFIER.search(pretty_str) is not None
-        )
+        has_zwj = "\u200d" in pretty_str
         if (
             not highlight
             and not use_indent_guides
             and "\x1b" not in pretty_str
             and "\r" not in pretty_str
             and (
-                not has_grapheme_modifier
+                not has_zwj
                 or (
                     type(self.highlighter) is NullHighlighter and "\t" not in pretty_str
                 )
@@ -384,9 +382,7 @@ class Pretty(JupyterMixin):
         pretty_text = self._build_pretty_text(
             options,
             highlight=highlight
-            or (
-                has_grapheme_modifier and type(self.highlighter) is not NullHighlighter
-            ),
+            or (has_zwj and type(self.highlighter) is not NullHighlighter),
             pretty_str=pretty_str,
         )
         tab_size = (
@@ -396,7 +392,6 @@ class Pretty(JupyterMixin):
         return Measurement(text_width, text_width)
 
 
-_RE_GRAPHEME_MODIFIER = re.compile(r"[\u200d\ufe0f\U0001f3fb-\U0001f3ff]")
 _RE_PLAIN_SPECIAL = re.compile(
     r"[\x07\x08\x09\x0a\x0b\x0c\x0d\x1b\u200d\ufe0f\U0001f3fb-\U0001f3ff]"
 )
@@ -457,11 +452,7 @@ def _measure_text_rendered_width(text: Text, tab_size: int) -> int:
     plain = text.plain
     if not plain:
         return 0
-    if (
-        not text._spans
-        or plain.isascii()
-        or _RE_GRAPHEME_MODIFIER.search(plain) is None
-    ):
+    if not text._spans or "\u200d" not in plain:
         return _measure_plain_width(plain, tab_size=tab_size)
 
     max_width = 0
@@ -472,11 +463,7 @@ def _measure_text_rendered_width(text: Text, tab_size: int) -> int:
         if not line_plain:
             continue
         spans = line._spans
-        if (
-            not spans
-            or line_plain.isascii()
-            or _RE_GRAPHEME_MODIFIER.search(line_plain) is None
-        ):
+        if not spans or "\u200d" not in line_plain:
             width = cell_len(line_plain)
         else:
             line_len = len(line_plain)
@@ -494,9 +481,11 @@ def _measure_text_rendered_width(text: Text, tab_size: int) -> int:
                 width = cell_len(line_plain)
             else:
                 sorted_offsets = sorted(offsets)
-                width = sum(
-                    cell_len(line_plain[start:end])
-                    for start, end in zip(sorted_offsets, sorted_offsets[1:])
+                width = Segment.get_line_length(
+                    [
+                        Segment(line_plain[start:end])
+                        for start, end in zip(sorted_offsets, sorted_offsets[1:])
+                    ]
                 )
         if width > max_width:
             max_width = width

@@ -32,6 +32,7 @@ from rich.pretty import (
     traverse,
 )
 from rich.repr import RichReprResult, auto as rich_repr_auto
+from rich.segment import Segment
 from rich.table import Table
 from rich.text import Span, Text
 from rich.traceback import Traceback
@@ -53,7 +54,7 @@ def _make_console(width: int = 40, *, tab_size: int = 8) -> Console:
 
 def _rendered_line_widths(console: Console, renderable: RenderableType) -> list[int]:
     lines = console.render_lines(renderable, console.options, pad=False)
-    return [sum(segment.cell_length for segment in line) for line in lines]
+    return [Segment.get_line_length(line) for line in lines]
 
 
 def _render_plain_lines(console: Console, renderable: RenderableType) -> list[str]:
@@ -868,7 +869,7 @@ def test_pretty_measure_indent_guides_indent_size_2_mixed_spaces_and_tabs(
         measured = Measurement.get(console, options, pretty)
         lines = console.render_lines(pretty, options, pad=False)
         max_rendered = max(
-            (sum(segment.cell_length for segment in line) for line in lines),
+            (Segment.get_line_length(line) for line in lines),
             default=0,
         )
         assert measured == Measurement(max_rendered, max_rendered)
@@ -1137,10 +1138,8 @@ def test_pretty_measure_negative_margin_and_negative_options_max_width() -> None
     assert _rendered_line_widths(console, pretty_neg_margin) == [20]
     rendered_unwrapped = list(console.render(pretty_neg_margin, console.options))
     assert (
-        sum(
-            segment.cell_length
-            for segment in rendered_unwrapped
-            if segment.text != "\n"
+        Segment.get_line_length(
+            [segment for segment in rendered_unwrapped if segment.text != "\n"]
         )
         == 30
     )
@@ -1200,27 +1199,27 @@ def test_unqualified_narrow_base_zwj_split_ansi_wrap_and_measure_boundaries(
         assert wrapped.count("\n") == 2
 
         pretty = Pretty(obj, indent_size=1)
-        wide_widths = _rendered_line_widths(console_wide, pretty)
-        expected_single_width = max(wide_widths)
+        assert _rendered_line_widths(console_wide, pretty) == [4]
         assert Measurement.get(
             console_wide, console_wide.options, pretty
-        ) == Measurement(expected_single_width, expected_single_width)
+        ) == Measurement(4, 4)
         assert pretty.__rich_measure__(console_fit, console_fit.options) == Measurement(
-            expected_single_width, expected_single_width
+            4, 4
         )
         assert Measurement.get(console_fit, console_fit.options, pretty) == Measurement(
             4, 4
         )
         assert _rendered_line_widths(console_fit, pretty) == [4]
+        assert _render_plain_lines(console_fit, pretty) == [f"[{sequence}]"]
 
-        expected_wrap_width = expected_single_width - 1
         assert pretty.__rich_measure__(
             console_wrap, console_wrap.options
-        ) == Measurement(expected_wrap_width, expected_wrap_width)
+        ) == Measurement(3, 3)
         assert Measurement.get(
             console_wrap, console_wrap.options, pretty
         ) == Measurement(3, 3)
         assert _rendered_line_widths(console_wrap, pretty) == [1, 3, 1]
+        assert _render_plain_lines(console_wrap, pretty) == ["[", f" {sequence}", "]"]
 
     # Direct cross-token Node boundaries (split after ZWJ and split before VS16).
     node_after_zwj = Node(
@@ -1258,20 +1257,26 @@ def test_chained_narrow_base_zwj_split_ansi_wrap_and_measure() -> None:
         assert cell_len(Text.from_ansi(single).plain) == 4
         assert pretty_repr(obj, max_width=3).count("\n") == 2
 
+        plain_seq = Text.from_ansi(raw).plain
         pretty = Pretty(obj, indent_size=1)
-        expected_single_width = max(_rendered_line_widths(console_wide, pretty))
+        assert _rendered_line_widths(console_wide, pretty) == [4]
         assert Measurement.get(
             console_wide, console_wide.options, pretty
-        ) == Measurement(expected_single_width, expected_single_width)
+        ) == Measurement(4, 4)
         assert pretty.__rich_measure__(console_fit, console_fit.options) == Measurement(
-            expected_single_width, expected_single_width
+            4, 4
         )
         assert _rendered_line_widths(console_fit, pretty) == [4]
-        expected_wrap_width = expected_single_width - 1
+        assert _render_plain_lines(console_fit, pretty) == [f"[{plain_seq}]"]
         assert pretty.__rich_measure__(
             console_wrap, console_wrap.options
-        ) == Measurement(expected_wrap_width, expected_wrap_width)
+        ) == Measurement(3, 3)
         assert _rendered_line_widths(console_wrap, pretty) == [1, 3, 1]
+        assert _render_plain_lines(console_wrap, pretty) == [
+            "[",
+            f" {plain_seq}",
+            "]",
+        ]
 
     chained_tokens = ["\U0001f575\u200d", "\u2640\u200d", "\u2642", "\ufe0f"]
     assert _reference_tokens_width(chained_tokens) == 2
@@ -1776,8 +1781,13 @@ def test_pretty_measure_grapheme_split_by_unmodified_repr_highlighter_and_ansi()
         (Pretty(_RawRepr("ignored\rX(1\u200d🔥)")), 4, "X(1\u200d🔥)"),
         (
             Pretty(_RawRepr("\x1b[31m👨\x1b[0m\u200d👩\u200d👧\u200d👦")),
-            4,
+            2,
             "👨‍👩‍👧‍👦",
+        ),
+        (
+            Pretty(_RawRepr("\x1b[31m \x1b[0m\u200d🔥")),
+            3,
+            " \u200d🔥",
         ),
         (
             Pretty(
@@ -1795,7 +1805,7 @@ def test_pretty_measure_grapheme_split_by_unmodified_repr_highlighter_and_ansi()
         ),
         (
             Pretty(_RawRepr("👨‍👩‍👧‍👦"), highlighter=_SplitFirstCharHighlighter()),
-            4,
+            2,
             "👨‍👩‍👧‍👦",
         ),
     ]
@@ -1813,28 +1823,40 @@ def test_pretty_measure_grapheme_split_by_unmodified_repr_highlighter_and_ansi()
             expected_width + 4,
         ]
 
-    # True mid-grapheme spans that shrink rendered width from 2 cells to 1 cell
-    # via ANSI SGR boundaries and custom Highlighter.stylize.
-    shrink_cases: list[tuple[Pretty, int]] = [
-        (Pretty(_RawRepr("\x1b[31m1\x1b[0m\ufe0f\u20e3")), 1),
-        (Pretty(_RawRepr("\x1b[31m\u261d\x1b[0m\U0001f3fd")), 1),
+    # Cross-segment keycap (VS16+enclosing keycap), skin-tone, VS16, and flag splits
+    # preserve their true 2-cell visual width across ANSI SGR and custom Highlighter spans.
+    split_modifier_cases: list[tuple[Pretty, int, str]] = [
+        (Pretty(_RawRepr("\x1b[31m1\x1b[0m\ufe0f\u20e3")), 2, "1\ufe0f\u20e3"),
+        (Pretty(_RawRepr("\x1b[31m\u261d\x1b[0m\U0001f3fd")), 2, "\u261d\U0001f3fd"),
         (
             Pretty(_RawRepr("1\ufe0f\u20e3"), highlighter=_SplitFirstCharHighlighter()),
-            1,
+            2,
+            "1\ufe0f\u20e3",
         ),
         (
             Pretty(
                 _RawRepr("\u261d\U0001f3fd"),
                 highlighter=_SplitFirstCharHighlighter(),
             ),
-            1,
+            2,
+            "\u261d\U0001f3fd",
         ),
+        (Pretty(_RawRepr("\x1b[31m⚠\x1b[0m\ufe0f")), 2, "⚠\ufe0f"),
+        (Pretty(_RawRepr("\x1b[31m🇨\x1b[0m\x1b[34m🇳\x1b[0m")), 2, "🇨🇳"),
     ]
-    for pretty, expected_width in shrink_cases:
+    for pretty, expected_width, expected_text in split_modifier_cases:
         assert Measurement.get(console, console.options, pretty) == Measurement(
             expected_width, expected_width
         )
         assert _rendered_line_widths(console, pretty) == [expected_width]
+        panel = Panel.fit(pretty, box=_make_square_box())
+        panel_lines = _render_plain_lines(console, panel)
+        assert panel_lines[1] == f"│ {expected_text} │"
+        assert _rendered_line_widths(console, panel) == [
+            expected_width + 4,
+            expected_width + 4,
+            expected_width + 4,
+        ]
 
 
 def test_check_tokens_length_positive_start_length_with_leading_zwj_and_modifiers() -> (
@@ -2039,8 +2061,8 @@ def test_measure_text_rendered_width_ignores_zero_length_inverted_and_oob_spans(
         assert Measurement.get(console, console.options, pretty) == Measurement(2, 2)
         assert _rendered_line_widths(console, pretty) == [2]
 
-    # Partially out-of-bounds spans that clamp to a non-empty split boundary still
-    # match rendered width 4.
+    # Partially out-of-bounds spans that clamp to a mid-ZWJ boundary still preserve
+    # the true 2-cell cross-segment visual width of 👨\u200d👩.
     splitting_spans: list[Span] = [
         Span(-5, 1, "red"),
         Span(1, couple_len + 5, "red"),
@@ -2048,11 +2070,45 @@ def test_measure_text_rendered_width_ignores_zero_length_inverted_and_oob_spans(
     for span in splitting_spans:
         text = Text(couple)
         text.spans.append(span)
-        assert _measure_text_rendered_width(text, tab_size=8) == 4
+        assert _measure_text_rendered_width(text, tab_size=8) == 2
 
         pretty = Pretty(_RawRepr(couple), highlighter=_AppendSpanHighlighter(span))
-        assert Measurement.get(console, console.options, pretty) == Measurement(4, 4)
-        assert _rendered_line_widths(console, pretty) == [4]
+        assert Measurement.get(console, console.options, pretty) == Measurement(2, 2)
+        assert _rendered_line_widths(console, pretty) == [2]
+
+    # On a space-before-ZWJ boundary (where Segment keeps leading space separate from \u200d🔥),
+    # no-op spans stay at width 1 while clamped OOB spans splitting at index 1 match width 3.
+    spaced_zwj = " \u200d🔥"
+    spaced_len = len(spaced_zwj)
+    spaced_noop_spans: list[Span] = [
+        Span(1, 1, "red"),
+        Span(2, 1, "red"),
+        Span(-2, 0, "red"),
+        Span(spaced_len, spaced_len + 5, "red"),
+        Span(-5, -2, "red"),
+        Span(-5, spaced_len + 5, "red"),
+    ]
+    for span in spaced_noop_spans:
+        text = Text(spaced_zwj)
+        text.spans.append(span)
+        assert _measure_text_rendered_width(text, tab_size=8) == 1
+
+        pretty = Pretty(_RawRepr(spaced_zwj), highlighter=_AppendSpanHighlighter(span))
+        assert Measurement.get(console, console.options, pretty) == Measurement(1, 1)
+        assert _rendered_line_widths(console, pretty) == [1]
+
+    spaced_splitting_spans: list[Span] = [
+        Span(-5, 1, "red"),
+        Span(1, spaced_len + 5, "red"),
+    ]
+    for span in spaced_splitting_spans:
+        text = Text(spaced_zwj)
+        text.spans.append(span)
+        assert _measure_text_rendered_width(text, tab_size=8) == 3
+
+        pretty = Pretty(_RawRepr(spaced_zwj), highlighter=_AppendSpanHighlighter(span))
+        assert Measurement.get(console, console.options, pretty) == Measurement(3, 3)
+        assert _rendered_line_widths(console, pretty) == [3]
 
 
 def test_pretty_measure_empty_repr_fallback_with_tab_and_grapheme_modifier() -> None:

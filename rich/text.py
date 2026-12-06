@@ -11,7 +11,6 @@ from ._unicode_data import _resolve_version as _resolve_unicode_version
 from ._wrap import divide_line
 from .align import AlignMethod
 from .cells import (
-    _special_cell_search,
     cell_len,
     get_character_cell_size,
     set_cell_size,
@@ -1539,26 +1538,18 @@ class Text(JupyterMixin):
                     seg.style is not None and seg.style._link for seg in line_segs
                 ):
                     return None
-                if (
-                    len(line_segs) > 1
-                    and not (line_plain.isascii() and line_plain.isprintable())
-                    and _special_cell_search(line_plain) is not None
-                ):
+                if len(line_segs) > 1 and "\u200d" in line_plain:
                     if resolved_version is None:
                         resolved_version = _resolve_unicode_version("auto")
-                    seg_width = 0
-                    for seg in line_segs:
-                        seg_text = seg.text
-                        if seg_text.isascii() and seg_text.isprintable():
-                            seg_width += len(seg_text)
-                        else:
-                            seg_width += _cell_len(seg_text, resolved_version)
-                    if seg_width > width:
+                    line_width = _Segment._get_line_length_resolved(
+                        line_segs, resolved_version
+                    )
+                    if line_width > width:
                         line_segs, resolved_version = _Segment._crop_line(
                             line_segs, width, resolved_version
                         )
-                    elif seg_width < width and pad:
-                        line_segs.append(_Segment(" " * (width - seg_width), style))
+                    elif line_width < width and pad:
+                        line_segs.append(_Segment(" " * (width - line_width), style))
                 elif pad and not exact_justified:
                     if not (is_right_justify and "\u200d" not in line_plain):
                         if line_plain.isascii() and line_plain.isprintable():

@@ -4944,3 +4944,63 @@ def test_osc8_wrapped_cropped_multiline_render_lines_preserve_distinct_link_ids(
         multi_line_links[0].style is not None and multi_line_links[1].style is not None
     )
     assert multi_line_links[0].style._link_id != multi_line_links[1].style._link_id
+
+
+@pytest.mark.parametrize("unicode_version", UNICODE_VERSIONS)
+def test_render_lines_fast_cross_segment_graphemes_exact_parity_and_width(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Text._render_lines_fast matches Segment.split_and_crop_lines on mid-grapheme spans with true visual widths."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    fast_con = Console(
+        file=io.StringIO(),
+        width=16,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        _environ={},
+    )
+    slow_con = _ForcedSlowLinesConsole(
+        file=io.StringIO(),
+        width=16,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        _environ={},
+    )
+    items: tuple[Text, ...] = (
+        Text.from_markup("[red]⚠[/red]\ufe0f 警告"),
+        Text.assemble("👨\u200d", ("👧", "green"), " 家庭"),
+        Text.assemble(("✌", "yellow"), "\U0001f3fd 胜利"),
+        Text.assemble(("🇨", "red"), ("🇳", "blue"), " 国旗"),
+        Text.assemble(("e", "red"), ("\u0301", "blue"), "x"),
+        Text("\u200d😀", spans=[Span(0, 2, "bold")]),
+        Text.from_markup("[red]👨[/red]\u200d👩"),
+    )
+    justifies: tuple[JustifyMethod, ...] = ("default", "left", "center", "right")
+    for item in items:
+        for width in (1, 2, 4, 7, 10):
+            for justify in justifies:
+                opts = fast_con.options.update(width=width, justify=justify)
+                for pad in (True, False):
+                    fast_lines = fast_con.render_lines(
+                        item, opts, pad=pad, new_lines=False
+                    )
+                    slow_lines = slow_con.render_lines(
+                        item, opts, pad=pad, new_lines=False
+                    )
+                    assert fast_lines == slow_lines
+                    if pad:
+                        for line in fast_lines:
+                            assert Segment.get_line_length(line) == width
+                            if not item.plain.startswith("\u200d"):
+                                assert (
+                                    cell_len(
+                                        "".join(s.text for s in line), unicode_version
+                                    )
+                                    == width
+                                )

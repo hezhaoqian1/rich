@@ -35,10 +35,13 @@ from rich.jupyter import (
     JupyterRenderable,
     _render_segments,
 )
+from rich.panel import Panel
 from rich.pretty import Pretty, pretty_repr
 from rich.screen import Screen
 from rich.segment import ControlCode, ControlType, Segment, Segments
 from rich.style import Style
+from rich.table import Table
+from rich.text import Text
 
 ENGLAND_FLAG = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
 
@@ -2418,3 +2421,495 @@ def test_split_and_crop_lines_invokes_subclass_adjust_line_length(
         [Segment("PATCHED")],
         [Segment("PATCHED")],
     ]
+
+
+def test_cross_segment_grapheme_get_line_length_and_control_barrier() -> None:
+    """Cross-segment graphemes measure joined width across non-controls while controls act as barriers."""
+    red = Style(color="red")
+    blue = Style(color="blue")
+    green = Style(color="green")
+    yellow = Style(color="yellow")
+    bold = Style(bold=True)
+
+    # Repro 4 & core cross-segment grapheme cases
+    assert Segment.get_line_length([Segment("⚠", red), Segment("\ufe0f")]) == 2
+    assert Segment.get_line_length([Segment("👨\u200d"), Segment("👧", blue)]) == 2
+    assert (
+        Segment.get_line_length(
+            [Segment("👨\u200d"), Segment("👧", green), Segment(" 家庭")]
+        )
+        == 7
+    )
+    assert (
+        Segment.get_line_length([Segment("✌", yellow), Segment("\U0001f3fd 胜利")]) == 7
+    )
+    assert (
+        Segment.get_line_length(
+            [Segment("e", red), Segment("\u0301", blue), Segment("x")]
+        )
+        == 2
+    )
+    assert Segment.get_line_length([Segment("🇨", red), Segment("🇳", blue)]) == 2
+    assert Segment.get_line_length([Segment("1", red), Segment("\ufe0f\u20e3")]) == 2
+    # Padding space and box-drawing borders do NOT swallow a leading ZWJ emoji
+    assert Segment.get_line_length([Segment("  "), Segment("\u200d😀", bold)]) == 4
+    assert Segment.get_line_length([Segment("│"), Segment("\u200d🚀")]) == 3
+    assert (
+        Segment.get_line_length(
+            [
+                Segment("│"),
+                Segment(" "),
+                Segment("\u200d😀"),
+                Segment(" "),
+                Segment("⚠", red),
+                Segment("\ufe0f"),
+                Segment(" "),
+                Segment("│"),
+            ]
+        )
+        == 9
+    )
+
+    # Empty non-control segment between halves does NOT break the grapheme
+    assert (
+        Segment.get_line_length(
+            [Segment("⚠", red), Segment("", green), Segment("\ufe0f")]
+        )
+        == 2
+    )
+    assert (
+        Segment.get_line_length(
+            [Segment("👨\u200d"), Segment("", green), Segment("👧", blue)]
+        )
+        == 2
+    )
+
+    # get_shape matches cross-segment line lengths
+    assert Segment.get_shape(
+        [
+            [Segment("⚠", red), Segment("\ufe0f")],
+            [Segment("👨\u200d"), Segment("👧", green), Segment(" 家庭")],
+            [Segment("✌", yellow), Segment("\U0001f3fd 胜利")],
+        ]
+    ) == (7, 3)
+
+    # Control segments (non-empty and empty sequences, empty and non-empty text) are hard barriers
+    controls: tuple[Segment, ...] = (
+        Control.home().segment,
+        Segment("", None, [(ControlType.HOME,)]),
+        Segment("ctrl", None, ()),
+        Segment("", None, []),
+    )
+    for ctrl in controls:
+        assert (
+            Segment.get_line_length([Segment("⚠", red), ctrl, Segment("\ufe0f")]) == 1
+        )
+        assert (
+            Segment.get_line_length([Segment("👨\u200d"), ctrl, Segment("👧", blue)])
+            == 4
+        )
+        assert (
+            Segment.get_line_length([Segment("✌", yellow), ctrl, Segment("\U0001f3fd")])
+            == 1
+        )
+
+
+def test_cross_segment_grapheme_adjust_line_length_and_crop() -> None:
+    """adjust_line_length and _crop_line preserve grapheme integrity and visual width across styles."""
+    red = Style(color="red")
+    blue = Style(color="blue")
+    green = Style(color="green")
+    yellow = Style(color="yellow")
+    pad_style = Style(bgcolor="blue")
+    ctrl = Control.home().segment
+
+    # Repro 5: VS16 split cropped to 1 cell -> single space with base style
+    vs16_line = [Segment("⚠", red), Segment("\ufe0f")]
+    assert Segment.adjust_line_length(vs16_line, 1) == [Segment(" ", red)]
+    assert Segment.get_line_length(Segment.adjust_line_length(vs16_line, 1)) == 1
+    assert Segment.adjust_line_length(vs16_line, 2) == vs16_line
+    assert Segment.adjust_line_length(vs16_line, 3, style=pad_style) == [
+        Segment("⚠", red),
+        Segment("\ufe0f"),
+        Segment(" ", pad_style),
+    ]
+
+    # Repro 5: combining mark split cropped to 1 cell keeps "\u0301"
+    combining_line = [Segment("e", red), Segment("\u0301", blue), Segment("x")]
+    assert Segment.adjust_line_length(combining_line, 1) == [
+        Segment("e", red),
+        Segment("\u0301", blue),
+    ]
+    assert Segment.adjust_line_length(combining_line, 2) == combining_line
+
+    # Repro 2: ZWJ split with CJK keeps full text at width 7 and crops accurately below 7
+    zwj_line = [Segment("👨\u200d"), Segment("👧", green), Segment(" 家庭")]
+    assert Segment.adjust_line_length(zwj_line, 7) == zwj_line
+    assert Segment.adjust_line_length(zwj_line, 5) == [
+        Segment("👨\u200d"),
+        Segment("👧", green),
+        Segment(" 家"),
+    ]
+    assert Segment.adjust_line_length(zwj_line, 4) == [
+        Segment("👨\u200d"),
+        Segment("👧", green),
+        Segment("  "),
+    ]
+    assert Segment.adjust_line_length(zwj_line, 2) == [
+        Segment("👨\u200d"),
+        Segment("👧", green),
+    ]
+    assert Segment.adjust_line_length(zwj_line, 1) == [Segment(" ")]
+
+    # Repro 3: skin-tone modifier split
+    skin_line = [Segment("✌", yellow), Segment("\U0001f3fd 胜利")]
+    assert Segment.adjust_line_length(skin_line, 7) == skin_line
+    assert Segment.adjust_line_length(skin_line, 2) == [
+        Segment("✌", yellow),
+        Segment("\U0001f3fd"),
+    ]
+    assert Segment.adjust_line_length(skin_line, 1) == [Segment(" ", yellow)]
+
+    # Regional Indicator pair split across styles
+    ri_line = [Segment("🇨", red), Segment("🇳", blue)]
+    assert Segment.adjust_line_length(ri_line, 2) == ri_line
+    assert Segment.adjust_line_length(ri_line, 1) == [Segment(" ", red)]
+
+    # Multi-segment Regional Indicator chain (1 + 2 + 1 = 4 RIs -> 2 flag pairs)
+    ri_chain = [Segment("🇨", red), Segment("🇺🇸", green), Segment("🇬", blue)]
+    assert Segment.get_line_length(ri_chain) == 4
+    assert Segment.adjust_line_length(ri_chain, 3) == [
+        Segment("🇨", red),
+        Segment("🇺 ", green),
+    ]
+
+    # length <= 0 preserves existing behavior (leading controls + empty segment with first non-control style)
+    for zero_or_neg in (0, -2):
+        assert Segment.adjust_line_length([ctrl, *vs16_line], zero_or_neg) == [
+            ctrl,
+            Segment("", red),
+        ]
+        assert Segment.adjust_line_length(combining_line, zero_or_neg) == [
+            Segment("", red)
+        ]
+
+    # Control barrier prevents cross-segment merging during crop
+    assert Segment.adjust_line_length(
+        [Segment("🇨", red), ctrl, Segment("🇳", blue)], 1
+    ) == [Segment("🇨", red)]
+    assert Segment.adjust_line_length(
+        [Segment("⚠", red), ctrl, Segment("\ufe0f")], 1
+    ) == [Segment("⚠", red), ctrl, Segment("\ufe0f")]
+
+    # SubSegment subclass preservation
+    sub_vs16 = [SubSegment("⚠", red), SubSegment("\ufe0f")]
+    sub_cropped = SubSegment.adjust_line_length(sub_vs16, 1)
+    assert sub_cropped == [SubSegment(" ", red)]
+    assert all(type(seg) is SubSegment for seg in sub_cropped)
+
+
+def test_cross_segment_grapheme_divide() -> None:
+    """Segment.divide keeps cross-segment graphemes intact and conserves cell widths."""
+    red = Style(color="red")
+    blue = Style(color="blue")
+    green = Style(color="green")
+    yellow = Style(color="yellow")
+    ctrl = Control.home().segment
+
+    # Repro 6: VS16 split
+    assert list(
+        Segment.divide([Segment("⚠", red), Segment("\ufe0f 警告")], [2, 7])
+    ) == [
+        [Segment("⚠", red), Segment("\ufe0f")],
+        [Segment(" 警告")],
+    ]
+
+    # Repro 6: combining mark split (both 3-segment and 2-segment forms)
+    assert list(
+        Segment.divide(
+            [Segment("e", red), Segment("\u0301", blue), Segment("x")], [1, 2]
+        )
+    ) == [
+        [Segment("e", red), Segment("\u0301", blue)],
+        [Segment("x")],
+    ]
+    assert list(
+        Segment.divide([Segment("e", red), Segment("\u0301x", blue)], [1, 2])
+    ) == [
+        [Segment("e", red), Segment("\u0301", blue)],
+        [Segment("x", blue)],
+    ]
+
+    # Straddling cuts across VS16, ZWJ, skin-tone, and Regional Indicator splits
+    assert list(Segment.divide([Segment("⚠", red), Segment("\ufe0f")], [1, 2])) == [
+        [Segment(" ", red)],
+        [Segment(" ", red)],
+    ]
+    assert list(
+        Segment.divide(
+            [Segment("👨\u200d"), Segment("👧", green), Segment(" 家庭")],
+            [1, 2, 3, 5, 7],
+        )
+    ) == [
+        [Segment(" ")],
+        [Segment(" ")],
+        [Segment(" ")],
+        [Segment("家")],
+        [Segment("庭")],
+    ]
+    assert list(
+        Segment.divide([Segment("✌", yellow), Segment("\U0001f3fd 胜利")], [1, 2, 7])
+    ) == [
+        [Segment(" ", yellow)],
+        [Segment(" ", yellow)],
+        [Segment(" 胜利")],
+    ]
+    assert list(Segment.divide([Segment("🇨", red), Segment("🇳", blue)], [1, 2])) == [
+        [Segment(" ", red)],
+        [Segment(" ", red)],
+    ]
+
+    # Multi-segment RI chain (1 + 2 + 1 RIs) splits on flag pair boundaries
+    ri_chain = [Segment("🇨", red), Segment("🇺🇸", green), Segment("🇬", blue)]
+    assert list(Segment.divide(ri_chain, [2, 4])) == [
+        [Segment("🇨", red), Segment("🇺", green)],
+        [Segment("🇸", green), Segment("🇬", blue)],
+    ]
+    assert list(Segment.divide(ri_chain, [1, 2, 3, 4])) == [
+        [Segment(" ", red)],
+        [Segment(" ", red)],
+        [Segment(" ", green)],
+        [Segment(" ", green)],
+    ]
+
+    # Control barrier blocks cross-segment merging in divide
+    assert list(
+        Segment.divide([Segment("🇨", red), ctrl, Segment("🇳", blue)], [1, 2])
+    ) == [
+        [Segment("🇨", red)],
+        [ctrl, Segment("🇳", blue)],
+    ]
+    assert list(
+        Segment.divide([Segment("⚠", red), ctrl, Segment("\ufe0f")], [1, 1])
+    ) == [
+        [Segment("⚠", red)],
+        [ctrl],
+    ]
+
+    # Empty non-control segment does NOT block cross-segment grapheme in divide
+    assert list(
+        Segment.divide(
+            [Segment("⚠", red), Segment("", green), Segment("\ufe0f 警告")], [2, 7]
+        )
+    ) == [
+        [Segment("⚠", red), Segment("\ufe0f")],
+        [Segment(" 警告")],
+    ]
+
+    # SubSegment preservation in divide
+    sub_divided = list(
+        SubSegment.divide([SubSegment("⚠", red), SubSegment("\ufe0f x")], [2, 4])
+    )
+    assert sub_divided == [
+        [SubSegment("⚠", red), SubSegment("\ufe0f")],
+        [SubSegment(" x")],
+    ]
+    assert all(type(seg) is SubSegment for chunk in sub_divided for seg in chunk)
+
+    # Every single-column cut conserves exact cell width across all cross-segment streams
+    streams: tuple[list[Segment], ...] = (
+        [Segment("⚠", red), Segment("\ufe0f 警告")],
+        [Segment("👨\u200d"), Segment("👧", green), Segment(" 家庭")],
+        [Segment("✌", yellow), Segment("\U0001f3fd 胜利")],
+        [Segment("e", red), Segment("\u0301", blue), Segment("x")],
+        [Segment("🇨", red), Segment("🇳", blue)],
+        ri_chain,
+        [Segment("a⚠", red), Segment("\ufe0f💩", blue)],
+    )
+    for segs in streams:
+        total = Segment.get_line_length(segs)
+        chunks = list(Segment.divide(segs, range(1, total + 1)))
+        assert len(chunks) == total
+        for chunk in chunks:
+            assert Segment.get_line_length(chunk) == 1
+            assert cell_len("".join(s.text for s in chunk)) == 1
+
+
+def test_cross_segment_grapheme_panel_fit_and_table_border_alignment() -> None:
+    """Repros 1, 2, 3: Panel.fit and Table maintain exact border alignment with mid-grapheme styles."""
+    samples: tuple[tuple[Text, str], ...] = (
+        (Text.from_markup("[red]⚠[/red]\ufe0f 警告"), "警告"),
+        (Text.assemble("👨\u200d", ("👧", "green"), " 家庭"), "家庭"),
+        (Text.assemble(("✌", "yellow"), "\U0001f3fd 胜利"), "胜利"),
+        (Text.assemble(("🇨", "red"), ("🇳", "blue"), " 国旗"), "国旗"),
+        (Text.assemble(("e", "red"), ("\u0301", "blue"), " cafe"), "cafe"),
+    )
+
+    for text, expected_substr in samples:
+        buf = io.StringIO()
+        con = Console(
+            file=buf,
+            width=40,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        con.print(Panel.fit(text))
+        rendered_lines = buf.getvalue().splitlines()
+        assert len(rendered_lines) == 3
+        widths = [cell_len(line) for line in rendered_lines]
+        assert (
+            len(set(widths)) == 1
+        ), f"Misaligned Panel.fit for {text!r}: {widths} -> {rendered_lines!r}"
+        assert expected_substr in rendered_lines[1]
+
+        # Also check full ANSI terminal rendering (forces actual style split segments)
+        ansi_con = Console(
+            file=io.StringIO(),
+            width=40,
+            force_terminal=True,
+            color_system="truecolor",
+            legacy_windows=False,
+            _environ={},
+        )
+        panel_lines = ansi_con.render_lines(Panel.fit(text), pad=False)
+        assert len(panel_lines) == 3
+        panel_widths = [Segment.get_line_length(line) for line in panel_lines]
+        plain_widths = [
+            cell_len("".join(seg.text for seg in line if seg.control is None))
+            for line in panel_lines
+        ]
+        assert len(set(panel_widths)) == 1
+        assert panel_widths == plain_widths
+        assert expected_substr in "".join(seg.text for seg in panel_lines[1])
+
+    # Table with all cross-segment grapheme cases aligns every border line identically
+    for table_width in (40, 18):
+        table = Table(title="Cross-Segment Graphemes")
+        table.add_column("Case")
+        table.add_column("Content")
+        for idx, (text, _substr) in enumerate(samples):
+            table.add_row(f"#{idx + 1}", text)
+
+        table_con = Console(
+            file=io.StringIO(),
+            width=table_width,
+            force_terminal=True,
+            color_system="truecolor",
+            legacy_windows=False,
+            _environ={},
+        )
+        rendered_table_lines = table_con.render_lines(table, pad=False)
+        assert rendered_table_lines
+        seg_widths = [Segment.get_line_length(line) for line in rendered_table_lines]
+        vis_widths = [
+            cell_len("".join(seg.text for seg in line if seg.control is None))
+            for line in rendered_table_lines
+        ]
+        assert (
+            len(set(vis_widths)) == 1
+        ), f"Misaligned Table at width={table_width}: {vis_widths}"
+        assert seg_widths == vis_widths
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_cross_segment_grapheme_all_21_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    unicode_version: str,
+) -> None:
+    """Cross-segment get_line_length, adjust_line_length, split_and_crop_lines, and divide stay exact across all 21 versions."""
+    assert len(VERSIONS) == 21
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+
+    red = Style(color="red")
+    blue = Style(color="blue")
+    green = Style(color="green")
+    yellow = Style(color="yellow")
+    bold = Style(bold=True)
+    pad_style = Style(bgcolor="blue")
+
+    lines: tuple[list[Segment], ...] = (
+        [Segment("⚠", red), Segment("\ufe0f")],
+        [Segment("👨\u200d"), Segment("👧", green), Segment(" 家庭")],
+        [Segment("✌", yellow), Segment("\U0001f3fd")],
+        [Segment("🇨", red), Segment("🇳", blue)],
+        [Segment("e", red), Segment("\u0301", blue), Segment("x")],
+        [Segment("a", bold), Segment("\u200d😀", bold)],
+    )
+
+    for sample_line in lines:
+        joined = "".join(seg.text for seg in sample_line)
+        expected_width = cell_len(joined, unicode_version)
+        assert Segment.get_line_length(sample_line) == expected_width
+
+        for target in (0, 1, 2, 3, 5, 7):
+            adjusted = Segment.adjust_line_length(
+                sample_line, target, style=pad_style, pad=True
+            )
+            assert Segment.get_line_length(adjusted) == target
+            assert (
+                cell_len("".join(seg.text for seg in adjusted), unicode_version)
+                == target
+            )
+
+        # Single-column divide conserves exact cell width
+        if expected_width > 0:
+            chunks = list(Segment.divide(sample_line, range(1, expected_width + 1)))
+            assert len(chunks) == expected_width
+            for chunk in chunks:
+                assert Segment.get_line_length(chunk) == 1
+                assert (
+                    cell_len("".join(seg.text for seg in chunk), unicode_version) == 1
+                )
+
+    # Multi-line stream split_and_crop_lines parity with _ForcedSlowSegment
+    stream: list[Segment] = [
+        Segment("⚠", red),
+        Segment("\ufe0f 警告\n"),
+        Segment("👨\u200d"),
+        Segment("👧", green),
+        Segment(" 家庭\n"),
+        Segment("✌", yellow),
+        Segment("\U0001f3fd 胜利\n"),
+        Segment("🇨", red),
+        Segment("🇳", blue),
+        Segment("\n"),
+        Segment("e", red),
+        Segment("\u0301", blue),
+        Segment("x"),
+    ]
+    slow_stream: list[Segment] = [
+        _ForcedSlowSegment(s.text, s.style, s.control) for s in stream
+    ]
+    for length in (0, 1, 2, 3, 5, 7):
+        for pad in (False, True):
+            for include_new_lines in (False, True):
+                fast_out = list(
+                    Segment.split_and_crop_lines(
+                        stream,
+                        length,
+                        style=pad_style,
+                        pad=pad,
+                        include_new_lines=include_new_lines,
+                    )
+                )
+                slow_out = list(
+                    _ForcedSlowSegment.split_and_crop_lines(
+                        slow_stream,
+                        length,
+                        style=pad_style,
+                        pad=pad,
+                        include_new_lines=include_new_lines,
+                    )
+                )
+                assert _segments_as_tuples(fast_out) == _segments_as_tuples(slow_out)
+                if pad and not include_new_lines:
+                    for out_line in fast_out:
+                        assert Segment.get_line_length(out_line) == length
+                        assert (
+                            cell_len(
+                                "".join(seg.text for seg in out_line), unicode_version
+                            )
+                            == length
+                        )
