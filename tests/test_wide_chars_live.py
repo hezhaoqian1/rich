@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import re
+import sys
 
 import pytest
 
 from rich.cells import cell_len
-from rich.console import Console
+from rich.console import Console, ConsoleRenderable, RenderHook
+from rich.file_proxy import FileProxy
 from rich.live import Live
 from rich.live_render import LiveRender, VerticalOverflowMethod
 from rich.panel import Panel
@@ -286,3 +289,201 @@ def test_live_render_ellipsis_respects_console_print_width() -> None:
     assert live_render._shape == (30, 6)
     # 30-cell width: 13 spaces + "..." + 14 spaces
     assert lines[-1] == f"{' ' * 13}...{' ' * 14}"
+
+
+def _normalize_osc8_ids(text: str) -> str:
+    return re.sub(r"\x1b\]8;id=\d+;", "\x1b]8;id=ID;", text)
+
+
+def test_file_proxy_flush_brackets_not_parsed_as_markup() -> None:
+    """FileProxy.flush() must print literal brackets without Rich markup parsing."""
+    flush_buf = io.StringIO()
+    flush_console = Console(
+        file=flush_buf,
+        width=40,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    flush_proxy = FileProxy(flush_console, flush_buf)
+    flush_proxy.write("[/tmp/测试.txt]")
+    flush_proxy.flush()
+    flush_proxy.write("[bold]中文日志[/bold]")
+    flush_proxy.flush()
+
+    write_buf = io.StringIO()
+    write_console = Console(
+        file=write_buf,
+        width=40,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    write_proxy = FileProxy(write_console, write_buf)
+    write_proxy.write("[/tmp/测试.txt]\n[bold]中文日志[/bold]\n")
+
+    assert flush_buf.getvalue() == "[/tmp/测试.txt]\n[bold]中文日志[/bold]\n"
+    assert flush_buf.getvalue() == write_buf.getvalue()
+
+
+def test_file_proxy_flush_decodes_sgr_and_osc8_chinese() -> None:
+    """FileProxy.flush() must decode SGR colors and OSC-8 hyperlinks via AnsiDecoder."""
+    sgr_line = "\x1b[31m红色中文\x1b[0m"
+    osc8_line = "\x1b]8;;https://example.com\x1b\\中文\x1b]8;;\x1b\\"
+
+    # Colorless narrow console: ANSI escapes stripped and visible cell width used for wrapping.
+    plain_buf = io.StringIO()
+    plain_console = Console(
+        file=plain_buf,
+        width=10,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    plain_proxy = FileProxy(plain_console, plain_buf)
+    plain_proxy.write(sgr_line)
+    plain_proxy.flush()
+    plain_proxy.write(osc8_line)
+    plain_proxy.flush()
+    assert plain_buf.getvalue() == "红色中文\n中文\n"
+
+    # Truecolor narrow console (width=8): 8-cell SGR line & 4-cell OSC-8 line must not wrap.
+    color_flush_buf = io.StringIO()
+    color_flush_console = Console(
+        file=color_flush_buf,
+        width=8,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    color_flush_proxy = FileProxy(color_flush_console, color_flush_buf)
+    color_flush_proxy.write(sgr_line)
+    color_flush_proxy.flush()
+    color_flush_proxy.write(osc8_line)
+    color_flush_proxy.flush()
+
+    color_write_buf = io.StringIO()
+    color_write_console = Console(
+        file=color_write_buf,
+        width=8,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    color_write_proxy = FileProxy(color_write_console, color_write_buf)
+    color_write_proxy.write(f"{sgr_line}\n{osc8_line}\n")
+
+    assert _normalize_osc8_ids(color_flush_buf.getvalue()) == _normalize_osc8_ids(
+        color_write_buf.getvalue()
+    )
+    rendered_lines = color_flush_buf.getvalue().splitlines()
+    assert len(rendered_lines) == 2
+    assert rendered_lines[0] == "\x1b[31m红色中文\x1b[0m"
+    assert re.fullmatch(
+        r"\x1b\]8;id=\d+;https://example\.com\x1b\\中文\x1b\]8;;\x1b\\",
+        rendered_lines[1],
+    )
+
+    # SGR state opened before flush() must persist into subsequent write() lines.
+    state_buf = io.StringIO()
+    state_console = Console(
+        file=state_buf,
+        width=20,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    )
+    state_proxy = FileProxy(state_console, state_buf)
+    state_proxy.write("\x1b[31m红")
+    state_proxy.flush()
+    state_proxy.write("色\x1b[0m\n")
+    assert state_buf.getvalue() == "\x1b[31m红\x1b[0m\n\x1b[31m色\x1b[0m\n"
+
+
+def test_file_proxy_flush_clears_buffer_when_print_raises() -> None:
+    """FileProxy.flush() must clear its buffer before console.print() so errors do not replay stale text."""
+
+    class _FailOnceRenderHook(RenderHook):
+        def __init__(self) -> None:
+            self.failed = False
+
+        def process_renderables(
+            self, renderables: list[ConsoleRenderable]
+        ) -> list[ConsoleRenderable]:
+            if not self.failed:
+                self.failed = True
+                raise RuntimeError("transient print failure")
+            return renderables
+
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=40,
+        force_terminal=False,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    console.push_render_hook(_FailOnceRenderHook())
+    proxy = FileProxy(console, buf)
+
+    proxy.write("待刷新中文内容")
+    with pytest.raises(RuntimeError, match="transient print failure"):
+        proxy.flush()
+    assert buf.getvalue() == ""
+
+    # Subsequent flush must not replay the failed line, nor leak it into later writes.
+    proxy.flush()
+    assert buf.getvalue() == ""
+    proxy.write("后续新行\n")
+    assert buf.getvalue() == "后续新行\n"
+
+
+def test_live_redirect_stdout_flush_matches_newline_write() -> None:
+    """Live(redirect_stdout=True) flushing a partial bracket/ANSI line must match newline-terminated write()."""
+    payload = (
+        "[/tmp/测试.txt] \x1b[32m状态正常\x1b[0m "
+        "\x1b]8;;https://example.com\x1b\\文档\x1b]8;;\x1b\\"
+    )
+
+    def _run_live(*, use_flush: bool) -> str:
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=50,
+            height=10,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            _environ={},
+        )
+        with Live(
+            Panel("中文实时面板"),
+            console=console,
+            auto_refresh=False,
+            redirect_stdout=True,
+            redirect_stderr=False,
+        ):
+            assert isinstance(sys.stdout, FileProxy)
+            if use_flush:
+                print(payload, end="", flush=True)
+            else:
+                print(payload)
+        return buf.getvalue()
+
+    flushed_output = _run_live(use_flush=True)
+    newline_output = _run_live(use_flush=False)
+
+    assert _normalize_osc8_ids(flushed_output) == _normalize_osc8_ids(newline_output)
+    assert "[/tmp/测试.txt]" in flushed_output
+    assert "\x1b[32m状态正常\x1b[0m" in flushed_output
+    assert re.search(
+        r"\x1b\]8;id=\d+;https://example\.com\x1b\\文档\x1b\]8;;\x1b\\",
+        flushed_output,
+    )

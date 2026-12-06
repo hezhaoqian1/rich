@@ -49,9 +49,9 @@ class FileProxy(io.TextIOBase):
 
     def flush(self) -> None:
         output = "".join(self.__buffer)
-        if output:
-            self.__console.print(output)
         del self.__buffer[:]
+        if output:
+            self.__console.print(self.__ansi_decoder.decode_line(output))
 
     def fileno(self) -> int:
         return self.__file.fileno()
