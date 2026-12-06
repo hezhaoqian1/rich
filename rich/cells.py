@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from functools import lru_cache
 from typing import TYPE_CHECKING, Callable, NamedTuple, Sequence
 
@@ -481,6 +482,127 @@ def _cell_len(text: str, unicode_version: str) -> int:
     return _cell_len_resolved(text, resolved_version)
 
 
+def _scan_complex_graphemes(
+    text: str,
+    resolved_version: str,
+    spans: list[CellSpan] | None = None,
+    stop_at: int = -1,
+) -> tuple[int, int, int]:
+    """Scan graphemes with ZWJ/VS16/RI/skin-tone rules using deferred span flushing.
+
+    When ``spans`` is None and ``stop_at >= 0``, stops early before starting a new
+    non-zero-width grapheme once cumulative width reaches ``stop_at``.
+    """
+    narrow_to_wide = _load_cell_table(resolved_version).narrow_to_wide
+    widen_emoji = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
+    pair_regional_indicators = resolved_version not in _PRE_RI_VERSIONS
+    get_char_size = _get_char_size_for_version(resolved_version)
+    append = spans.append if spans is not None else None
+    if stop_at < 0:
+        stop_at = sys.maxsize
+
+    codepoint_count = len(text)
+    index = 0
+    total_width = 0
+    last_measured_character: str | None = None
+    last_character_width = 0
+    span_start = 0
+    span_width = 0
+
+    while index < codepoint_count:
+        character = text[index]
+        if character == "\u200d" or character == "\ufe0f":
+            if not index:
+                # ZWJ or variation selector at the beginning of the string doesn't really make sense.
+                # But handle it, we must.
+                index = 1
+                continue
+            if character == "\u200d":
+                # zero width joiner: only join with the following character if preceded by a visible character.
+                if (
+                    total_width
+                    and index + 1 < codepoint_count
+                    and _can_zwj_join(
+                        joined_character := text[index + 1], pair_regional_indicators
+                    )
+                ):
+                    index += 2
+                    if last_measured_character is not None:
+                        zwj_widen, last_measured_character = (
+                            _zwj_widen_and_vs16_character(
+                                last_measured_character,
+                                joined_character,
+                                narrow_to_wide,
+                                widen_emoji,
+                                get_char_size,
+                            )
+                        )
+                        if zwj_widen:
+                            span_width += zwj_widen
+                            total_width += zwj_widen
+                    last_character_width = 0
+                else:
+                    index += 1
+                    last_measured_character = None
+            else:
+                # variation selector 16
+                index += 1
+                if last_measured_character:
+                    if last_measured_character in narrow_to_wide:
+                        span_width += 1
+                        total_width += 1
+                    last_measured_character = None
+            continue
+
+        if (
+            "\U0001f1e6" <= character <= "\U0001f1ff"
+            and pair_regional_indicators
+            and index + 1 < codepoint_count
+            and "\U0001f1e6" <= text[index + 1] <= "\U0001f1ff"
+        ):
+            # Regional Indicator pair (flag emoji) is an atomic 2-cell grapheme
+            if index:
+                if append is not None:
+                    append((span_start, index, span_width))
+                elif total_width >= stop_at:
+                    return total_width, span_start, index
+            span_start = index
+            index += 2
+            span_width = 2
+            total_width += 2
+            last_measured_character = None
+            continue
+
+        if character_width := get_char_size(character):
+            if index:
+                if append is not None:
+                    append((span_start, index, span_width))
+                elif total_width >= stop_at:
+                    return total_width, span_start, index
+            span_start = index
+            index += 1
+            span_width = character_width
+            total_width += character_width
+            last_measured_character = character
+            last_character_width = character_width
+        else:
+            # Character has zero width: associate with the previous span if one exists
+            if (
+                widen_emoji
+                and character in _SKIN_TONE_MODIFIERS
+                and last_character_width == 1
+                and last_measured_character in _NARROW_EMOJI_MODIFIER_BASES
+            ):
+                span_width += 1
+                total_width += 1
+            index += 1
+            last_measured_character = None
+
+    if index and append is not None:
+        append((span_start, index, span_width))
+    return total_width, span_start, index
+
+
 def split_graphemes(
     text: str, unicode_version: str = "auto"
 ) -> "tuple[list[CellSpan], int]":
@@ -517,12 +639,12 @@ def split_graphemes(
         if unicode_version in _UNICODE_VERSION_SET
         else _resolve_unicode_version(unicode_version)
     )
-    get_char_size = _get_char_size_for_version(resolved_version)
     spans: list[CellSpan] = []
-    append = spans.append
-    total_width = 0
 
     if _complex_grapheme_search(text) is None:
+        get_char_size = _get_char_size_for_version(resolved_version)
+        append = spans.append
+        total_width = 0
         for index, character in enumerate(text):
             if character_width := get_char_size(character):
                 append((index, index + 1, character_width))
@@ -534,126 +656,14 @@ def split_graphemes(
                 append((index, index + 1, 0))
         return (spans, total_width)
 
-    cell_table = _load_cell_table(resolved_version)
-    narrow_to_wide = cell_table.narrow_to_wide
-    widen_emoji = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
-    pair_regional_indicators = resolved_version not in _PRE_RI_VERSIONS
-    codepoint_count = len(text)
-    index = 0
-    last_measured_character: str | None = None
-    last_character_width = 0
-
-    while index < codepoint_count:
-        character = text[index]
-        if character == "\u200d" or character == "\ufe0f":
-            if not spans:
-                # ZWJ or variation selector at the beginning of the string doesn't really make sense.
-                # But handle it, we must.
-                append((index, index := index + 1, 0))
-                continue
-            if character == "\u200d":
-                # zero width joiner
-                # Only join with the following character if preceded by a visible character.
-                # Also handles the case where a ZWJ is at the end of the string, and has nothing to join.
-                zwj_widen = 0
-                if total_width and index < (codepoint_count - 1):
-                    joined_character = text[index + 1]
-                    if _can_zwj_join(joined_character, pair_regional_indicators):
-                        index += 2
-                        if last_measured_character is not None:
-                            zwj_widen, last_measured_character = (
-                                _zwj_widen_and_vs16_character(
-                                    last_measured_character,
-                                    joined_character,
-                                    narrow_to_wide,
-                                    widen_emoji,
-                                    get_char_size,
-                                )
-                            )
-                        last_character_width = 0
-                    else:
-                        index += 1
-                        last_measured_character = None
-                else:
-                    index += 1
-                    last_measured_character = None
-                start, _end, cell_length = spans[-1]
-                if zwj_widen:
-                    cell_length += zwj_widen
-                    total_width += zwj_widen
-                spans[-1] = (start, index, cell_length)
-            else:
-                # variation selector 16
-                index += 1
-                if last_measured_character:
-                    start, _end, cell_length = spans[-1]
-                    if last_measured_character in narrow_to_wide:
-                        cell_length += 1
-                        total_width += 1
-                    last_measured_character = None
-                    spans[-1] = (start, index, cell_length)
-                else:
-                    # No previous character to change the size of.
-                    # Shouldn't occur in practice.
-                    # But handle it, we must.
-                    start, _end, cell_length = spans[-1]
-                    spans[-1] = (start, index, cell_length)
-            continue
-
-        if (
-            "\U0001f1e6" <= character <= "\U0001f1ff"
-            and pair_regional_indicators
-            and index + 1 < codepoint_count
-            and "\U0001f1e6" <= text[index + 1] <= "\U0001f1ff"
-        ):
-            # Regional Indicator pair (flag emoji) is an atomic 2-cell grapheme
-            last_measured_character = None
-            append((index, index := index + 2, 2))
-            total_width += 2
-            continue
-
-        if character_width := get_char_size(character):
-            last_measured_character = character
-            last_character_width = character_width
-            append((index, index := index + 1, character_width))
-            total_width += character_width
-        else:
-            # Character has zero width
-            if spans:
-                # zero width characters are associated with the previous character
-                start, _end, cell_length = spans[-1]
-                if (
-                    widen_emoji
-                    and character in _SKIN_TONE_MODIFIERS
-                    and last_character_width == 1
-                    and last_measured_character in _NARROW_EMOJI_MODIFIER_BASES
-                ):
-                    cell_length += 1
-                    total_width += 1
-                spans[-1] = (start, index := index + 1, cell_length)
-            else:
-                # A zero width character with no prior spans
-                append((index, index := index + 1, 0))
-            last_measured_character = None
-
+    total_width, _, _ = _scan_complex_graphemes(text, resolved_version, spans)
     return (spans, total_width)
 
 
 def _split_text(
     text: str, cell_position: int, unicode_version: str = "auto"
 ) -> tuple[str, str]:
-    """Split text by cell position.
-
-    If the cell position falls within a double width character, it is converted to two spaces.
-
-    Args:
-        text: Text to split.
-        cell_position Offset in cells.
-        unicode_version: Unicode version, `"auto"` to auto detect, `"latest"` for the latest unicode version.
-
-    Returns:
-        Tuple to two split strings.
-    """
+    """Split non-single-cell text by cell position."""
     if cell_position <= 0:
         return "", text
 
@@ -662,115 +672,13 @@ def _split_text(
         if unicode_version in _UNICODE_VERSION_SET
         else _resolve_unicode_version(unicode_version)
     )
-    cell_table = _load_cell_table(resolved_version)
-    narrow_to_wide = cell_table.narrow_to_wide
-    widen_emoji = resolved_version not in _PRE_EMOJI_WIDE_VERSIONS
-    pair_regional_indicators = resolved_version not in _PRE_RI_VERSIONS
-    get_char_size = _get_char_size_for_version(resolved_version)
-
-    codepoint_count = len(text)
-    index = 0
-    total_width = 0
-    last_measured_character: str | None = None
-    last_character_width = 0
-    has_span = False
-    span_start = 0
-    span_end = 0
-
-    while index < codepoint_count:
-        character = text[index]
-        if character == "\u200d" or character == "\ufe0f":
-            if not has_span:
-                has_span = True
-                span_start = index
-                index += 1
-                span_end = index
-                continue
-            if character == "\u200d":
-                if total_width and index < (codepoint_count - 1):
-                    joined_character = text[index + 1]
-                    if _can_zwj_join(joined_character, pair_regional_indicators):
-                        index += 2
-                        if last_measured_character is not None:
-                            zwj_widen, last_measured_character = (
-                                _zwj_widen_and_vs16_character(
-                                    last_measured_character,
-                                    joined_character,
-                                    narrow_to_wide,
-                                    widen_emoji,
-                                    get_char_size,
-                                )
-                            )
-                            total_width += zwj_widen
-                        last_character_width = 0
-                    else:
-                        index += 1
-                        last_measured_character = None
-                else:
-                    index += 1
-                    last_measured_character = None
-                span_end = index
-            else:
-                index += 1
-                if last_measured_character:
-                    if last_measured_character in narrow_to_wide:
-                        total_width += 1
-                    last_measured_character = None
-                span_end = index
-            continue
-
-        if (
-            "\U0001f1e6" <= character <= "\U0001f1ff"
-            and pair_regional_indicators
-            and index + 1 < codepoint_count
-            and "\U0001f1e6" <= text[index + 1] <= "\U0001f1ff"
-        ):
-            if has_span:
-                if total_width == cell_position:
-                    return text[:span_end], text[span_end:]
-                if total_width > cell_position:
-                    return text[:span_start] + " ", " " + text[span_end:]
-            has_span = True
-            span_start = index
-            index += 2
-            span_end = index
-            total_width += 2
-            last_measured_character = None
-            continue
-
-        if character_width := get_char_size(character):
-            if has_span:
-                if total_width == cell_position:
-                    return text[:span_end], text[span_end:]
-                if total_width > cell_position:
-                    return text[:span_start] + " ", " " + text[span_end:]
-            has_span = True
-            span_start = index
-            index += 1
-            span_end = index
-            total_width += character_width
-            last_measured_character = character
-            last_character_width = character_width
-        else:
-            if has_span:
-                if (
-                    widen_emoji
-                    and character in _SKIN_TONE_MODIFIERS
-                    and last_character_width == 1
-                    and last_measured_character in _NARROW_EMOJI_MODIFIER_BASES
-                ):
-                    total_width += 1
-                index += 1
-                span_end = index
-            else:
-                has_span = True
-                span_start = index
-                index += 1
-                span_end = index
-            last_measured_character = None
-
+    total_width, span_start, span_end = _scan_complex_graphemes(
+        text, resolved_version, None, cell_position
+    )
     if total_width > cell_position:
         return text[:span_start] + " ", " " + text[span_end:]
+    if total_width == cell_position:
+        return text[:span_end], text[span_end:]
     return text, ""
 
 
