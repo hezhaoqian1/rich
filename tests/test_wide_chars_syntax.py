@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import io
+from typing import Sequence
 
 import pytest
+from pygments.token import Name, Number
 
 from rich import box
 from rich._unicode_data._versions import VERSIONS
-from rich.cells import cell_len
+from rich.cells import cell_len, split_graphemes
 from rich.color import Color
 from rich.console import Console, OverflowMethod
 from rich.markdown import Markdown
 from rich.measure import Measurement
 from rich.padding import PaddingDimensions
 from rich.panel import Panel
-from rich.syntax import Syntax
+from rich.segment import Segment
+from rich.syntax import PygmentsSyntaxTheme, Syntax
 from rich.table import Table
+from rich.text import _PROTECTED_GRAPHEME_RE
 
 SINGLE_LINE_CJK_CODE = 'msg = "简体中文测试代码片段用于验证表格内语法高亮折行效果 🚀"'
 MULTI_LINE_CJK_CODE = (
@@ -1301,3 +1305,419 @@ def test_syntax_opaque_theme_non_ignore_overflow_modes_unchanged(
         for seg in short_segments
         if seg.text != "\n"
     )
+
+
+def _assert_no_mid_grapheme_segments(
+    segments: Sequence[Segment],
+    expected_graphemes: Sequence[str] = (),
+    unicode_version: str = "auto",
+) -> None:
+    """Assert no Segment boundary splits a protected multi-codepoint grapheme."""
+    text_segments = [seg for seg in segments if not seg.control]
+    full_plain = "".join(seg.text for seg in text_segments)
+    for grapheme in expected_graphemes:
+        expected_count = full_plain.count(grapheme)
+        assert expected_count > 0, f"missing expected grapheme {grapheme!r}"
+        intact_count = sum(seg.text.count(grapheme) for seg in text_segments)
+        assert intact_count == expected_count, (
+            f"grapheme {grapheme!r} split across segments: "
+            f"{[seg.text for seg in text_segments]!r}"
+        )
+
+    for line_segs in Segment.split_lines(text_segments):
+        line_plain = "".join(seg.text for seg in line_segs)
+        if line_plain.isascii() or _PROTECTED_GRAPHEME_RE.search(line_plain) is None:
+            continue
+        graphemes, _ = split_graphemes(line_plain, unicode_version)
+        interior: set[int] = set()
+        for g_start, g_end, _ in graphemes:
+            if (
+                g_end - g_start > 1
+                and _PROTECTED_GRAPHEME_RE.search(line_plain, g_start, g_end)
+                is not None
+            ):
+                interior.update(range(g_start + 1, g_end))
+        offset = 0
+        for seg in line_segs:
+            if offset in interior:
+                raise AssertionError(
+                    f"segment boundary at {offset} splits grapheme in "
+                    f"{[s.text for s in line_segs]!r}"
+                )
+            offset += len(seg.text)
+
+
+def _assert_no_mid_grapheme_sgr(
+    ansi_output: str, plain_output: str, graphemes: Sequence[str]
+) -> None:
+    """Assert no ANSI SGR sequence is emitted inside any expected grapheme."""
+    for grapheme in graphemes:
+        expected_count = plain_output.count(grapheme)
+        assert expected_count > 0, f"missing expected grapheme {grapheme!r}"
+        assert (
+            ansi_output.count(grapheme) == expected_count
+        ), f"mid-grapheme ANSI SGR inside {grapheme!r}: {ansi_output!r}"
+
+
+@pytest.mark.parametrize("theme", ["monokai", "ansi_dark"])
+@pytest.mark.parametrize("line_numbers", [True, False])
+def test_syntax_bash_keycap_graphemes_intact_and_panel_aligned(
+    theme: str, line_numbers: bool
+) -> None:
+    """Bash keycap emoji stay intact in single Segments with aligned Panel.fit borders."""
+    code = "echo 1\ufe0f\u20e3 安装 2\ufe0f\u20e3 启动"
+    keycaps = ("1\ufe0f\u20e3", "2\ufe0f\u20e3")
+    syntax = Syntax(code, "bash", theme=theme, line_numbers=line_numbers)
+
+    console = _make_console(width=60)
+    segments = list(console.render(syntax))
+    _assert_no_mid_grapheme_segments(segments, keycaps)
+    console.print(syntax)
+    _assert_no_mid_grapheme_sgr(
+        console.export_text(clear=False, styles=True),
+        console.export_text(styles=False),
+        keycaps,
+    )
+
+    panel = Panel.fit(syntax, padding=0)
+    panel_console = _make_console(width=60)
+    panel_segments = list(panel_console.render(panel))
+    _assert_no_mid_grapheme_segments(panel_segments, keycaps)
+    panel_console.print(panel)
+    panel_ansi = panel_console.export_text(clear=False, styles=True)
+    panel_plain = panel_console.export_text(styles=False)
+    _assert_no_mid_grapheme_sgr(panel_ansi, panel_plain, keycaps)
+    panel_lines = panel_plain.splitlines()
+    assert len(panel_lines) == 3
+    border_width = cell_len(panel_lines[0])
+    assert all(cell_len(line) == border_width for line in panel_lines)
+
+
+def test_syntax_bash_keycap_line_range_intact() -> None:
+    """Syntax(line_range=...) also keeps keycap emoji intact without mid-grapheme SGR."""
+    code = (
+        "echo 0\ufe0f\u20e3 准备\n"
+        "echo 1\ufe0f\u20e3 安装 2\ufe0f\u20e3 启动\n"
+        "echo 3\ufe0f\u20e3 完成"
+    )
+    keycaps = ("1\ufe0f\u20e3", "2\ufe0f\u20e3")
+    syntax = Syntax(code, "bash", theme="monokai", line_numbers=True, line_range=(2, 2))
+    console = _make_console(width=60)
+    segments = list(console.render(syntax))
+    _assert_no_mid_grapheme_segments(segments, keycaps)
+    console.print(syntax)
+    ansi = console.export_text(clear=False, styles=True)
+    plain = console.export_text(styles=False)
+    assert "准备" not in plain and "完成" not in plain
+    _assert_no_mid_grapheme_sgr(ansi, plain, keycaps)
+
+
+@pytest.mark.parametrize(
+    "theme,expected_width",
+    [("monokai", 20), ("ansi_dark", 19)],
+)
+def test_syntax_markdown_keycap_graphemes_intact_exact_code_width(
+    theme: str, expected_width: int
+) -> None:
+    """Markdown *️⃣ keycaps stay intact in single Segments with exact rendered width."""
+    code = "*\ufe0f\u20e3 第一项 *\ufe0f\u20e3 第二项"
+    keycaps = ("*\ufe0f\u20e3",)
+    syntax = Syntax(code, "markdown", theme=theme, code_width=20)
+
+    console = _make_console(width=40)
+    segments = list(console.render(syntax))
+    _assert_no_mid_grapheme_segments(segments, keycaps)
+    console.print(syntax)
+    ansi = console.export_text(clear=False, styles=True)
+    plain = console.export_text(styles=False)
+    _assert_no_mid_grapheme_sgr(ansi, plain, keycaps)
+    lines = plain.splitlines()
+    assert len(lines) == 1
+    assert cell_len(lines[0]) == expected_width
+    assert lines[0].count("*\ufe0f\u20e3") == 2
+
+
+@pytest.mark.parametrize(
+    "lexer,code,expected_graphemes",
+    [
+        (
+            "bash",
+            "echo #\ufe0f\u20e3 1\ufe0f\u20e3 9\ufe0f\u20e3 *\ufe0f\u20e3 "
+            "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466 "
+            "\U0001f469\u200d\U0001f4bb \U0001f44d\U0001f3fd \U0001f1e8\U0001f1f3",
+            (
+                "#\ufe0f\u20e3",
+                "1\ufe0f\u20e3",
+                "9\ufe0f\u20e3",
+                "*\ufe0f\u20e3",
+                "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466",
+                "\U0001f469\u200d\U0001f4bb",
+                "\U0001f44d\U0001f3fd",
+                "\U0001f1e8\U0001f1f3",
+            ),
+        ),
+        (
+            "markdown",
+            "#\ufe0f\u20e3 标题\n"
+            "*\ufe0f\u20e3 第一项 *\ufe0f\u20e3 第二项\n"
+            "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466 "
+            "\U0001f469\u200d\U0001f4bb \U0001f44d\U0001f3fd \U0001f1e8\U0001f1f3",
+            (
+                "#\ufe0f\u20e3",
+                "*\ufe0f\u20e3",
+                "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466",
+                "\U0001f469\u200d\U0001f4bb",
+                "\U0001f44d\U0001f3fd",
+                "\U0001f1e8\U0001f1f3",
+            ),
+        ),
+        (
+            "python",
+            'msg = "1\ufe0f\u20e3 #\ufe0f\u20e3 *\ufe0f\u20e3 '
+            '\U0001f469\u200d\U0001f4bb \U0001f44d\U0001f3fd \U0001f1e8\U0001f1f3" '
+            "# 2\ufe0f\u20e3",
+            (
+                "1\ufe0f\u20e3",
+                "2\ufe0f\u20e3",
+                "#\ufe0f\u20e3",
+                "*\ufe0f\u20e3",
+                "\U0001f469\u200d\U0001f4bb",
+                "\U0001f44d\U0001f3fd",
+                "\U0001f1e8\U0001f1f3",
+            ),
+        ),
+        (
+            "python",
+            "1\ufe0f\u20e3 + 2\ufe0f\u20e3\n"
+            "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466 "
+            "\U0001f469\u200d\U0001f4bb \U0001f44d\U0001f3fd \U0001f1e8\U0001f1f3",
+            (
+                "1\ufe0f\u20e3",
+                "2\ufe0f\u20e3",
+                "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466",
+                "\U0001f469\u200d\U0001f4bb",
+                "\U0001f44d\U0001f3fd",
+                "\U0001f1e8\U0001f1f3",
+            ),
+        ),
+        (
+            "json",
+            '{"step": "1\ufe0f\u20e3", "tag": "#\ufe0f\u20e3", '
+            '"team": "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466", '
+            '"dev": "\U0001f469\u200d\U0001f4bb", '
+            '"ok": "\U0001f44d\U0001f3fd", "flag": "\U0001f1e8\U0001f1f3"}',
+            (
+                "1\ufe0f\u20e3",
+                "#\ufe0f\u20e3",
+                "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466",
+                "\U0001f469\u200d\U0001f4bb",
+                "\U0001f44d\U0001f3fd",
+                "\U0001f1e8\U0001f1f3",
+            ),
+        ),
+        (
+            "yaml",
+            "step: 1\ufe0f\u20e3\ntag: #\ufe0f\u20e3\nstar: *\ufe0f\u20e3\n"
+            "flag: \U0001f1e8\U0001f1f3",
+            ("1\ufe0f\u20e3", "#\ufe0f\u20e3", "*\ufe0f\u20e3", "\U0001f1e8\U0001f1f3"),
+        ),
+    ],
+    ids=["bash", "markdown", "python_str", "python_error_tokens", "json", "yaml"],
+)
+def test_syntax_keycap_zwj_skintone_flag_across_lexers(
+    lexer: str, code: str, expected_graphemes: tuple[str, ...]
+) -> None:
+    """Keycaps, ZWJ, skin-tone, and flag emoji stay intact across Pygments lexers."""
+    panel = Panel.fit(
+        Syntax(code, lexer, theme="monokai", line_numbers=True), padding=0
+    )
+    console = _make_console(width=100)
+    segments = list(console.render(panel))
+    _assert_no_mid_grapheme_segments(segments, expected_graphemes)
+    console.print(panel)
+    ansi = console.export_text(clear=False, styles=True)
+    plain = console.export_text(styles=False)
+    _assert_no_mid_grapheme_sgr(ansi, plain, expected_graphemes)
+    lines = plain.splitlines()
+    border_width = cell_len(lines[0])
+    assert all(cell_len(line) == border_width for line in lines)
+
+
+@pytest.mark.parametrize("width", [10, 11, 12, 14, 18])
+@pytest.mark.parametrize(
+    "lexer,code,expected_graphemes",
+    [
+        (
+            "bash",
+            "echo 1\ufe0f\u20e3 安装 2\ufe0f\u20e3 启动 3\ufe0f\u20e3 验证",
+            ("1\ufe0f\u20e3", "2\ufe0f\u20e3", "3\ufe0f\u20e3"),
+        ),
+        (
+            "markdown",
+            "*\ufe0f\u20e3 第一项 *\ufe0f\u20e3 第二项 *\ufe0f\u20e3 第三项",
+            ("*\ufe0f\u20e3",),
+        ),
+    ],
+    ids=["bash", "markdown"],
+)
+def test_syntax_grapheme_word_wrap_intact(
+    width: int, lexer: str, code: str, expected_graphemes: tuple[str, ...]
+) -> None:
+    """word_wrap=True keeps protected emoji graphemes intact with exact padded widths."""
+    syntax = Syntax(code, lexer, theme="monokai", word_wrap=True)
+    console = _make_console(width=width)
+    segments = list(console.render(syntax))
+    _assert_no_mid_grapheme_segments(segments, expected_graphemes)
+    console.print(syntax)
+    ansi = console.export_text(clear=False, styles=True)
+    plain = console.export_text(styles=False)
+    _assert_no_mid_grapheme_sgr(ansi, plain, expected_graphemes)
+    lines = plain.splitlines()
+    assert all(cell_len(line) == width for line in lines)
+
+
+def test_syntax_grapheme_code_width_crop_and_stylized_ranges() -> None:
+    """code_width cropping drops whole keycaps cleanly and stylized_ranges compose intact."""
+    # Crop directly through the second *️⃣ (cells 10..12) at code_width=11
+    md_syntax = Syntax(
+        "*\ufe0f\u20e3 第一项 *\ufe0f\u20e3 第二项",
+        "markdown",
+        theme="monokai",
+        code_width=11,
+    )
+    md_console = _make_console(width=30)
+    md_segments = list(md_console.render(md_syntax))
+    _assert_no_mid_grapheme_segments(md_segments, ("*\ufe0f\u20e3",))
+    md_console.print(md_syntax)
+    md_line = md_console.export_text(styles=False).splitlines()[0]
+    assert md_line == "*\ufe0f\u20e3 第一项  "
+    assert cell_len(md_line) == 11
+
+    # Crop directly through 1️⃣ (cells 5..7) at code_width=6
+    bash_crop = Syntax(
+        "echo 1\ufe0f\u20e3 安装 2\ufe0f\u20e3 启动",
+        "bash",
+        theme="monokai",
+        code_width=6,
+    )
+    bash_console = _make_console(width=30)
+    bash_crop_segs = list(bash_console.render(bash_crop))
+    _assert_no_mid_grapheme_segments(bash_crop_segs)
+    bash_console.print(bash_crop)
+    bash_line = bash_console.export_text(styles=False).splitlines()[0]
+    assert bash_line == "echo  "
+    assert cell_len(bash_line) == 6
+
+    # stylize_range + background_color on intact keycaps
+    styled_syntax = Syntax(
+        "echo 1\ufe0f\u20e3 安装 2\ufe0f\u20e3 启动",
+        "bash",
+        theme="monokai",
+        background_color="#111111",
+    )
+    styled_syntax.stylize_range("underline", (1, 0), (1, 4))
+    styled_syntax.stylize_range("bold", (1, 5), (1, 8))
+    styled_console = _make_console(width=40)
+    styled_segs = list(styled_console.render(styled_syntax))
+    _assert_no_mid_grapheme_segments(styled_segs, ("1\ufe0f\u20e3", "2\ufe0f\u20e3"))
+    expected_bg = Color.parse("#111111")
+    assert all(
+        seg.style is not None and seg.style.bgcolor == expected_bg
+        for seg in styled_segs
+        if seg.text != "\n"
+    )
+    echo_segs = [seg for seg in styled_segs if seg.text == "echo"]
+    assert echo_segs and echo_segs[0].style is not None and echo_segs[0].style.underline
+    keycap1_segs = [seg for seg in styled_segs if "1\ufe0f\u20e3" in seg.text]
+    assert (
+        len(keycap1_segs) == 1
+        and keycap1_segs[0].text == "1\ufe0f\u20e3"
+        and keycap1_segs[0].style is not None
+        and keycap1_segs[0].style.bold
+    )
+    keycap2_segs = [seg for seg in styled_segs if "2\ufe0f\u20e3" in seg.text]
+    assert (
+        len(keycap2_segs) == 1
+        and keycap2_segs[0].style is not None
+        and not keycap2_segs[0].style.bold
+    )
+
+
+def test_syntax_ascii_and_cjk_number_highlighting_unchanged() -> None:
+    """Plain ASCII/CJK numbers keep Number token styling, and '12️⃣' splits before '2️⃣'."""
+    theme = PygmentsSyntaxTheme("monokai")
+    number_color = theme.get_style_for_token(Number).color
+    builtin_color = theme.get_style_for_token(Name.Builtin).color
+
+    console = _make_console(width=40)
+    plain_segs = list(
+        console.render(Syntax("echo 123 安装 456", "bash", theme="monokai"))
+    )
+    by_text = {seg.text: seg.style for seg in plain_segs if seg.text.strip()}
+    assert by_text["echo"] is not None and by_text["echo"].color == builtin_color
+    assert by_text["123"] is not None and by_text["123"].color == number_color
+    assert by_text["456"] is not None and by_text["456"].color == number_color
+    assert "安装" in by_text
+
+    # Adjacent leading digit '1' stays Number while keycap '2️⃣' remains intact
+    mixed_segs = list(
+        console.render(Syntax("echo 12\ufe0f\u20e3", "bash", theme="monokai"))
+    )
+    _assert_no_mid_grapheme_segments(mixed_segs, ("2\ufe0f\u20e3",))
+    one_segs = [seg for seg in mixed_segs if seg.text == "1"]
+    assert (
+        len(one_segs) == 1
+        and one_segs[0].style is not None
+        and one_segs[0].style.color == number_color
+    )
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_syntax_protected_graphemes_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Token snapping preserves protected graphemes and Panel widths across all 21 Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    major = int(unicode_version.split(".", 1)[0])
+    cases: list[tuple[str, str, tuple[str, ...]]] = [
+        (
+            "bash",
+            "echo 1\ufe0f\u20e3 安装 2\ufe0f\u20e3 启动",
+            ("1\ufe0f\u20e3", "2\ufe0f\u20e3"),
+        ),
+        (
+            "markdown",
+            "*\ufe0f\u20e3 第一项 *\ufe0f\u20e3 第二项",
+            ("*\ufe0f\u20e3",),
+        ),
+        (
+            "python",
+            "1\ufe0f\u20e3 + 2\ufe0f\u20e3\n"
+            "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466 "
+            "\U0001f469\u200d\U0001f4bb \U0001f44d\U0001f3fd \U0001f1e8\U0001f1f3",
+            (
+                "1\ufe0f\u20e3",
+                "2\ufe0f\u20e3",
+                "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466",
+                "\U0001f469\u200d\U0001f4bb",
+                *(("\U0001f44d\U0001f3fd",) if major >= 8 else ()),
+                *(("\U0001f1e8\U0001f1f3",) if major >= 6 else ()),
+            ),
+        ),
+    ]
+    for lexer, code, expected in cases:
+        panel = Panel.fit(
+            Syntax(code, lexer, theme="monokai", line_numbers=True), padding=0
+        )
+        console = _make_console(width=60)
+        segments = list(console.render(panel))
+        _assert_no_mid_grapheme_segments(
+            segments, expected, unicode_version=unicode_version
+        )
+        console.print(panel)
+        ansi = console.export_text(clear=False, styles=True)
+        plain = console.export_text(styles=False)
+        _assert_no_mid_grapheme_sgr(ansi, plain, expected)
+        lines = plain.splitlines()
+        border_width = cell_len(lines[0], unicode_version)
+        assert all(cell_len(line, unicode_version) == border_width for line in lines)

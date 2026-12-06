@@ -33,13 +33,19 @@ from rich.containers import Lines
 from rich.padding import Padding, PaddingDimensions
 
 from ._loop import loop_first
-from .cells import cell_len
+from .cells import cell_len, split_graphemes
 from .color import Color, blend_rgb
 from .jupyter import JupyterMixin
 from .measure import Measurement
 from .segment import Segment, Segments
 from .style import Style, StyleType
-from .text import Text
+from .text import (
+    _CONTROL_CHARS_RE,
+    _PROTECTED_GRAPHEME_RE,
+    Span,
+    Text,
+    _may_split_grapheme,
+)
 
 TokenType = tuple[str, ...]
 
@@ -533,6 +539,7 @@ class Syntax(JupyterMixin):
                     (token, _get_theme_style(token_type))
                     for token_type, token in lexer.get_tokens(code)
                 )
+            _snap_spans_to_grapheme_boundaries(text)
             if self.background_color is not None:
                 text.stylize(f"on {self.background_color}")
 
@@ -897,6 +904,74 @@ def _expand_tabs(code: str, tab_size: int) -> str:
                 col += spaces
         chunks[chunk_index] = "".join(expanded)
     return "".join(chunks)
+
+
+def _add_protected_grapheme_starts(
+    snap_to: dict[int, int], chunk: str, chunk_start: int
+) -> None:
+    """Map interior offsets of protected multi-codepoint graphemes to their start."""
+    if chunk.isascii() or _PROTECTED_GRAPHEME_RE.search(chunk) is None:
+        return
+    graphemes, _ = split_graphemes(chunk)
+    search_protected = _PROTECTED_GRAPHEME_RE.search
+    for g_start, g_end, _ in graphemes:
+        if g_end - g_start > 1 and search_protected(chunk, g_start, g_end) is not None:
+            abs_start = chunk_start + g_start
+            for offset in range(abs_start + 1, chunk_start + g_end):
+                snap_to[offset] = abs_start
+
+
+def _protected_grapheme_starts(plain: str) -> dict[int, int]:
+    """Return mapping from interior indices of protected graphemes to grapheme start."""
+    snap_to: dict[int, int] = {}
+    chunk_start = 0
+    for match in _CONTROL_CHARS_RE.finditer(plain):
+        chunk_end = match.start()
+        if chunk_end > chunk_start:
+            _add_protected_grapheme_starts(
+                snap_to, plain[chunk_start:chunk_end], chunk_start
+            )
+        chunk_start = match.end()
+    if chunk_start < len(plain):
+        chunk = plain[chunk_start:] if chunk_start else plain
+        _add_protected_grapheme_starts(snap_to, chunk, chunk_start)
+    return snap_to
+
+
+def _snap_spans_to_grapheme_boundaries(text: Text) -> None:
+    """Snap span boundaries inside protected graphemes to the grapheme start."""
+    spans = text.spans
+    if not spans:
+        return
+    plain = text.plain
+    if plain.isascii() or _PROTECTED_GRAPHEME_RE.search(plain) is None:
+        return
+    plain_len = len(plain)
+    may_split = _may_split_grapheme
+    snap_to: dict[int, int] | None = None
+    updated: list[Span] | None = None
+    _Span = Span
+    for index, span in enumerate(spans):
+        start, end, style = span
+        if snap_to is None:
+            if not (
+                may_split(plain, start, plain_len) or may_split(plain, end, plain_len)
+            ):
+                continue
+            snap_to = _protected_grapheme_starts(plain)
+            if not snap_to:
+                return
+        new_start = snap_to.get(start, start)
+        new_end = snap_to.get(end, end)
+        if new_start != start or new_end != end:
+            if updated is None:
+                updated = spans[:index]
+            if new_start < new_end:
+                updated.append(_Span(new_start, new_end, style))
+        elif updated is not None:
+            updated.append(span)
+    if updated is not None:
+        spans[:] = updated
 
 
 def _get_code_index_for_syntax_position(
