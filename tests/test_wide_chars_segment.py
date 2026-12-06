@@ -40,6 +40,7 @@ from rich.pretty import Pretty, pretty_repr
 from rich.screen import Screen
 from rich.segment import ControlCode, ControlType, Segment, Segments
 from rich.style import Style
+from rich.styled import Styled
 from rich.table import Table
 from rich.text import Text
 
@@ -2955,25 +2956,52 @@ def test_apply_style_preserves_winning_osc8_link_id() -> None:
     assert distinct_pre[0].style._link_id == original_id
     assert distinct_pre[1].style._link_id == other_link._link_id
 
-    # Pre-style WITH link: adds fresh distinct _link_ids to unlinked segs, yields to inner link
+    # Pre-style WITH link: mints one shared fresh _link_id per call, yields to inner links
     outer_link = Style(link="https://outer.example")
+    outer_orig_id = outer_link._link_id
+    same_url_inner = Style(link="https://outer.example")
     mixed_pre = list(
         Segment.apply_style(
             [
                 Segment("plain", None),
+                Segment("null", Style.null()),
                 Segment("bold", Style(bold=True)),
                 Segment("inner", shared_link),
+                Segment("same_inner", same_url_inner),
             ],
             style=outer_link,
         )
     )
-    s_plain, s_bold, s_inner = (seg.style for seg in mixed_pre)
-    assert s_plain is not None and s_bold is not None and s_inner is not None
-    assert s_plain.link == s_bold.link == "https://outer.example"
-    assert s_plain._link_id != "" and s_bold._link_id != ""
-    assert s_plain._link_id != s_bold._link_id
+    s_plain, s_null, s_bold, s_inner, s_same_inner = (seg.style for seg in mixed_pre)
+    assert (
+        s_plain is not None
+        and s_null is not None
+        and s_bold is not None
+        and s_inner is not None
+        and s_same_inner is not None
+    )
+    assert s_plain.link == s_null.link == s_bold.link == "https://outer.example"
+    assert s_bold.bold is True
+    assert s_plain._link_id == s_null._link_id == s_bold._link_id
+    assert s_plain._link_id not in ("", outer_orig_id, original_id)
     assert s_inner.link == "https://example.com"
     assert s_inner._link_id == original_id
+    assert s_same_inner.link == "https://outer.example"
+    assert s_same_inner._link_id == same_url_inner._link_id
+    assert s_same_inner._link_id != s_plain._link_id
+    assert outer_link._link_id == outer_orig_id
+
+    # A separate apply_style call with the same outer_link mints a distinct fresh _link_id
+    second_pre = list(
+        Segment.apply_style(
+            [Segment("plain2", None), Segment("bold2", Style(bold=True))],
+            style=outer_link,
+        )
+    )
+    assert second_pre[0].style is not None and second_pre[1].style is not None
+    assert second_pre[0].style._link_id == second_pre[1].style._link_id
+    assert second_pre[0].style._link_id not in ("", outer_orig_id, s_plain._link_id)
+    assert outer_link._link_id == outer_orig_id
 
     # Post-style without link preserves segment _link_id and styles None/null segments
     post_italic = Style(italic=True)
@@ -2998,17 +3026,106 @@ def test_apply_style_preserves_winning_osc8_link_id() -> None:
     assert post_out[3].style == post_italic
     assert post_out[4].style == post_italic
 
-    # Post-style WITH link overrides segment link with a fresh _link_id
-    post_link = Style(link="https://post.example")
+    # Post-style WITH link overrides all segments with one shared fresh _link_id per call
+    post_link = Style.parse("link https://post.example")
+    post_orig_id = post_link._link_id
     override_out = list(
-        Segment.apply_style([Segment("中文", shared_link)], post_style=post_link)
+        Segment.apply_style(
+            [
+                Segment("none", None),
+                Segment("null", Style.null()),
+                Segment("bold", Style(bold=True)),
+                Segment("中文", shared_link),
+            ],
+            post_style=post_link,
+        )
     )
-    assert override_out[0].style is not None
-    assert override_out[0].style.link == "https://post.example"
-    assert override_out[0].style._link_id not in ("", original_id)
+    override_styles = [seg.style for seg in override_out]
+    assert all(s is not None for s in override_styles)
+    assert all(s is not post_link for s in override_styles)
+    assert all(
+        s is not None and s.link == "https://post.example" for s in override_styles
+    )
+    override_ids = {s._link_id for s in override_styles if s is not None}
+    assert len(override_ids) == 1
+    post_call1_id = next(iter(override_ids))
+    assert post_call1_id not in ("", post_orig_id, original_id)
+    assert post_link._link_id == post_orig_id
+    assert Style.parse("link https://post.example") is post_link
 
-    # Combined pre-style + non-link post-style preserves _link_id and control segments stay unstyled
+    # A separate post_style call mints a distinct fresh _link_id
+    override_out2 = list(
+        Segment.apply_style(
+            [Segment("none2", None), Segment("中文2", shared_link)],
+            post_style=post_link,
+        )
+    )
+    assert override_out2[0].style is not None and override_out2[1].style is not None
+    assert override_out2[0].style._link_id == override_out2[1].style._link_id
+    assert override_out2[0].style._link_id not in (
+        "",
+        post_orig_id,
+        post_call1_id,
+        original_id,
+    )
+    assert post_link._link_id == post_orig_id
+
+    # Combined linked pre-style + unlinked post-style keeps one outer _link_id and preserves inner
     ctrl: list[ControlCode] = [(ControlType.HOME,)]
+    linked_pre_unlinked_post = list(
+        Segment.apply_style(
+            [
+                Segment("plain", None),
+                Segment("bold", Style(bold=True)),
+                Segment("inner", shared_link),
+                Segment("", shared_link, ctrl),
+            ],
+            style=outer_link,
+            post_style=Style(underline=True),
+        )
+    )
+    lp_plain, lp_bold, lp_inner = (seg.style for seg in linked_pre_unlinked_post[:3])
+    assert lp_plain is not None and lp_bold is not None and lp_inner is not None
+    assert (
+        lp_plain.underline is True
+        and lp_bold.underline is True
+        and lp_bold.bold is True
+    )
+    assert lp_plain.link == lp_bold.link == "https://outer.example"
+    assert lp_plain._link_id == lp_bold._link_id
+    assert lp_plain._link_id not in ("", outer_orig_id, original_id, s_plain._link_id)
+    assert lp_inner.link == "https://example.com"
+    assert lp_inner.underline is True
+    assert lp_inner._link_id == original_id
+    assert linked_pre_unlinked_post[3] == Segment("", None, ctrl)
+
+    # Combined linked pre-style + linked post-style yields one shared post _link_id across all
+    both_linked = list(
+        Segment.apply_style(
+            [
+                Segment("plain", None),
+                Segment("bold", Style(bold=True)),
+                Segment("inner", shared_link),
+                Segment("", shared_link, ctrl),
+            ],
+            style=outer_link,
+            post_style=post_link,
+        )
+    )
+    bl_styles = [seg.style for seg in both_linked[:3]]
+    assert all(s is not None and s.link == "https://post.example" for s in bl_styles)
+    bl_ids = {s._link_id for s in bl_styles if s is not None}
+    assert len(bl_ids) == 1
+    assert next(iter(bl_ids)) not in (
+        "",
+        outer_orig_id,
+        post_orig_id,
+        post_call1_id,
+        original_id,
+    )
+    assert both_linked[3] == Segment("", None, ctrl)
+
+    # Combined unlinked pre-style + unlinked post-style preserves _link_id and control segments
     both_out = list(
         Segment.apply_style(
             [
@@ -3039,6 +3156,75 @@ def test_apply_style_preserves_winning_osc8_link_id() -> None:
     first = next(lazy_iter)
     assert consumed == 1
     assert first.style is not None and first.style._link_id == original_id
+
+
+def test_outer_linked_style_preserves_shared_osc8_link_id_in_styled_and_console() -> (
+    None
+):
+    """Styled and single-line Console.print(..., style='link ...') keep one OSC-8 _link_id."""
+
+    def _render_osc8(
+        renderable: RenderableType,
+        *,
+        width: int = 30,
+        style: str | Style | None = None,
+    ) -> list[tuple[str, str, str]]:
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=width,
+            force_terminal=True,
+            color_system="truecolor",
+            legacy_windows=False,
+            _environ={},
+        )
+        console.print(renderable, style=style)
+        return _extract_osc8_links(buf.getvalue())
+
+    # Styled with inline bold formatting keeps one shared OSC-8 id across runs
+    styled_bold = Styled(
+        Text.from_markup("点击[bold]查看[/bold]文档"), "link https://example.com"
+    )
+    bold_links = _render_osc8(styled_bold)
+    assert len(bold_links) == 3
+    assert all(url == "https://example.com" for _, url, _ in bold_links)
+    bold_ids = {lid for lid, _, _ in bold_links}
+    assert len(bold_ids) == 1 and next(iter(bold_ids)) != ""
+
+    # Styled with wrapped CJK lines keeps one shared OSC-8 id across lines
+    wrapped_style = Style(link="https://example.com")
+    wrapped_orig_id = wrapped_style._link_id
+    styled_wrapped = Styled(Text("很长的中文文档超链接在窄终端里折行"), wrapped_style)
+    wrap1 = _render_osc8(styled_wrapped, width=12)
+    wrap2 = _render_osc8(styled_wrapped, width=12)
+    assert len(wrap1) >= 2 and len(wrap2) >= 2
+    wrap1_ids = {lid for lid, _, _ in wrap1}
+    wrap2_ids = {lid for lid, _, _ in wrap2}
+    assert len(wrap1_ids) == 1 and len(wrap2_ids) == 1
+    assert wrap1_ids != wrap2_ids
+    assert next(iter(wrap1_ids)) not in ("", wrapped_orig_id)
+    assert next(iter(wrap2_ids)) not in ("", wrapped_orig_id)
+    assert wrapped_style._link_id == wrapped_orig_id
+
+    # Styled outer link yields to inner link while outer fragments share one id
+    styled_nested = Styled(
+        Text.from_markup("外层[link=https://inner.example]内层[/link]尾"),
+        "link https://outer.example",
+    )
+    nested_links = _render_osc8(styled_nested)
+    outer_ids = {lid for lid, url, _ in nested_links if url == "https://outer.example"}
+    inner_ids = {lid for lid, url, _ in nested_links if url == "https://inner.example"}
+    assert len(outer_ids) == 1 and len(inner_ids) == 1
+    assert outer_ids != inner_ids
+
+    # Single-line Console.print(..., style="link ...") keeps one shared id across bold runs
+    print_links = _render_osc8(
+        Text.from_markup("点击[bold]查看[/bold]文档"),
+        style="link https://example.com",
+    )
+    assert len(print_links) == 3
+    print_ids = {lid for lid, _, _ in print_links}
+    assert len(print_ids) == 1 and next(iter(print_ids)) != ""
 
 
 def _extract_osc8_links(rendered: str) -> list[tuple[str, str, str]]:

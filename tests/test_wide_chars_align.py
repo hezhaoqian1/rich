@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 
 import pytest
 
@@ -15,8 +16,9 @@ from rich.measure import Measurement
 from rich.panel import Panel
 from rich.pretty import Pretty
 from rich.segment import Segment
-from rich.style import Style
+from rich.style import Style, StyleType
 from rich.table import Table
+from rich.text import Text
 
 DANGLING_PREFIXES = (
     "\ufe0f",
@@ -478,3 +480,151 @@ def test_vertical_center_height_zero_does_not_fallback_to_console_height() -> No
         " " * 10,
         " " * 10,
     ]
+
+
+_OSC8_RE = re.compile(r"\x1b\]8;id=([^;]+);([^\x1b]+)\x1b\\(.*?)\x1b\]8;;\x1b\\")
+
+
+def _render_align_osc8(
+    aligned: Align,
+    *,
+    width: int = 20,
+    height: int = 25,
+    no_color: bool = False,
+) -> tuple[str, list[tuple[str, str, str]], Console]:
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=width,
+        height=height,
+        record=True,
+        no_color=no_color,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    console.print(aligned)
+    raw = buf.getvalue()
+    return raw, _OSC8_RE.findall(raw), console
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize("pad", [True, False])
+def test_align_linked_style_single_osc8_link_id_across_lines_and_padding(
+    align: AlignMethod, pad: bool
+) -> None:
+    """Align(..., style='link ...') emits one shared OSC-8 _link_id across lines and padding."""
+    aligned = Align(
+        Text("第一行\n第二行"),
+        align=align,
+        pad=pad,
+        style="link https://example.com",
+    )
+    _, links, console = _render_align_osc8(aligned, width=20)
+    assert len(links) >= 2
+    assert all(url == "https://example.com" for _, url, _ in links)
+    ids = {lid for lid, _, _ in links}
+    assert len(ids) == 1 and next(iter(ids)) != ""
+
+    # export_html simplifies contiguous same-style same-id padding+text into one <a> per line
+    if pad:
+        html = console.export_html(inline_styles=True)
+        assert html.count('<a href="https://example.com">') == 2
+
+
+@pytest.mark.parametrize("vertical", ["top", "middle", "bottom"])
+def test_align_linked_style_vertical_bold_nested_and_separate_renders(
+    vertical: VerticalAlignMethod,
+) -> None:
+    """Align keeps one fresh _link_id across vertical blanks/bold, yields to inner links, and resolves style once."""
+    # 1. Vertical blank lines + horizontal padding + content share one OSC-8 _link_id
+    vert_aligned = Align(
+        Text("标题"),
+        align="center",
+        vertical=vertical,
+        height=3,
+        style="link https://example.com",
+    )
+    _, vert_links, _ = _render_align_osc8(vert_aligned, width=20, height=3)
+    assert len(vert_links) == 5
+    assert all(url == "https://example.com" for _, url, _ in vert_links)
+    vert_ids = {lid for lid, _, _ in vert_links}
+    assert len(vert_ids) == 1 and next(iter(vert_ids)) != ""
+
+    # 2. Inline bold formatting + padding share one _link_id (including under no_color=True)
+    bold_aligned = Align(
+        Text.from_markup("点击[bold]查看[/bold]文档"),
+        align="center",
+        style="red link https://example.com",
+    )
+    for no_color in (False, True):
+        _, bold_links, _ = _render_align_osc8(bold_aligned, width=20, no_color=no_color)
+        assert len(bold_links) == 5
+        assert all(url == "https://example.com" for _, url, _ in bold_links)
+        bold_ids = {lid for lid, _, _ in bold_links}
+        assert len(bold_ids) == 1 and next(iter(bold_ids)) != ""
+
+    # 3. Inner link preserves its own _link_id while outer padding + text share one outer id
+    nested_aligned = Align(
+        Text.from_markup("外层[link=https://inner.example]内层[/link]尾"),
+        align="center",
+        style="link https://outer.example",
+    )
+    _, nested_links, _ = _render_align_osc8(nested_aligned, width=20)
+    outer_ids = {lid for lid, url, _ in nested_links if url == "https://outer.example"}
+    inner_ids = {lid for lid, url, _ in nested_links if url == "https://inner.example"}
+    assert len(outer_ids) == 1 and len(inner_ids) == 1
+    assert outer_ids != inner_ids
+
+    # 4. Separate renders with reused Style(link=...) mint distinct fresh ids and never mutate Style
+    reused_style = Style(link="https://example.com")
+    orig_id = reused_style._link_id
+    reused_aligned = Align(Text("第一行\n第二行"), align="center", style=reused_style)
+    _, r1_links, _ = _render_align_osc8(reused_aligned, width=20)
+    _, r2_links, _ = _render_align_osc8(reused_aligned, width=20)
+    r1_ids = {lid for lid, _, _ in r1_links}
+    r2_ids = {lid for lid, _, _ in r2_links}
+    assert len(r1_ids) == 1 and len(r2_ids) == 1
+    assert r1_ids != r2_ids
+    assert next(iter(r1_ids)) not in ("", orig_id)
+    assert next(iter(r2_ids)) not in ("", orig_id)
+    assert reused_style._link_id == orig_id
+
+    # 5. Null/empty styles keep identical unlinked padding behavior
+    null_styles: tuple[StyleType | None, ...] = (None, "", "none", Style.null())
+    for null_style in null_styles:
+        null_aligned = Align(Text("中文"), align="center", style=null_style)
+        _, null_links, _ = _render_align_osc8(null_aligned, width=10)
+        assert null_links == []
+
+    # 6. Align.__rich_console__ resolves self.style via console.get_style at most once
+    class _CountingConsole(Console):
+        def __init__(self) -> None:
+            super().__init__(
+                file=io.StringIO(),
+                width=20,
+                force_terminal=True,
+                color_system="truecolor",
+                legacy_windows=False,
+                _environ={},
+            )
+            self.align_style_calls = 0
+
+        def get_style(
+            self, name: StyleType, *, default: StyleType | None = None
+        ) -> Style:
+            if name == "link https://count.example":
+                self.align_style_calls += 1
+            return super().get_style(name, default=default)
+
+    counting = _CountingConsole()
+    list(
+        counting.render(
+            Align(Text("中文"), align="center", style="link https://count.example"),
+            counting.options,
+        )
+    )
+    assert counting.align_style_calls == 1

@@ -164,6 +164,7 @@ class Align(JupyterMixin):
         new_line = Segment.line()
         excess_space = options.max_width - width
         style = console.get_style(self.style) if self.style is not None else None
+        pad_style = None if style else style
 
         def generate_segments() -> Iterable[Segment]:
             if excess_space <= 0:
@@ -174,7 +175,7 @@ class Align(JupyterMixin):
 
             elif align == "left":
                 # Pad on the right
-                pad = Segment(" " * excess_space, style) if self.pad else None
+                pad = Segment(" " * excess_space, pad_style) if self.pad else None
                 for line in lines:
                     yield from line
                     if pad:
@@ -184,9 +185,11 @@ class Align(JupyterMixin):
             elif align == "center":
                 # Pad left and right
                 left = excess_space // 2
-                pad = Segment(" " * left, style)
+                pad = Segment(" " * left, pad_style)
                 pad_right = (
-                    Segment(" " * (excess_space - left), style) if self.pad else None
+                    Segment(" " * (excess_space - left), pad_style)
+                    if self.pad
+                    else None
                 )
                 for line in lines:
                     if left:
@@ -198,14 +201,14 @@ class Align(JupyterMixin):
 
             elif align == "right":
                 # Padding on left
-                pad = Segment(" " * excess_space, style)
+                pad = Segment(" " * excess_space, pad_style)
                 for line in lines:
                     yield pad
                     yield from line
                     yield new_line
 
         blank_line = (
-            Segment(f"{' ' * options.max_width}\n", style)
+            Segment(f"{' ' * options.max_width}\n", pad_style)
             if self.pad
             else Segment("\n")
         )
@@ -234,8 +237,7 @@ class Align(JupyterMixin):
                 iter_segments = chain(blank_lines(top_space), generate_segments())
         else:
             iter_segments = generate_segments()
-        if self.style:
-            style = console.get_style(self.style)
+        if style:
             iter_segments = Segment.apply_style(iter_segments, style)
         yield from iter_segments
 

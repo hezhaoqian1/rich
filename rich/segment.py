@@ -382,7 +382,9 @@ class Segment(NamedTuple):
         if not style and not post_style:
             return segments
         apply = style.__add__ if style else None
-        keep_post_link = bool(post_style and not post_style._link)
+        style_link_id = style.copy()._link_id if style and style._link else ""
+        post = post_style.copy() if post_style and post_style._link else post_style
+        post_link_id = post._link_id if post and post._link else ""
 
         def _apply() -> Iterable["Segment"]:
             for text, _style, control in segments:
@@ -393,10 +395,14 @@ class Segment(NamedTuple):
                     prev, _style = _style, apply(_style)
                     if prev is not None and prev._link:
                         _style._link_id = prev._link_id
-                if post_style:
+                    elif style_link_id:
+                        _style._link_id = style_link_id
+                if post:
                     prev = _style
-                    _style = prev + post_style if prev else post_style
-                    if keep_post_link and prev and prev._link:
+                    _style = prev + post if prev else post
+                    if post_link_id:
+                        _style._link_id = post_link_id
+                    elif prev and prev._link:
                         _style._link_id = prev._link_id
                 yield cls(text, _style, None)
 
