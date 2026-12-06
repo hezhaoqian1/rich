@@ -63,7 +63,13 @@ class Columns(JupyterMixin):
     ) -> tuple[Table, int, int] | None:
         render_str = console.render_str
         renderables: list[RenderableType] = [
-            render_str(renderable) if isinstance(renderable, str) else renderable
+            (
+                render_str(
+                    renderable, markup=options.markup, highlight=options.highlight
+                )
+                if isinstance(renderable, str)
+                else renderable
+            )
             for renderable in self.renderables
         ]
         if not renderables:

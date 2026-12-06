@@ -674,7 +674,9 @@ class Table(JupyterMixin):
             text: TextType, style: StyleType, justify: "JustifyMethod" = "center"
         ) -> "RenderResult":
             if isinstance(text, str):
-                render_text = console.render_str(text, style=style, highlight=False)
+                render_text = console.render_str(
+                    text, style=style, highlight=False, markup=options.markup
+                )
             else:
                 render_text = text.copy()
                 if not render_text.end or render_text.end.strip("\n"):

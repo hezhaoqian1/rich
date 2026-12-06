@@ -113,7 +113,12 @@ class Rule(JupyterMixin):
         if isinstance(self.title, Text):
             title_text = self.title.copy()
         else:
-            title_text = console.render_str(self.title, style="rule.text")
+            title_text = console.render_str(
+                self.title,
+                style="rule.text",
+                markup=options.markup,
+                highlight=options.highlight,
+            )
 
         title_text.plain = title_text.plain.replace("\n", " ")
         title_text.expand_tabs()

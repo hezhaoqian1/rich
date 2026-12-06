@@ -4291,3 +4291,237 @@ def test_table_4b_cjk_emoji_non_markup_and_flat_parity_all_21_unicode_versions(
     flat_tbl.add_row("#2", "[INFO]", ":warning: 👍\U0001f3fd")
     flat_tbl.add_row("#3", "ASCII", "cafe\u0301 🇺🇸")
     _assert_console_fast_vs_slow_sha256_parity(flat_tbl, width=80)
+
+
+def _make_markup_console(
+    width: int,
+    *,
+    markup: bool = True,
+    highlight: bool = True,
+    emoji: bool = True,
+) -> Console:
+    return Console(
+        file=io.StringIO(),
+        width=width,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=markup,
+        highlight=highlight,
+        emoji=emoji,
+        _environ={},
+    )
+
+
+def test_table_title_and_caption_honor_options_markup() -> None:
+    """Table title/caption forward options.markup while preserving highlight=False and emoji default."""
+    bad_path = "[/var/log/中文.log]"
+
+    # 1. Per-call markup=False overrides Console(markup=True) for title, caption, and cells.
+    tbl_literal = Table(
+        title=f"状态 12345 {bad_path}",
+        caption=f"[bold red]脚注[/bold red] {bad_path}",
+        box=box.SQUARE,
+        show_footer=True,
+        expand=True,
+    )
+    tbl_literal.add_column(bad_path, footer=bad_path)
+    tbl_literal.add_row(bad_path)
+
+    con_on = _make_markup_console(60, markup=True, highlight=True)
+    con_on.print(tbl_literal, markup=False, highlight=True)
+    plain = con_on.export_text(clear=False, styles=False)
+    styled = con_on.export_text(styles=True)
+    assert f"状态 12345 {bad_path}" in plain
+    assert f"[bold red]脚注[/bold red] {bad_path}" in plain
+    assert plain.count(bad_path) == 5
+    assert "\x1b[1;31m" not in styled
+    # Table annotations keep highlight=False even when console.print(..., highlight=True).
+    assert f"状态 12345 {bad_path}" in styled
+
+    # 2. Console(markup=False) default works when options.markup is None.
+    con_off = _make_markup_console(60, markup=False)
+    con_off.print(tbl_literal)
+    plain_off = con_off.export_text(styles=False)
+    assert f"状态 12345 {bad_path}" in plain_off
+    assert f"[bold red]脚注[/bold red] {bad_path}" in plain_off
+
+    # 3. Per-call markup=True overrides Console(markup=False) for title and caption.
+    tbl_markup = Table(
+        title="[bold red]中文标题[/bold red]",
+        caption="[bold green]中文脚注[/bold green]",
+        box=box.SQUARE,
+        expand=True,
+    )
+    tbl_markup.add_column("列")
+    tbl_markup.add_row("值")
+    con_override = _make_markup_console(40, markup=False)
+    con_override.print(tbl_markup, markup=True)
+    plain_ov = con_override.export_text(clear=False, styles=False)
+    styled_ov = con_override.export_text(styles=True)
+    assert "中文标题" in plain_ov
+    assert "中文脚注" in plain_ov
+    assert "[bold red]" not in plain_ov
+    assert "[bold green]" not in plain_ov
+    assert "\x1b[1;3;31m中文标题\x1b[0m" in styled_ov
+    assert "\x1b[1;2;3;32m中文脚注\x1b[0m" in styled_ov
+
+    for err_tbl in (
+        Table(title=bad_path, box=box.SQUARE),
+        Table(caption=bad_path, box=box.SQUARE),
+    ):
+        err_tbl.add_column("列")
+        err_tbl.add_row("值")
+        with pytest.raises(MarkupError):
+            _make_markup_console(40, markup=False).print(err_tbl, markup=True)
+
+    # 4. Console(emoji=False) stays honored when markup=False.
+    tbl_emoji = Table(
+        title=f":smile: {bad_path}",
+        caption=f":rocket: {bad_path}",
+        box=box.SQUARE,
+        expand=True,
+    )
+    tbl_emoji.add_column("列")
+    tbl_emoji.add_row("值")
+    con_no_emoji = _make_markup_console(60, markup=True, emoji=False)
+    con_no_emoji.print(tbl_emoji, markup=False)
+    plain_ne = con_no_emoji.export_text(styles=False)
+    assert f":smile: {bad_path}" in plain_ne
+    assert f":rocket: {bad_path}" in plain_ne
+
+    # 5. Pre-built Text title/caption remain literal regardless of markup=True.
+    tbl_text = Table(
+        title=Text(bad_path), caption=Text(bad_path), box=box.SQUARE, expand=True
+    )
+    tbl_text.add_column("列")
+    tbl_text.add_row("值")
+    con_text = _make_markup_console(60, markup=True)
+    con_text.print(tbl_text, markup=True)
+    assert con_text.export_text(styles=False).count(bad_path) == 2
+
+
+def test_rule_title_honors_options_markup_and_highlight() -> None:
+    """Rule title forwards options.markup and options.highlight while preserving defaults."""
+    from rich.align import AlignMethod
+    from rich.rule import Rule
+
+    bad_path = "[/var/log/中文.log]"
+
+    # 1. Per-call markup=False overrides Console(markup=True) for all alignments.
+    alignments: tuple[AlignMethod, ...] = ("left", "center", "right")
+    for align in alignments:
+        con_on = _make_markup_console(40, markup=True)
+        con_on.print(Rule(bad_path, align=align), markup=False)
+        line = con_on.export_text(styles=False).splitlines()[0]
+        assert bad_path in line
+        assert cell_len(line) == 40
+
+    # 2. Console(markup=False) default works when options.markup is None.
+    con_off = _make_markup_console(40, markup=False)
+    con_off.print(Rule(bad_path))
+    assert bad_path in con_off.export_text(styles=False)
+
+    # 3. Per-call markup=True overrides Console(markup=False).
+    con_ov = _make_markup_console(40, markup=False, highlight=False)
+    con_ov.print(Rule("[bold green]中文[/bold green]"), markup=True)
+    plain_ov = con_ov.export_text(clear=False, styles=False)
+    styled_ov = con_ov.export_text(styles=True)
+    assert "中文" in plain_ov
+    assert "[bold green]" not in plain_ov
+    assert "\x1b[1;32m中文\x1b[0m" in styled_ov
+
+    with pytest.raises(MarkupError):
+        _make_markup_console(40, markup=False).print(Rule(bad_path), markup=True)
+
+    # 4. options.highlight overrides Console._highlight and None preserves Console default.
+    con_hl_default = _make_markup_console(40, highlight=True)
+    con_hl_default.print(Rule("状态 12345"))
+    assert "\x1b[1;36m12345\x1b[0m" in con_hl_default.export_text(styles=True)
+
+    con_hl_off = _make_markup_console(40, highlight=True)
+    con_hl_off.print(Rule("状态 12345"), highlight=False)
+    styled_hl_off = con_hl_off.export_text(styles=True)
+    assert "状态 12345" in styled_hl_off
+    assert "\x1b[1;36m12345\x1b[0m" not in styled_hl_off
+
+    con_hl_on = _make_markup_console(40, highlight=False)
+    con_hl_on.print(Rule("状态 12345"), highlight=True)
+    assert "\x1b[1;36m12345\x1b[0m" in con_hl_on.export_text(styles=True)
+
+    # 5. Console(emoji=False) stays honored when markup=False.
+    con_no_emoji = _make_markup_console(40, markup=True, emoji=False)
+    con_no_emoji.print(Rule(f":smile: {bad_path}"), markup=False)
+    assert f":smile: {bad_path}" in con_no_emoji.export_text(styles=False)
+
+
+def test_columns_items_and_title_honor_options_markup_and_highlight() -> None:
+    """Columns string items (render + measure) and title forward options.markup and options.highlight."""
+    bad_path = "[/var/log/中文.log]"
+
+    # 1. Per-call markup=False overrides Console(markup=True) on render and measure.
+    cols_literal = Columns([bad_path, "[bold]条目[/bold]"], title=bad_path)
+    con_on = _make_markup_console(60, markup=True, highlight=False)
+    con_on.print(cols_literal, markup=False)
+    plain = con_on.export_text(clear=False, styles=False)
+    styled = con_on.export_text(styles=True)
+    assert plain.count(bad_path) == 2
+    assert "[bold]条目[/bold]" in plain
+    assert "\x1b[1m条目\x1b[0m" not in styled
+
+    measured_off = Measurement.get(
+        con_on, con_on.options.update(markup=False), Columns([bad_path])
+    )
+    assert measured_off == Measurement(cell_len(bad_path), cell_len(bad_path))
+
+    # 2. Console(markup=False) default works when options.markup is None.
+    con_off = _make_markup_console(60, markup=False, highlight=False)
+    con_off.print(cols_literal)
+    assert con_off.export_text(styles=False).count(bad_path) == 2
+
+    # 3. Per-call markup=True overrides Console(markup=False) on render and measure.
+    cols_markup = Columns(
+        ["[bold red]中文[/bold red]"], title="[bold green]标题[/bold green]"
+    )
+    con_ov = _make_markup_console(40, markup=False, highlight=False)
+    con_ov.print(cols_markup, markup=True)
+    plain_ov = con_ov.export_text(clear=False, styles=False)
+    styled_ov = con_ov.export_text(styles=True)
+    assert "中文" in plain_ov
+    assert "标题" in plain_ov
+    assert "[bold red]" not in plain_ov
+    assert "[bold green]" not in plain_ov
+    assert "\x1b[1;31m中文\x1b[0m" in styled_ov
+    assert "\x1b[1;3;32m标题\x1b[0m" in styled_ov
+
+    measured_on = Measurement.get(
+        con_ov,
+        con_ov.options.update(markup=True),
+        Columns(["[bold red]中文[/bold red]"]),
+    )
+    assert measured_on == Measurement(4, 4)
+
+    with pytest.raises(MarkupError):
+        _make_markup_console(40, markup=False).print(Columns([bad_path]), markup=True)
+
+    # 4. options.highlight overrides Console._highlight and None preserves Console default.
+    con_hl_default = _make_markup_console(40, highlight=True)
+    con_hl_default.print(Columns(["状态 12345"]))
+    assert "\x1b[1;36m12345\x1b[0m" in con_hl_default.export_text(styles=True)
+
+    con_hl_off = _make_markup_console(40, highlight=True)
+    con_hl_off.print(Columns(["状态 12345"]), highlight=False)
+    styled_hl_off = con_hl_off.export_text(styles=True)
+    assert "状态 12345" in styled_hl_off
+    assert "\x1b[1;36m12345\x1b[0m" not in styled_hl_off
+
+    con_hl_on = _make_markup_console(40, highlight=False)
+    con_hl_on.print(Columns(["状态 12345"]), highlight=True)
+    assert "\x1b[1;36m12345\x1b[0m" in con_hl_on.export_text(styles=True)
+
+    # 5. Console(emoji=False) stays honored when markup=False.
+    con_no_emoji = _make_markup_console(40, markup=True, emoji=False)
+    con_no_emoji.print(Columns([f":smile: {bad_path}"]), markup=False)
+    assert f":smile: {bad_path}" in con_no_emoji.export_text(styles=False)
