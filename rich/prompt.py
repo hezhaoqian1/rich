@@ -64,12 +64,7 @@ class PromptBase(Generic[PromptType]):
     ) -> None:
         self.console = console or get_console()
         self.prompt = (
-            Text.from_markup(
-                prompt,
-                style="prompt",
-                emoji=self.console._emoji,
-                emoji_variant=self.console._emoji_variant,
-            )
+            self.console.render_str(prompt, style="prompt", highlight=False)
             if isinstance(prompt, str)
             else prompt
         )
@@ -211,7 +206,13 @@ class PromptBase(Generic[PromptType]):
         Returns:
             str: String from user.
         """
-        return console.input(prompt, password=password, stream=stream)
+        return console.input(
+            prompt,
+            markup=console._markup,
+            emoji=console._emoji,
+            password=password,
+            stream=stream,
+        )
 
     def check_choice(self, value: str) -> bool:
         """Check value is in the list of valid choices.

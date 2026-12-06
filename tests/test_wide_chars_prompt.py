@@ -10,6 +10,7 @@ import pytest
 from rich.cells import cell_len
 from rich.console import Console
 from rich.emoji import EmojiVariant
+from rich.errors import MarkupError
 from rich.prompt import Confirm, FloatPrompt, IntPrompt, Prompt, PromptBase
 from rich.text import Text
 
@@ -45,11 +46,12 @@ def _make_console(
     emoji: bool = True,
     emoji_variant: EmojiVariant | None = None,
     markup: bool = True,
+    width: int = 80,
 ) -> tuple[Console, io.StringIO]:
     buf = io.StringIO()
     console = Console(
         file=buf,
-        width=80,
+        width=width,
         height=25,
         force_terminal=False,
         legacy_windows=False,
@@ -164,7 +166,7 @@ def test_prompt_preserves_text_instance_untouched() -> None:
     assert buf.getvalue() == ":warning: 请选择环境: "
 
 
-def test_confirm_console_markup_false_keeps_prompt_markup_and_emoji_variant() -> None:
+def test_confirm_console_markup_false_keeps_literal_tags_and_emoji_variant() -> None:
     console, buf = _make_console(emoji_variant="emoji", markup=False)
 
     answer = Confirm.ask(
@@ -175,7 +177,7 @@ def test_confirm_console_markup_false_keeps_prompt_markup_and_emoji_variant() ->
     )
 
     assert answer is True
-    expected_prompt = "\u26a0\ufe0f 请选择环境 [y/n] (y): "
+    expected_prompt = "[bold]\u26a0\ufe0f 请选择环境[/bold] [y/n] (y): "
     expected = (
         f"{expected_prompt}Please enter Y or N\n"
         f"{expected_prompt}Please enter Y or N\n"
@@ -407,6 +409,7 @@ def test_confirm_ask_console_emoji_false_preserves_shortcodes(
         emoji=False,
         emoji_variant=emoji_variant,
         markup=markup,
+        width=100,
     )
 
     answer = Confirm.ask(
@@ -417,8 +420,9 @@ def test_confirm_ask_console_emoji_false_preserves_shortcodes(
     )
 
     assert answer is True
+    expected_label = "确认清理 Redis 键" if markup else "[bold]确认清理 Redis 键[/bold]"
     expected_prompt = (
-        "确认清理 Redis 键 (示例 app:id:100 :ok: :100: :warning:) [y/n] (y): "
+        f"{expected_label} (示例 app:id:100 :ok: :100: :warning:) [y/n] (y): "
     )
     assert buf.getvalue() == (
         f"{expected_prompt}Please enter Y or N\n{expected_prompt}"
@@ -565,3 +569,263 @@ def test_prompt_on_validate_error_consistent_with_console_emoji_false() -> None:
     expected_prompt = "请输入数字 (示例 app:id:100 :ok: :100: :warning:): "
     expected_error = "格式错误 (示例 app:id:100 :ok: :100: :warning:)\n"
     assert buf.getvalue() == f"{expected_prompt}{expected_error}{expected_prompt}"
+
+
+@pytest.mark.parametrize(
+    "prompt_text",
+    [
+        "删除文件 [/tmp/测试.txt]",
+        "请选择环境 [dev/测试]",
+        "[@张三] 请输入备注 [#1]",
+        "覆盖 [/etc/hosts]",
+        r"转义 \[escaped] 路径 [/var/log/应用.log]",
+    ],
+)
+def test_prompt_ask_console_markup_false_preserves_brackets(
+    prompt_text: str,
+) -> None:
+    console, buf = _make_console(markup=False)
+    prompt_obj = Prompt(prompt_text, console=console)
+    assert prompt_obj.prompt.plain == prompt_text
+    assert prompt_obj.prompt.style == "prompt"
+    assert prompt_obj.prompt.spans == []
+
+    result = Prompt.ask(
+        prompt_text,
+        console=console,
+        stream=_bounded_stream("ok\n"),
+    )
+
+    assert result == "ok"
+    assert buf.getvalue() == f"{prompt_text}: "
+
+    # Output prefix must match console.print(..., highlight=False) for the same prompt.
+    ref_console, ref_buf = _make_console(markup=False)
+    ref_console.print(prompt_text, highlight=False, end=": ")
+    assert buf.getvalue() == ref_buf.getvalue()
+
+
+def test_prompt_subclasses_console_markup_false_preserve_brackets_and_errors() -> None:
+    c_console, c_buf = _make_console(markup=False)
+    assert (
+        Confirm.ask(
+            "覆盖 [/etc/hosts]",
+            console=c_console,
+            stream=_bounded_stream("bad\ny\n"),
+        )
+        is True
+    )
+    c_prompt = "覆盖 [/etc/hosts] [y/n]: "
+    assert c_buf.getvalue() == f"{c_prompt}Please enter Y or N\n{c_prompt}"
+
+    i_console, i_buf = _make_console(markup=False)
+    assert (
+        IntPrompt.ask(
+            "删除文件 [/tmp/测试.txt] 重试次数 [#1]",
+            console=i_console,
+            stream=_bounded_stream("nope\n3\n"),
+        )
+        == 3
+    )
+    i_prompt = "删除文件 [/tmp/测试.txt] 重试次数 [#1]: "
+    assert (
+        i_buf.getvalue() == f"{i_prompt}Please enter a valid integer number\n{i_prompt}"
+    )
+
+    f_console, f_buf = _make_console(markup=False)
+    assert (
+        FloatPrompt.ask(
+            "[@张三] 请选择环境 [dev/测试] 阈值",
+            console=f_console,
+            stream=_bounded_stream("nope\n0.5\n"),
+        )
+        == 0.5
+    )
+    f_prompt = "[@张三] 请选择环境 [dev/测试] 阈值: "
+    assert f_buf.getvalue() == f"{f_prompt}Please enter a number\n{f_prompt}"
+
+
+@pytest.mark.parametrize(
+    ("emoji_variant", "expected_warning"),
+    [
+        (None, "\u26a0"),
+        ("emoji", "\u26a0\ufe0f"),
+        ("text", "\u26a0\ufe0e"),
+    ],
+)
+def test_prompt_console_markup_false_emoji_true_keeps_brackets_replaces_emoji(
+    emoji_variant: EmojiVariant | None,
+    expected_warning: str,
+) -> None:
+    console, buf = _make_console(
+        markup=False,
+        emoji=True,
+        emoji_variant=emoji_variant,
+    )
+    prompt_text = (
+        r":warning: 删除文件 [/tmp/测试.txt] [dev/测试] [@张三] [#1] \[escaped] :smile:"
+    )
+    expected_smile = (
+        "\U0001f604\ufe0f"
+        if emoji_variant == "emoji"
+        else "\U0001f604\ufe0e" if emoji_variant == "text" else "\U0001f604"
+    )
+    expected_plain = (
+        f"{expected_warning} 删除文件 [/tmp/测试.txt] [dev/测试] "
+        f"[@张三] [#1] \\[escaped] {expected_smile}"
+    )
+
+    prompt_obj = Prompt(prompt_text, console=console)
+    assert prompt_obj.prompt.plain == expected_plain
+    assert prompt_obj.prompt.style == "prompt"
+    assert prompt_obj.prompt.spans == []
+
+    result = prompt_obj(stream=_bounded_stream("yes\n"))
+    assert result == "yes"
+    assert buf.getvalue() == f"{expected_plain}: "
+
+
+@pytest.mark.parametrize("emoji_variant", [None, "emoji", "text"])
+def test_prompt_console_markup_false_emoji_false_preserves_brackets_and_shortcodes(
+    emoji_variant: EmojiVariant | None,
+) -> None:
+    console, buf = _make_console(
+        markup=False,
+        emoji=False,
+        emoji_variant=emoji_variant,
+    )
+    prompt_text = (
+        "删除文件 [/tmp/测试.txt] [dev/测试] [@张三] [#1] app:id:100 :ok: :smile:"
+    )
+
+    prompt_obj = Prompt(prompt_text, console=console)
+    assert prompt_obj.prompt.plain == prompt_text
+    assert prompt_obj.prompt.style == "prompt"
+    assert prompt_obj.prompt.spans == []
+
+    result = prompt_obj(stream=_bounded_stream("done\n"))
+    assert result == "done"
+    assert buf.getvalue() == f"{prompt_text}: "
+
+
+def test_prompt_console_markup_true_positive_control() -> None:
+    console, buf = _make_console(markup=True, emoji=True)
+
+    prompt_obj = Prompt("[bold]删除[/bold] :smile:", console=console)
+    assert prompt_obj.prompt.plain == "删除 \U0001f604"
+    assert prompt_obj.prompt.style == "prompt"
+    assert len(prompt_obj.prompt.spans) == 1
+    assert prompt_obj.prompt.spans[0].style == "bold"
+
+    assert prompt_obj(stream=_bounded_stream("ok\n")) == "ok"
+    assert buf.getvalue() == "删除 \U0001f604: "
+
+    with pytest.raises(MarkupError):
+        Prompt("删除文件 [/tmp/测试.txt]", console=console)
+
+
+def test_prompt_console_markup_false_preserves_text_instance_untouched() -> None:
+    console, buf = _make_console(markup=False, emoji=True)
+    original = Text("删除文件 [/tmp/测试.txt] :smile:", style="bold cyan")
+
+    prompt_obj = Prompt(original, console=console)
+    assert prompt_obj.prompt is original
+    assert prompt_obj(stream=_bounded_stream("ok\n")) == "ok"
+    assert original.plain == "删除文件 [/tmp/测试.txt] :smile:"
+    assert original.style == "bold cyan"
+    assert buf.getvalue() == "删除文件 [/tmp/测试.txt] :smile:: "
+
+
+@pytest.mark.parametrize(
+    ("markup", "emoji", "prompt_text", "expected_output"),
+    [
+        (
+            False,
+            True,
+            "删除 [/tmp/测试.txt] :warning: : ",
+            "删除 [/tmp/测试.txt] \u26a0\ufe0f : ",
+        ),
+        (
+            False,
+            False,
+            "删除 [/tmp/测试.txt] [dev/测试] app:id:100 :ok: : ",
+            "删除 [/tmp/测试.txt] [dev/测试] app:id:100 :ok: : ",
+        ),
+        (
+            True,
+            False,
+            "[bold]删除[/bold] app:id:100 :ok: : ",
+            "删除 app:id:100 :ok: : ",
+        ),
+        (
+            True,
+            True,
+            "[bold]删除[/bold] :warning: : ",
+            "删除 \u26a0\ufe0f : ",
+        ),
+    ],
+)
+def test_prompt_base_get_input_respects_console_markup_and_emoji(
+    markup: bool,
+    emoji: bool,
+    prompt_text: str,
+    expected_output: str,
+) -> None:
+    console, buf = _make_console(
+        markup=markup,
+        emoji=emoji,
+        emoji_variant="emoji",
+    )
+
+    result = PromptBase.get_input(
+        console,
+        prompt_text,
+        False,
+        stream=_bounded_stream("answer\n"),
+    )
+
+    assert result == "answer\n"
+    assert buf.getvalue() == expected_output
+
+
+def test_prompt_base_get_input_text_object_with_markup_false() -> None:
+    console, buf = _make_console(markup=False, emoji=False)
+    prompt_text = Text("覆盖 [/etc/hosts] : ", style="prompt")
+
+    result = PromptBase.get_input(
+        console,
+        prompt_text,
+        False,
+        stream=_bounded_stream("y\n"),
+    )
+
+    assert result == "y\n"
+    assert buf.getvalue() == "覆盖 [/etc/hosts] : "
+
+
+def test_prompt_on_validate_error_keeps_styled_markup_when_console_markup_false() -> (
+    None
+):
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=80,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        _environ={},
+    )
+
+    answer = Confirm.ask(
+        "覆盖 [/etc/hosts]",
+        console=console,
+        stream=_bounded_stream("bad\ny\n"),
+    )
+
+    assert answer is True
+    output = buf.getvalue()
+    assert "覆盖 [/etc/hosts]" in output
+    assert "[prompt.invalid]" not in output
+    assert "\x1b[31mPlease enter Y or N\x1b[0m\n" in output
