@@ -701,3 +701,186 @@ def test_from_ansi_sgr_24_preserves_other_active_attributes(open_seq: str) -> No
     assert trailing_style.color == Color.parse("color(1)")
     assert trailing_style.underline is False
     assert trailing_style.underline2 is False
+
+
+def test_from_ansi_sgr_inside_osc8_preserves_shared_link_id() -> None:
+    bold_before = Style.parse("bold")
+    bold_id_before = bold_before._link_id
+    text = Text.from_ansi(
+        "\x1b]8;;https://example.com/文档\x1b\\点击\x1b[1m查看\x1b[0m文档\x1b]8;;\x1b\\"
+    )
+    assert text.plain == "点击查看文档"
+    assert text.spans == [
+        Span(0, 2, Style(link="https://example.com/文档")),
+        Span(2, 4, Style(bold=True, link="https://example.com/文档")),
+        Span(4, 6, Style(link="https://example.com/文档")),
+    ]
+    link_ids = [
+        span.style._link_id for span in text.spans if isinstance(span.style, Style)
+    ]
+    assert len(link_ids) == 3
+    assert link_ids[0] != ""
+    assert len(set(link_ids)) == 1
+    assert Style.parse("bold")._link_id == bold_id_before == ""
+
+    decoder = AnsiDecoder()
+    multiline = list(
+        decoder.decode(
+            "\x1b]8;;https://example.com/文档\x1b\\"
+            "\x1b[38;5;42m第一行\x1b[38:2::255:128:0;4:3m彩色\n"
+            "\x1b[0;32m第二行🚀\x1b[0m续\x1b]8;;\x1b\\"
+        )
+    )
+    multiline_ids = [
+        span.style._link_id
+        for line in multiline
+        for span in line.spans
+        if isinstance(span.style, Style)
+    ]
+    assert len(multiline_ids) == 4
+    assert multiline_ids[0] != ""
+    assert len(set(multiline_ids)) == 1
+    assert multiline_ids[0] != link_ids[0]
+
+
+def test_from_ansi_sgr_inside_osc8_coalesces_zwj_emoji_span() -> None:
+    text = Text.from_ansi(
+        "\x1b]8;;https://example.com\x1b\\👨\x1b[0m\u200d👩\x1b]8;;\x1b\\"
+    )
+    assert text.plain == "👨\u200d👩"
+    assert text.spans == [Span(0, 3, Style(link="https://example.com"))]
+
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+    )
+    console.print(text, end="")
+    rendered = buf.getvalue()
+    assert rendered.count(";https://example.com\x1b\\") == 1
+    assert rendered.count("\x1b]8;;\x1b\\") == 1
+    assert "👨\u200d👩" in rendered
+
+    styled_idempotent = Text.from_ansi(
+        "\x1b]8;;https://example.com\x1b\\\x1b[31m👨\x1b[31m\u200d👩\x1b[0m\x1b]8;;\x1b\\"
+    )
+    assert styled_idempotent.plain == "👨\u200d👩"
+    assert styled_idempotent.spans == [
+        Span(0, 3, Style.parse("color(1) link https://example.com"))
+    ]
+
+
+def test_from_ansi_osc8_explicit_id_preserves_continuity_and_sanitizes_raw_id() -> None:
+    raw_id = "untrusted_raw_42"
+    text = Text.from_ansi(
+        f"\x1b]8;id={raw_id};https://example.com/文档\x1b\\上半段\x1b[1m加粗\x1b[0m\x1b]8;;\x1b\\ "
+        f"\x1b]8;foo=bar:id={raw_id}:baz=1;https://example.com/文档\x1b\\下半段\x1b]8;;\x1b\\"
+    )
+    assert text.plain == "上半段加粗 下半段"
+    assert len(text.spans) == 3
+    span_ids = [
+        span.style._link_id for span in text.spans if isinstance(span.style, Style)
+    ]
+    assert len(span_ids) == 3
+    assert span_ids[0] != ""
+    assert len(set(span_ids)) == 1
+    assert raw_id not in span_ids[0]
+
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+    )
+    console.print(text, end="")
+    rendered = buf.getvalue()
+    assert raw_id not in rendered
+    assert rendered.count(";https://example.com/文档\x1b\\") == 3
+
+    coalesced_zwj = Text.from_ansi(
+        "\x1b]8;id=zwj1;https://example.com/文档\x1b\\👨"
+        "\x1b]8;id=zwj1;https://example.com/文档\x1b\\\u200d👩\x1b]8;;\x1b\\"
+    )
+    assert coalesced_zwj.plain == "👨\u200d👩"
+    assert coalesced_zwj.spans == [Span(0, 3, Style(link="https://example.com/文档"))]
+
+    diff_url = Text.from_ansi(
+        "\x1b]8;id=42;https://example.com/a\x1b\\甲\x1b]8;;\x1b\\ "
+        "\x1b]8;id=42;https://example.com/b\x1b\\乙\x1b]8;;\x1b\\"
+    )
+    assert isinstance(diff_url.spans[0].style, Style)
+    assert isinstance(diff_url.spans[1].style, Style)
+    assert diff_url.spans[0].style._link_id != diff_url.spans[1].style._link_id
+
+    diff_id = Text.from_ansi(
+        "\x1b]8;id=42;https://example.com/a\x1b\\甲\x1b]8;;\x1b\\ "
+        "\x1b]8;id=43;https://example.com/a\x1b\\乙\x1b]8;;\x1b\\"
+    )
+    assert isinstance(diff_id.spans[0].style, Style)
+    assert isinstance(diff_id.spans[1].style, Style)
+    assert diff_id.spans[0].style._link_id != diff_id.spans[1].style._link_id
+
+    multi_id = Text.from_ansi(
+        "\x1b]8;id=old:id=new;https://example.com/a\x1b\\甲\x1b]8;;\x1b\\ "
+        "\x1b]8;id=new;https://example.com/a\x1b\\乙\x1b]8;;\x1b\\"
+    )
+    assert isinstance(multi_id.spans[0].style, Style)
+    assert isinstance(multi_id.spans[1].style, Style)
+    assert multi_id.spans[0].style._link_id == multi_id.spans[1].style._link_id
+
+    decoder = AnsiDecoder()
+    empty_id = decoder.decode_line(
+        "\x1b]8;id=;https://example.com/a\x1b\\甲\x1b]8;;\x1b\\ "
+        "\x1b]8;id=x:id=;https://example.com/a\x1b\\乙\x1b]8;id=close;\x1b\\"
+    )
+    assert isinstance(empty_id.spans[0].style, Style)
+    assert isinstance(empty_id.spans[1].style, Style)
+    assert empty_id.spans[0].style._link_id != empty_id.spans[1].style._link_id
+    assert decoder.style is Style.null()
+    assert len(decoder._link_ids) == 0
+
+
+def test_ansi_decoder_osc8_id_cache_is_strictly_bounded_lru() -> None:
+    decoder = AnsiDecoder()
+    first_ids: dict[int, str] = {}
+    for index in range(256):
+        line = decoder.decode_line(
+            f"\x1b]8;id=k{index};https://example.com/{index}\x1b\\项{index}\x1b]8;;\x1b\\"
+        )
+        style = line.spans[0].style
+        assert isinstance(style, Style)
+        first_ids[index] = style._link_id
+        assert len(decoder._link_ids) <= 256
+    assert len(decoder._link_ids) == 256
+
+    # Touch k0 so it becomes most-recently-used while k1 is least-recently-used
+    touched = decoder.decode_line(
+        "\x1b]8;id=k0;https://example.com/0\x1b\\项0\x1b]8;;\x1b\\"
+    )
+    assert isinstance(touched.spans[0].style, Style)
+    assert touched.spans[0].style._link_id == first_ids[0]
+
+    # Insert 44 more distinct keys (300 total); cache size stays capped at 256
+    for index in range(256, 300):
+        decoder.decode_line(
+            f"\x1b]8;id=k{index};https://example.com/{index}\x1b\\项{index}\x1b]8;;\x1b\\"
+        )
+        assert len(decoder._link_ids) <= 256
+    assert len(decoder._link_ids) == 256
+
+    # k0 survived eviction via LRU refresh, while k1 was evicted and mints a fresh id
+    rechecked_k0 = decoder.decode_line(
+        "\x1b]8;id=k0;https://example.com/0\x1b\\项0\x1b]8;;\x1b\\"
+    )
+    assert isinstance(rechecked_k0.spans[0].style, Style)
+    assert rechecked_k0.spans[0].style._link_id == first_ids[0]
+
+    evicted_k1 = decoder.decode_line(
+        "\x1b]8;id=k1;https://example.com/1\x1b\\项1\x1b]8;;\x1b\\"
+    )
+    assert isinstance(evicted_k1.spans[0].style, Style)
+    assert evicted_k1.spans[0].style._link_id != first_ids[1]
+    assert len(decoder._link_ids) == 256

@@ -169,11 +169,15 @@ def _parse_colon_sgr(token: str) -> Style | None:
     return None
 
 
+_MAX_LINK_IDS = 256
+
+
 class AnsiDecoder:
     """Translate ANSI code in to styled Text."""
 
     def __init__(self) -> None:
         self.style = Style.null()
+        self._link_ids: dict[tuple[str, str], str] = {}
 
     def decode(self, terminal_text: str) -> Iterable[Text]:
         """Decode ANSI codes in an iterable of lines.
@@ -230,12 +234,29 @@ class AnsiDecoder:
                     append(plain_text, style)
             elif osc is not None:
                 if osc.startswith("8;"):
-                    _params, semicolon, link = osc[2:].partition(";")
+                    params, semicolon, link = osc[2:].partition(";")
                     if semicolon:
                         self.style = self.style.update_link(link or None)
+                        if link and params:
+                            osc_id = ""
+                            for param in params.split(":"):
+                                if param.startswith("id="):
+                                    osc_id = param[3:]
+                            if osc_id:
+                                key = (osc_id, link)
+                                link_ids = self._link_ids
+                                mapped_id = link_ids.pop(key, None)
+                                if mapped_id is None:
+                                    if len(link_ids) >= _MAX_LINK_IDS:
+                                        link_ids.pop(next(iter(link_ids)))
+                                    mapped_id = self.style._link_id
+                                else:
+                                    self.style._link_id = mapped_id
+                                link_ids[key] = mapped_id
             elif sgr is not None:
                 # Translate semi-colon and colon separated SGR codes
                 # Ignore invalid codes, because we want to be lenient
+                prev_link_id = self.style._link_id if self.style._link else ""
                 iter_tokens = iter(sgr.split(";"))
                 for token in iter_tokens:
                     if ":" in token:
@@ -298,6 +319,9 @@ class AnsiDecoder:
                                     _next_sgr_code(iter_tokens)
                                     _next_sgr_code(iter_tokens)
                                     _next_sgr_code(iter_tokens)
+                if prev_link_id and self.style._link:
+                    if self.style._link_id != prev_link_id:
+                        self.style._link_id = prev_link_id
 
         return text
 
