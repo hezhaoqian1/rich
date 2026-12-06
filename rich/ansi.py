@@ -275,50 +275,24 @@ class AnsiDecoder:
                         elif code in SGR_STYLE_MAP:
                             # styles
                             self.style += _Style.parse(SGR_STYLE_MAP[code])
-                        elif code == 38:
-                            # Foreground
+                        elif code in (38, 48, 58):
+                            # Foreground (38), background (48), underline (58, ignored)
                             with suppress(StopIteration, ValueError):
                                 color_type = _next_sgr_code(iter_tokens)
+                                color: Color | None = None
                                 if color_type == 5:
-                                    self.style += _Style.from_color(
-                                        from_ansi(_next_sgr_code(iter_tokens))
-                                    )
+                                    index = _next_sgr_code(iter_tokens)
+                                    color = None if code == 58 else from_ansi(index)
                                 elif color_type == 2:
+                                    r = _next_sgr_code(iter_tokens)
+                                    g = _next_sgr_code(iter_tokens)
+                                    b = _next_sgr_code(iter_tokens)
+                                    color = None if code == 58 else from_rgb(r, g, b)
+                                if color is not None:
                                     self.style += _Style.from_color(
-                                        from_rgb(
-                                            _next_sgr_code(iter_tokens),
-                                            _next_sgr_code(iter_tokens),
-                                            _next_sgr_code(iter_tokens),
-                                        )
+                                        color if code == 38 else None,
+                                        color if code == 48 else None,
                                     )
-                        elif code == 48:
-                            # Background
-                            with suppress(StopIteration, ValueError):
-                                color_type = _next_sgr_code(iter_tokens)
-                                if color_type == 5:
-                                    self.style += _Style.from_color(
-                                        None,
-                                        from_ansi(_next_sgr_code(iter_tokens)),
-                                    )
-                                elif color_type == 2:
-                                    self.style += _Style.from_color(
-                                        None,
-                                        from_rgb(
-                                            _next_sgr_code(iter_tokens),
-                                            _next_sgr_code(iter_tokens),
-                                            _next_sgr_code(iter_tokens),
-                                        ),
-                                    )
-                        elif code == 58:
-                            # Underline color (consume parameters without leaking)
-                            with suppress(StopIteration, ValueError):
-                                color_type = _next_sgr_code(iter_tokens)
-                                if color_type == 5:
-                                    _next_sgr_code(iter_tokens)
-                                elif color_type == 2:
-                                    _next_sgr_code(iter_tokens)
-                                    _next_sgr_code(iter_tokens)
-                                    _next_sgr_code(iter_tokens)
                 if prev_link_id and self.style._link:
                     if self.style._link_id != prev_link_id:
                         self.style._link_id = prev_link_id
