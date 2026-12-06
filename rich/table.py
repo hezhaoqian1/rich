@@ -3,6 +3,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Iterable, NamedTuple, Sequence
 
 from . import box, errors
+from ._emoji_replace import _emoji_replace
 from ._loop import loop_first_last
 from ._pick import pick_bool
 from ._ratio import ratio_distribute, ratio_reduce
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     )
 
 _PLAIN_MEASURE_EXCLUDE_RE = re.compile(r"[\x07-\x0d\x1c-\x1e\x85\u2028\u2029]")
+_POSSIBLE_MARKUP_RE = re.compile(r"\\\[|\[[a-z#/@][^[\]]*]")
 
 
 @dataclass
@@ -696,10 +698,48 @@ class Table(JupyterMixin):
                 widths = ratio_reduce(excess_width, [1] * len(widths), widths, widths)
 
             collapsed_widths = widths
-            collapsed_ranges = [
-                self._measure_column(console, options.update_width(width), column)
-                for width, column in zip(collapsed_widths, columns)
-            ]
+            if type(self)._measure_column is Table._measure_column:
+                from .console import Console
+
+                default_fast_env = (
+                    type(self)._get_cells is Table._get_cells
+                    and type(console) is Console
+                )
+                collapsed_ranges = []
+                append_collapsed = collapsed_ranges.append
+                for width, column, init_r in zip(
+                    collapsed_widths, columns, initial_ranges
+                ):
+                    clamped_w = width if width > 0 else 0
+                    if clamped_w < 1:
+                        append_collapsed(Measurement(0, 0))
+                    elif clamped_w <= max_width and (
+                        column.width is not None
+                        or (
+                            default_fast_env
+                            and type(column) is Column
+                            and self._is_plain_text_column(column)
+                        )
+                    ):
+                        append_collapsed(
+                            init_r
+                            if (
+                                init_r.maximum <= clamped_w
+                                and init_r.minimum <= clamped_w
+                            )
+                            else init_r.with_maximum(clamped_w)
+                        )
+                    else:
+                        append_collapsed(
+                            self._measure_column(
+                                console, options.update_width(width), column
+                            )
+                        )
+            else:
+                collapsed_ranges = [
+                    self._measure_column(console, options.update_width(width), column)
+                    for width, column in zip(collapsed_widths, columns)
+                ]
             widths = [_range.maximum or 0 for _range in collapsed_ranges]
             table_width = sum(widths)
 
@@ -931,6 +971,9 @@ class Table(JupyterMixin):
             else False
         )
         emoji_enabled = console._emoji if use_str_fast_path else False
+        emoji_variant = console._emoji_variant if emoji_enabled else None
+        emoji_replace = _emoji_replace
+        possible_markup_search = _POSSIBLE_MARKUP_RE.search
         resolved_version: str | None = None
         cell_options: "ConsoleOptions | None" = None
         min_width = 0
@@ -951,43 +994,58 @@ class Table(JupyterMixin):
                 if (
                     use_str_fast_path
                     and type(renderable) is str
-                    and (not markup_enabled or "[" not in renderable)
                     and (
-                        not emoji_enabled
-                        or ":" not in renderable
-                        or renderable.count(":") < 2
+                        not markup_enabled
+                        or "[" not in renderable
+                        or possible_markup_search(renderable) is None
                     )
                 ):
-                    if renderable.isascii():
-                        if renderable.isprintable():
-                            _max = len(renderable)
-                            if _max <= min_width or " " not in renderable:
+                    plain_text = renderable
+                    if emoji_enabled and ":" in plain_text:
+                        first_colon = plain_text.find(":")
+                        if plain_text.find(":", first_colon + 1) != -1:
+                            plain_text = emoji_replace(
+                                plain_text, default_variant=emoji_variant
+                            )
+                    if plain_text.isascii():
+                        if plain_text.isprintable():
+                            _max = len(plain_text)
+                            if _max <= min_width or " " not in plain_text:
                                 _min = _max
                             else:
-                                words = renderable.split()
+                                words = plain_text.split()
                                 _min = max(map(len, words)) if words else _max
                             measured = True
-                    elif _exclude_search(renderable) is None:
+                    elif _exclude_search(plain_text) is None:
                         if resolved_version is None:
                             resolved_version = _resolve_unicode_version("auto")
-                        _max = _cell_len(renderable, resolved_version)
+                        _max = _cell_len(plain_text, resolved_version)
                         if _max < 1:
                             _min = 0
                             _max = 0
                         elif _max <= min_width:
                             _min = _max
                         else:
-                            words = renderable.split()
+                            words = plain_text.split()
                             if not words or (
-                                len(words) == 1 and len(words[0]) == len(renderable)
+                                len(words) == 1 and len(words[0]) == len(plain_text)
                             ):
                                 _min = _max
                             else:
-                                _min = max(
-                                    _cell_len(word, resolved_version) for word in words
-                                )
-                                if _min > _max:
-                                    _min = _max
+                                best_min = min_width
+                                for word in words:
+                                    if len(word) * 2 > best_min:
+                                        w_len = (
+                                            len(word)
+                                            if (word.isascii() and word.isprintable())
+                                            else _cell_len(word, resolved_version)
+                                        )
+                                        if w_len > best_min:
+                                            if w_len >= _max:
+                                                best_min = _max
+                                                break
+                                            best_min = w_len
+                                _min = best_min
                         measured = True
                 if not measured:
                     if cell_options is None:
@@ -1284,6 +1342,9 @@ class Table(JupyterMixin):
             else False
         )
         emoji_enabled = console._emoji if use_direct_render else False
+        emoji_variant = console._emoji_variant if emoji_enabled else None
+        emoji_replace = _emoji_replace
+        possible_markup_search = _POSSIBLE_MARKUP_RE.search
         unicode_version: str | None = None
         align_top = _Segment.align_top
         align_middle = _Segment.align_middle
@@ -1296,6 +1357,88 @@ class Table(JupyterMixin):
         single_column = num_columns == 1
         mid_row_segment: Segment | None = None
         row_separator_segment: Segment | None = None
+        row_buf: list[Segment] = []
+        row_buf_append = row_buf.append
+        row_buf_extend = row_buf.extend
+        col_starts = [0] * num_columns
+        col_ends = [0] * num_columns
+
+        can_template_row = (
+            use_direct_render
+            and pad_top_base == 0
+            and pad_bottom_base == 0
+            and all(
+                spec.width >= 1 and spec.can_plain_str and not spec.cell_style._link
+                for spec in col_specs
+            )
+            and (
+                not _box
+                or box_segments[1][3]
+                or not (box_segments[1][2].style and box_segments[1][2].style._link)
+            )
+        )
+        template_buf: list[Segment] = []
+        template_col_slices: tuple[tuple[int, int], ...] = ()
+        template_cols: tuple[
+            tuple[
+                int,
+                list["RenderableType"],
+                int,
+                "JustifyMethod",
+                "JustifyMethod",
+                "OverflowMethod",
+                bool,
+                Style | None,
+                int,
+            ],
+            ...,
+        ] = ()
+        if can_template_row:
+            if _box and show_edge:
+                template_buf.append(box_segments[1][0])
+            template_col_slices_list: list[tuple[int, int]] = []
+            template_col_list: list[
+                tuple[
+                    int,
+                    list["RenderableType"],
+                    int,
+                    "JustifyMethod",
+                    "JustifyMethod",
+                    "OverflowMethod",
+                    bool,
+                    Style | None,
+                    int,
+                ]
+            ] = []
+            for col_index, spec in enumerate(col_specs):
+                if col_index and _box:
+                    template_buf.append(box_segments[1][2])
+                col_start = len(template_buf)
+                if spec.left_seg is not None:
+                    template_buf.append(spec.left_seg)
+                body_slot = len(template_buf)
+                template_buf.append(new_line)
+                if spec.right_seg is not None:
+                    template_buf.append(spec.right_seg)
+                template_col_slices_list.append((col_start, len(template_buf)))
+                template_col_list.append(
+                    (
+                        col_index,
+                        spec.cells,
+                        spec.inner_width,
+                        spec.plain_justify,
+                        spec.col_justify,
+                        spec.col_overflow,
+                        spec.col_no_wrap,
+                        None if spec.cell_style._null else spec.cell_style,
+                        body_slot,
+                    )
+                )
+            if _box and show_edge:
+                template_buf.append(box_segments[1][1])
+            template_buf.append(new_line)
+            template_col_slices = tuple(template_col_slices_list)
+            template_cols = tuple(template_col_list)
 
         for index in range(total_rows):
             first = index == 0
@@ -1326,9 +1469,140 @@ class Table(JupyterMixin):
                     row_style = null_style
 
             has_row_style = not row_style._null
-            max_height = 1
-            cells: list[list[list[Segment]]] = []
+            tpl_failed_col = -1
+            tpl_plain_lines: list[tuple[str, int]] | None = None
 
+            if can_template_row and not first and not last and not has_row_style:
+                template_ok = True
+                for (
+                    tpl_col_index,
+                    col_cells,
+                    inner_width,
+                    justify,
+                    col_justify,
+                    col_overflow,
+                    col_no_wrap,
+                    seg_style,
+                    body_slot,
+                ) in template_cols:
+                    renderable = col_cells[data_index]
+                    if type(renderable) is str and (
+                        not markup_enabled
+                        or "[" not in renderable
+                        or possible_markup_search(renderable) is None
+                    ):
+                        plain_text = renderable
+                        if emoji_enabled and ":" in plain_text:
+                            first_colon = plain_text.find(":")
+                            if plain_text.find(":", first_colon + 1) != -1:
+                                plain_text = emoji_replace(
+                                    plain_text, default_variant=emoji_variant
+                                )
+                        if (
+                            plain_text.isascii()
+                            and plain_text.isprintable()
+                            and len(plain_text) <= inner_width
+                        ):
+                            if justify == "left":
+                                r_len = len(plain_text)
+                                out = (
+                                    plain_text
+                                    if r_len == inner_width
+                                    else plain_text + " " * (inner_width - r_len)
+                                )
+                            elif justify == "right":
+                                stripped = plain_text.rstrip()
+                                s_len = len(stripped)
+                                out = (
+                                    stripped
+                                    if s_len == inner_width
+                                    else " " * (inner_width - s_len) + stripped
+                                )
+                            elif justify == "center":
+                                stripped = plain_text.rstrip()
+                                excess = inner_width - len(stripped)
+                                if excess:
+                                    left_pad = excess // 2
+                                    out = (
+                                        " " * left_pad
+                                        + stripped
+                                        + " " * (excess - left_pad)
+                                    )
+                                else:
+                                    out = stripped
+                            elif len(plain_text) == inner_width:
+                                out = plain_text
+                            else:
+                                tpl_failed_col = tpl_col_index
+                                template_ok = False
+                                break
+                            template_buf[body_slot] = _Segment(out, seg_style)
+                            continue
+                        wrap_result = wrap_plain_str_lines(
+                            plain_text,
+                            inner_width,
+                            col_justify,
+                            col_overflow,
+                            col_no_wrap,
+                            unicode_version,
+                        )
+                        if wrap_result is not None:
+                            plain_lines, unicode_version = wrap_result
+                            if (
+                                len(plain_lines) == 1
+                                and plain_lines[0][1] == inner_width
+                            ):
+                                template_buf[body_slot] = _Segment(
+                                    plain_lines[0][0], seg_style
+                                )
+                                continue
+                            tpl_plain_lines = plain_lines
+                    tpl_failed_col = tpl_col_index
+                    template_ok = False
+                    break
+                if template_ok:
+                    yield from template_buf
+                    end_section = row and row.end_section
+                    if _box and (show_lines or leading or end_section):
+                        if not (show_footer and index >= total_rows - 2):
+                            if leading:
+                                if mid_row_segment is None:
+                                    mid_row_segment = _Segment(
+                                        _box.get_row(widths, "mid", edge=show_edge),
+                                        border_style,
+                                    )
+                                for _ in range(leading):
+                                    yield mid_row_segment
+                                    yield new_line
+                            else:
+                                if row_separator_segment is None:
+                                    row_separator_segment = _Segment(
+                                        _box.get_row(widths, "row", edge=show_edge),
+                                        border_style,
+                                    )
+                                yield row_separator_segment
+                                yield new_line
+                    continue
+
+            max_height = 1
+            row_left: Segment | None = None
+            row_right: Segment | None = None
+            row_divider: Segment | None = None
+            if _box:
+                row_left, row_right, _divider, divider_has_text = box_segments[
+                    0 if first else (2 if last else 1)
+                ]
+                # If the column divider is whitespace also style it with the row background
+                if divider_has_text or (
+                    not has_row_style and not (_divider.style and _divider.style._link)
+                ):
+                    row_divider = _divider
+                else:
+                    row_divider = _Segment(
+                        _divider.text, row_style.background_style + _divider.style
+                    )
+
+            cells: list[list[list[Segment]]] | None
             if use_direct_render:
                 if any_padding:
                     pad_top = pad_top_base
@@ -1348,9 +1622,27 @@ class Table(JupyterMixin):
                 is_data_row = not header_row and not footer_row
                 use_default_segs = is_data_row and not has_row_style
 
-                row_height = 0
+                if tpl_failed_col >= 0:
+                    start_col = tpl_failed_col
+                    cells = [
+                        [template_buf[col_s:col_e]]
+                        for col_s, col_e in template_col_slices[:tpl_failed_col]
+                    ]
+                    row_height = 1 if tpl_failed_col > 0 else 0
+                elif not has_vpad:
+                    start_col = 0
+                    row_height = 0
+                    cells = None
+                    row_buf.clear()
+                    if _box and show_edge and row_left is not None:
+                        row_buf_append(row_left)
+                else:
+                    start_col = 0
+                    row_height = 0
+                    cells = []
 
-                for spec in col_specs:
+                for col_index in range(start_col, num_columns):
+                    spec = col_specs[col_index]
                     if is_data_row:
                         renderable = spec.cells[data_index]
                         base_style = spec.cell_style
@@ -1381,6 +1673,13 @@ class Table(JupyterMixin):
                             spec.options.update_width(width),
                             style=combined_style,
                         )
+                        if cells is None and len(lines) == 1:
+                            if col_index and row_divider is not None:
+                                row_buf_append(row_divider)
+                            col_starts[col_index] = len(row_buf)
+                            row_buf_extend(lines[0])
+                            col_ends[col_index] = len(row_buf)
+                            continue
                     else:
                         use_spec_segs = (
                             use_default_segs and combined_style is base_style
@@ -1389,34 +1688,44 @@ class Table(JupyterMixin):
                         plain_multiline = False
                         out = ""
                         out_width = 0
-                        if (
+                        wrap_lines: list[tuple[str, int]] | None = None
+                        inner_width = spec.inner_width
+                        if tpl_plain_lines is not None:
+                            wrap_lines = tpl_plain_lines
+                            tpl_plain_lines = None
+                        elif (
                             type(renderable) is str
                             and spec.can_plain_str
                             and not combined_style._link
-                            and (not markup_enabled or "[" not in renderable)
                             and (
-                                not emoji_enabled
-                                or ":" not in renderable
-                                or renderable.count(":") < 2
+                                not markup_enabled
+                                or "[" not in renderable
+                                or possible_markup_search(renderable) is None
                             )
                         ):
-                            inner_width = spec.inner_width
+                            plain_text = renderable
+                            if emoji_enabled and ":" in plain_text:
+                                first_colon = plain_text.find(":")
+                                if plain_text.find(":", first_colon + 1) != -1:
+                                    plain_text = emoji_replace(
+                                        plain_text, default_variant=emoji_variant
+                                    )
                             if (
-                                renderable.isascii()
-                                and renderable.isprintable()
-                                and len(renderable) <= inner_width
+                                plain_text.isascii()
+                                and plain_text.isprintable()
+                                and len(plain_text) <= inner_width
                             ):
                                 justify = spec.plain_justify
                                 if justify == "left":
-                                    r_len = len(renderable)
+                                    r_len = len(plain_text)
                                     out = (
-                                        renderable
+                                        plain_text
                                         if r_len == inner_width
-                                        else renderable + " " * (inner_width - r_len)
+                                        else plain_text + " " * (inner_width - r_len)
                                     )
                                     out_width = inner_width
                                 elif justify == "right":
-                                    stripped = renderable.rstrip()
+                                    stripped = plain_text.rstrip()
                                     s_len = len(stripped)
                                     out = (
                                         stripped
@@ -1425,7 +1734,7 @@ class Table(JupyterMixin):
                                     )
                                     out_width = inner_width
                                 elif justify == "center":
-                                    stripped = renderable.rstrip()
+                                    stripped = plain_text.rstrip()
                                     excess = inner_width - len(stripped)
                                     if excess:
                                         left_pad = excess // 2
@@ -1438,12 +1747,12 @@ class Table(JupyterMixin):
                                         out = stripped
                                     out_width = inner_width
                                 else:
-                                    out = renderable
-                                    out_width = len(renderable)
+                                    out = plain_text
+                                    out_width = len(plain_text)
                                 plain_ok = True
                             else:
                                 wrap_result = wrap_plain_str_lines(
-                                    renderable,
+                                    plain_text,
                                     inner_width,
                                     spec.col_justify,
                                     spec.col_overflow,
@@ -1451,130 +1760,159 @@ class Table(JupyterMixin):
                                     unicode_version,
                                 )
                                 if wrap_result is not None:
-                                    plain_lines, unicode_version = wrap_result
-                                    if len(plain_lines) == 1:
-                                        out, out_width = plain_lines[0]
-                                        plain_ok = True
+                                    wrap_lines, unicode_version = wrap_result
+
+                        if wrap_lines is not None:
+                            if len(wrap_lines) == 1:
+                                out, out_width = wrap_lines[0]
+                                plain_ok = True
+                            else:
+                                seg_style = (
+                                    None if combined_style._null else combined_style
+                                )
+                                if pad_left or pad_right:
+                                    if use_spec_segs:
+                                        left_seg = spec.left_seg
+                                        right_seg = spec.right_seg
                                     else:
-                                        seg_style = (
-                                            None
-                                            if combined_style._null
-                                            else combined_style
+                                        left_seg = (
+                                            _Segment(
+                                                spec.left_spaces,
+                                                combined_style,
+                                            )
+                                            if pad_left
+                                            else None
                                         )
-                                        if pad_left or pad_right:
-                                            if use_spec_segs:
-                                                left_seg = spec.left_seg
-                                                right_seg = spec.right_seg
+                                        right_seg = (
+                                            _Segment(
+                                                spec.right_spaces,
+                                                combined_style,
+                                            )
+                                            if pad_right
+                                            else None
+                                        )
+                                else:
+                                    left_seg = None
+                                    right_seg = None
+                                lines = []
+                                append_cell_line = lines.append
+                                for line_text, line_width in wrap_lines:
+                                    if line_text:
+                                        body_seg = _Segment(line_text, seg_style)
+                                        if line_width < inner_width:
+                                            pad_seg = _Segment(
+                                                " " * (inner_width - line_width),
+                                                combined_style,
+                                            )
+                                            if (
+                                                left_seg is not None
+                                                and right_seg is not None
+                                            ):
+                                                append_cell_line(
+                                                    [
+                                                        left_seg,
+                                                        body_seg,
+                                                        pad_seg,
+                                                        right_seg,
+                                                    ]
+                                                )
+                                            elif left_seg is not None:
+                                                append_cell_line(
+                                                    [
+                                                        left_seg,
+                                                        body_seg,
+                                                        pad_seg,
+                                                    ]
+                                                )
+                                            elif right_seg is not None:
+                                                append_cell_line(
+                                                    [
+                                                        body_seg,
+                                                        pad_seg,
+                                                        right_seg,
+                                                    ]
+                                                )
                                             else:
-                                                left_seg = (
-                                                    _Segment(
-                                                        spec.left_spaces,
-                                                        combined_style,
-                                                    )
-                                                    if pad_left
-                                                    else None
-                                                )
-                                                right_seg = (
-                                                    _Segment(
-                                                        spec.right_spaces,
-                                                        combined_style,
-                                                    )
-                                                    if pad_right
-                                                    else None
-                                                )
+                                                append_cell_line([body_seg, pad_seg])
+                                        elif (
+                                            left_seg is not None
+                                            and right_seg is not None
+                                        ):
+                                            append_cell_line(
+                                                [left_seg, body_seg, right_seg]
+                                            )
+                                        elif left_seg is not None:
+                                            append_cell_line([left_seg, body_seg])
+                                        elif right_seg is not None:
+                                            append_cell_line([body_seg, right_seg])
                                         else:
-                                            left_seg = None
-                                            right_seg = None
-                                        lines = []
-                                        append_cell_line = lines.append
-                                        for line_text, line_width in plain_lines:
-                                            if line_text:
-                                                body_seg = _Segment(
-                                                    line_text, seg_style
-                                                )
-                                                if line_width < inner_width:
-                                                    pad_seg = _Segment(
-                                                        " "
-                                                        * (inner_width - line_width),
-                                                        combined_style,
-                                                    )
-                                                    if (
-                                                        left_seg is not None
-                                                        and right_seg is not None
-                                                    ):
-                                                        append_cell_line(
-                                                            [
-                                                                left_seg,
-                                                                body_seg,
-                                                                pad_seg,
-                                                                right_seg,
-                                                            ]
-                                                        )
-                                                    elif left_seg is not None:
-                                                        append_cell_line(
-                                                            [
-                                                                left_seg,
-                                                                body_seg,
-                                                                pad_seg,
-                                                            ]
-                                                        )
-                                                    elif right_seg is not None:
-                                                        append_cell_line(
-                                                            [
-                                                                body_seg,
-                                                                pad_seg,
-                                                                right_seg,
-                                                            ]
-                                                        )
-                                                    else:
-                                                        append_cell_line(
-                                                            [body_seg, pad_seg]
-                                                        )
-                                                elif (
-                                                    left_seg is not None
-                                                    and right_seg is not None
-                                                ):
-                                                    append_cell_line(
-                                                        [left_seg, body_seg, right_seg]
-                                                    )
-                                                elif left_seg is not None:
-                                                    append_cell_line(
-                                                        [left_seg, body_seg]
-                                                    )
-                                                elif right_seg is not None:
-                                                    append_cell_line(
-                                                        [body_seg, right_seg]
-                                                    )
-                                                else:
-                                                    append_cell_line([body_seg])
-                                            else:
-                                                pad_seg = _Segment(
-                                                    " " * inner_width,
-                                                    combined_style,
-                                                )
-                                                if (
-                                                    left_seg is not None
-                                                    and right_seg is not None
-                                                ):
-                                                    append_cell_line(
-                                                        [left_seg, pad_seg, right_seg]
-                                                    )
-                                                elif left_seg is not None:
-                                                    append_cell_line(
-                                                        [left_seg, pad_seg]
-                                                    )
-                                                elif right_seg is not None:
-                                                    append_cell_line(
-                                                        [pad_seg, right_seg]
-                                                    )
-                                                else:
-                                                    append_cell_line([pad_seg])
-                                        plain_multiline = True
+                                            append_cell_line([body_seg])
+                                    else:
+                                        pad_seg = _Segment(
+                                            " " * inner_width,
+                                            combined_style,
+                                        )
+                                        if (
+                                            left_seg is not None
+                                            and right_seg is not None
+                                        ):
+                                            append_cell_line(
+                                                [left_seg, pad_seg, right_seg]
+                                            )
+                                        elif left_seg is not None:
+                                            append_cell_line([left_seg, pad_seg])
+                                        elif right_seg is not None:
+                                            append_cell_line([pad_seg, right_seg])
+                                        else:
+                                            append_cell_line([pad_seg])
+                                plain_multiline = True
 
                         if plain_ok:
                             seg_style = None if combined_style._null else combined_style
                             body_seg = _Segment(out, seg_style)
                             inner_width = spec.inner_width
+                            if cells is None:
+                                if col_index and row_divider is not None:
+                                    row_buf_append(row_divider)
+                                col_starts[col_index] = len(row_buf)
+                                if pad_left or pad_right:
+                                    if use_spec_segs:
+                                        left_seg = spec.left_seg
+                                        right_seg = spec.right_seg
+                                    else:
+                                        left_seg = (
+                                            _Segment(spec.left_spaces, combined_style)
+                                            if pad_left
+                                            else None
+                                        )
+                                        right_seg = (
+                                            _Segment(spec.right_spaces, combined_style)
+                                            if pad_right
+                                            else None
+                                        )
+                                    if left_seg is not None:
+                                        row_buf_append(left_seg)
+                                    row_buf_append(body_seg)
+                                    if out_width < inner_width:
+                                        row_buf_append(
+                                            _Segment(
+                                                " " * (inner_width - out_width),
+                                                combined_style,
+                                            )
+                                        )
+                                    if right_seg is not None:
+                                        row_buf_append(right_seg)
+                                else:
+                                    row_buf_append(body_seg)
+                                    if out_width < inner_width:
+                                        row_buf_append(
+                                            _Segment(
+                                                " " * (inner_width - out_width),
+                                                combined_style,
+                                            )
+                                        )
+                                col_ends[col_index] = len(row_buf)
+                                continue
                             if pad_left or pad_right:
                                 if use_spec_segs:
                                     left_seg = spec.left_seg
@@ -1644,6 +1982,35 @@ class Table(JupyterMixin):
                                 else []
                             )
 
+                            if cells is None and len(lines) == 1:
+                                if col_index and row_divider is not None:
+                                    row_buf_append(row_divider)
+                                col_starts[col_index] = len(row_buf)
+                                if pad_left or pad_right:
+                                    if use_spec_segs:
+                                        left_seg = spec.left_seg
+                                        right_seg = spec.right_seg
+                                    else:
+                                        left_seg = (
+                                            _Segment(spec.left_spaces, combined_style)
+                                            if pad_left
+                                            else None
+                                        )
+                                        right_seg = (
+                                            _Segment(spec.right_spaces, combined_style)
+                                            if pad_right
+                                            else None
+                                        )
+                                    if left_seg is not None:
+                                        row_buf_append(left_seg)
+                                    row_buf_extend(lines[0])
+                                    if right_seg is not None:
+                                        row_buf_append(right_seg)
+                                else:
+                                    row_buf_extend(lines[0])
+                                col_ends[col_index] = len(row_buf)
+                                continue
+
                             if lines and (pad_left or pad_right):
                                 if use_spec_segs:
                                     left_seg = spec.left_seg
@@ -1679,6 +2046,13 @@ class Table(JupyterMixin):
                             if pad_bottom > 0:
                                 lines = lines + [blank_line] * pad_bottom
 
+                    if cells is None:
+                        cells = [
+                            [row_buf[col_starts[j] : col_ends[j]]]
+                            for j in range(col_index)
+                        ]
+                        row_height = 1 if col_index > 0 else 0
+
                     line_count = len(lines)
                     if line_count > row_height:
                         row_height = line_count
@@ -1687,43 +2061,47 @@ class Table(JupyterMixin):
 
                     cells.append(lines)
 
-                if row_height == 0:
-                    cells = [[[_Segment(spec.width_spaces)]] for spec in col_specs]
-                else:
-                    for col_index in range(num_columns):
-                        cell = cells[col_index]
-                        if len(cell) != row_height:
-                            spec = col_specs[col_index]
-                            if header_row:
-                                vertical: VerticalAlignMethod = "bottom"
-                                align_base = spec.header_style
-                            elif footer_row:
-                                vertical = "top"
-                                align_base = spec.footer_style
-                            else:
-                                vertical = (
-                                    getattr(spec.cells[data_index], "vertical", None)
-                                    or spec.column.vertical
+                if cells is not None:
+                    if row_height == 0:
+                        cells = [[[_Segment(spec.width_spaces)]] for spec in col_specs]
+                    else:
+                        for col_index in range(num_columns):
+                            cell = cells[col_index]
+                            if len(cell) != row_height:
+                                spec = col_specs[col_index]
+                                if header_row:
+                                    vertical: VerticalAlignMethod = "bottom"
+                                    align_base = spec.header_style
+                                elif footer_row:
+                                    vertical = "top"
+                                    align_base = spec.footer_style
+                                else:
+                                    vertical = (
+                                        getattr(
+                                            spec.cells[data_index], "vertical", None
+                                        )
+                                        or spec.column.vertical
+                                    )
+                                    align_base = spec.cell_style
+                                align_style = (
+                                    align_base + row_style
+                                    if (has_row_style or align_base._link)
+                                    else align_base
                                 )
-                                align_base = spec.cell_style
-                            align_style = (
-                                align_base + row_style
-                                if (has_row_style or align_base._link)
-                                else align_base
-                            )
-                            if vertical == "top":
-                                cells[col_index] = align_top(
-                                    cell, spec.width, row_height, align_style
-                                )
-                            elif vertical == "middle":
-                                cells[col_index] = align_middle(
-                                    cell, spec.width, row_height, align_style
-                                )
-                            else:
-                                cells[col_index] = align_bottom(
-                                    cell, spec.width, row_height, align_style
-                                )
+                                if vertical == "top":
+                                    cells[col_index] = align_top(
+                                        cell, spec.width, row_height, align_style
+                                    )
+                                elif vertical == "middle":
+                                    cells[col_index] = align_middle(
+                                        cell, spec.width, row_height, align_style
+                                    )
+                                else:
+                                    cells[col_index] = align_bottom(
+                                        cell, spec.width, row_height, align_style
+                                    )
             else:
+                cells = []
                 row_cell = row_cells[index]
                 for width, _cell, column in zip(widths, row_cell, columns):
                     render_options = options.update(
@@ -1760,38 +2138,40 @@ class Table(JupyterMixin):
                         aligned = align_bottom(cell, width, row_height, align_style)
                     cells[col_index] = set_shape(aligned, width, max_height)
 
-            if _box:
+            if cells is None:
+                if _box:
+                    if last and show_footer:
+                        yield _Segment(
+                            _box.get_row(widths, "foot", edge=show_edge), border_style
+                        )
+                        yield new_line
+                    if show_edge and row_right is not None:
+                        row_buf_append(row_right)
+                row_buf_append(new_line)
+                yield from row_buf
+            elif (
+                _box
+                and row_left is not None
+                and row_right is not None
+                and row_divider is not None
+            ):
                 if last and show_footer:
                     yield _Segment(
                         _box.get_row(widths, "foot", edge=show_edge), border_style
                     )
                     yield new_line
-                left, right, _divider, divider_has_text = box_segments[
-                    0 if first else (2 if last else 1)
-                ]
-
-                # If the column divider is whitespace also style it with the row background
-                if divider_has_text or (
-                    not has_row_style and not (_divider.style and _divider.style._link)
-                ):
-                    divider = _divider
-                else:
-                    divider = _Segment(
-                        _divider.text, row_style.background_style + _divider.style
-                    )
-
                 for line_no in range(max_height):
                     if show_edge:
-                        yield left
+                        yield row_left
                     if single_column:
                         yield from cells[0][line_no]
                     else:
                         for col_index in range(last_col_index):
                             yield from cells[col_index][line_no]
-                            yield divider
+                            yield row_divider
                         yield from cells[last_col_index][line_no]
                     if show_edge:
-                        yield right
+                        yield row_right
                     yield new_line
             else:
                 for line_no in range(max_height):

@@ -76,14 +76,21 @@ def _emoji_replace(
     second = text.find(":", first + 1)
     if second == -1:
         return text
-    state = _EMOJI_STATE
-    if state is None:
-        state = _load_emoji()
-    get_emoji, replace_default = state
     if _emoji_sub is _DEFAULT_EMOJI_SUB and text.find(":", second + 1) == -1:
         inner = text[first + 1 : second]
+        if not inner or " " in inner:
+            return text
+        state = _EMOJI_STATE
+        if state is None:
+            state = _load_emoji()
+        get_emoji, replace_default = state
         if not inner.endswith(("-emoji", "-text")) and get_emoji(inner.lower()) is None:
             return text
+    else:
+        state = _EMOJI_STATE
+        if state is None:
+            state = _load_emoji()
+        get_emoji, replace_default = state
     default_variant_code = _VARIANTS.get(default_variant, "") if default_variant else ""
     if not default_variant_code:
         return _emoji_sub(replace_default, text)

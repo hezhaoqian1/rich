@@ -8,11 +8,13 @@ import random
 import re
 import sys
 from collections.abc import Callable, Iterable
+from itertools import islice
 from types import FrameType, FunctionType, MethodType
 from typing import cast
 
 import pytest
 
+from rich import _emoji_replace as emoji_replace_module
 from rich import box
 from rich import console as console_module
 from rich import table as table_module
@@ -31,7 +33,7 @@ from rich.console import (
     RenderResult,
 )
 from rich.emoji import EmojiVariant
-from rich.errors import NotRenderableError
+from rich.errors import MarkupError, NotRenderableError
 from rich.highlighter import NullHighlighter, ReprHighlighter
 from rich.measure import Measurement
 from rich.padding import Padding, PaddingDimensions
@@ -3774,3 +3776,518 @@ def test_expand_ratio_with_empty_fixed_columns_tight_terminal_collapses_cleanly(
     else:
         assert all(cell_len(ln) <= bordered._extra_width for ln in b_lines)
     assert all(not ln.startswith(DANGLING_PREFIXES) for ln in b_lines)
+
+
+# ---------------------------------------------------------------------------
+# Proposal #4B: Collapse reuse, exact non-markup/inline emoji, & flat row_buf
+# ---------------------------------------------------------------------------
+
+
+def test_table_collapse_pass_reuses_initial_measurements_and_preserves_subclasses() -> (
+    None
+):
+    """Collapse pass reuses initial measurements for plain str/Text columns and preserves subclasses/mixed cols."""
+    measure_col_code = Table._measure_column.__code__
+
+    def _count_measure_column_calls(table: Table, width: int) -> tuple[list[int], int]:
+        con = _make_table_console(width=width, markup=True, emoji=True)
+        avail = con.options.update_width(width - table._extra_width)
+        calls = 0
+
+        def _profiler(frame: FrameType, event: str, arg: object) -> None:
+            nonlocal calls
+            if event == "call" and frame.f_code is measure_col_code:
+                calls += 1
+
+        sys.setprofile(_profiler)
+        try:
+            widths = table._calculate_column_widths(con, avail)
+        finally:
+            sys.setprofile(None)
+        return widths, calls
+
+    # 1. Collapsing 4-col CJK + emoji plain str/Text table measures each column ONLY once (4 calls, not 8)
+    plain_table = Table(box=box.HEAVY_HEAD, padding=(0, 1))
+    plain_table.add_column("编号", justify="right", style="cyan", no_wrap=True)
+    plain_table.add_column("状态", justify="center", style="green")
+    plain_table.add_column("内容", style="white", overflow="fold")
+    plain_table.add_column(
+        "备注", justify="right", style="magenta", overflow="ellipsis"
+    )
+    for idx in range(12):
+        plain_table.add_row(
+            f"#{idx:04d}",
+            "東京 🇯🇵",
+            "部署成功 🚀 東京サーバー (cafe\u0301) — 🇨🇳/🇺🇸 状態: ✅ 额外超长内容触发折行",
+            Text("❤️‍🔥 紧急", style="bold"),
+        )
+    widths, calls = _count_measure_column_calls(plain_table, width=60)
+    assert sum(widths) + plain_table._extra_width <= 60
+    assert calls == 4
+    _assert_console_fast_vs_slow_sha256_parity(plain_table, width=60)
+
+    # 2. Mixed table (1 plain col + 1 Pretty col) reuses plain col and still re-measures Pretty col (3 calls)
+    mixed_table = Table(box=box.SQUARE, padding=(0, 1))
+    mixed_table.add_column("名称")
+    mixed_table.add_column("配置")
+    mixed_table.add_row(
+        "北京生产环境核心主力节点名称",
+        Pretty({"键甲": "值甲", "键乙": "值乙", "键丙": "值丙"}),
+    )
+    mixed_widths, mixed_calls = _count_measure_column_calls(mixed_table, width=44)
+    assert sum(mixed_widths) + mixed_table._extra_width <= 44
+    assert mixed_calls == 3
+    _assert_console_fast_vs_slow_sha256_parity(mixed_table, width=44)
+
+    # 3. Subclass overriding _measure_column is still called on BOTH initial and collapse passes (4 calls)
+    override_calls = 0
+
+    class _OverrideMeasureTable(Table):
+        def _measure_column(
+            self, console: Console, options: ConsoleOptions, column: Column
+        ) -> Measurement:
+            nonlocal override_calls
+            override_calls += 1
+            return super()._measure_column(console, options, column)
+
+    sub_table = _OverrideMeasureTable(box=box.SQUARE, padding=(0, 1))
+    sub_table.add_column("A")
+    sub_table.add_column("B")
+    sub_table.add_row("superlongcolumnvalueA" * 2, "superlongcolumnvalueB" * 2)
+    con_sub = _make_table_console(width=30, markup=True, emoji=True)
+    sub_table._calculate_column_widths(
+        con_sub, con_sub.options.update_width(30 - sub_table._extra_width)
+    )
+    assert override_calls == 4
+
+    # 4. Edge-case collapse parity vs _SlowPathTable (padding_overflows, negative padding, ratio, width=0, empty)
+    edge_configs: list[tuple[PaddingDimensions, bool, int | None, int]] = [
+        ((0, 2), False, None, 10),
+        ((0, 2), True, None, 10),
+        ((0, -3), False, None, 14),
+        ((0, 1), True, 0, 20),
+        ((0, 0), False, None, 6),
+    ]
+    for pad, expand, fixed_w, console_w in edge_configs:
+        fast = Table(
+            box=box.SQUARE,
+            padding=pad,
+            expand=expand,
+            width=fixed_w,
+            show_header=True,
+            show_footer=True,
+        )
+        slow = _SlowPathTable(
+            box=box.SQUARE,
+            padding=pad,
+            expand=expand,
+            width=fixed_w,
+            show_header=True,
+            show_footer=True,
+        )
+        for tbl in (fast, slow):
+            tbl.add_column("甲", footer="底", min_width=4, max_width=12, ratio=1)
+            tbl.add_column("乙", footer="尾", width=6, ratio=2)
+            tbl.add_column("丙", footer="", min_width=10, max_width=5)
+            tbl.add_column("丁", footer="", max_width=0)
+            tbl.add_row(
+                "简体中文长字符串测试 🚀",
+                "[bold]标[/]",
+                ":smile: 12:30",
+                "",
+            )
+            tbl.add_row("hello\tworld", "a\nb", "", "x")
+        _assert_fast_matches_slow_measure_and_render(fast, slow, console_w)
+
+    # 5. Empty column (show_header=False, show_footer=False, 0 rows) collapsing parity
+    empty_fast = Table(box=box.SQUARE, show_header=False, show_footer=False)
+    empty_slow = _SlowPathTable(box=box.SQUARE, show_header=False, show_footer=False)
+    for tbl in (empty_fast, empty_slow):
+        tbl.add_column(min_width=8)
+        tbl.add_column(min_width=8)
+    _assert_fast_matches_slow_measure_and_render(empty_fast, empty_slow, 12)
+
+
+def test_table_exact_non_markup_and_inline_emoji_fast_path_and_parity() -> None:
+    """Non-markup brackets, colon timestamps, and valid emoji shortcodes stay on fast path with exact parity."""
+    render_lines_code = Console.render_lines.__code__
+    render_str_code = Console.render_str.__code__
+
+    # 1. Fast-path verification: 0 render_str and 0 render_lines calls for non-markup brackets + colons + emoji codes
+    fast_table = Table(box=box.ROUNDED, padding=(0, 1))
+    fast_table.add_column("Tag", style="cyan")
+    fast_table.add_column("Content", overflow="fold")
+    fast_table.add_column("Time", justify="right", style="magenta")
+    fast_rows = (
+        (
+            "[1️⃣/2️⃣]",
+            "用户👨‍👩‍👧‍👦登录: เป็นเกมที่ต้องมีความอดทน [1\ufe0f\u20e3/2\ufe0f\u20e3]",
+            "12:30",
+        ),
+        (
+            "[中文标签]",
+            "Cafe\u0301 메뉴: ラーメン🍜 ¥1,200 \u23f0\ufe0e12:30 👩\u200d🔧",
+            "16:00:05",
+        ),
+        ("[2026-12-02]", "prefix :rocket: and :smile: suffix", "a::b"),
+        ("[INFO]", ":warning: :warning-text: :warning-emoji:", "https://a:8080/b"),
+        ("[0] [] [ bold]", "[unclosed bracket and [bold[1] text", "key: value :ok:"),
+    )
+    for row in fast_rows:
+        fast_table.add_row(*row)
+
+    for variant in (None, "emoji", "text"):
+        con = Console(
+            file=io.StringIO(),
+            width=72,
+            height=120,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=True,
+            emoji=True,
+            emoji_variant=variant,
+            highlight=False,
+            _environ={},
+        )
+        render_lines_calls = 0
+        render_str_calls = 0
+
+        def _profiler(frame: FrameType, event: str, arg: object) -> None:
+            nonlocal render_lines_calls, render_str_calls
+            if event == "call":
+                code = frame.f_code
+                if code is render_lines_code:
+                    render_lines_calls += 1
+                elif code is render_str_code:
+                    render_str_calls += 1
+
+        sys.setprofile(_profiler)
+        try:
+            list(con.render(fast_table))
+        finally:
+            sys.setprofile(None)
+
+        assert render_str_calls == 0
+        assert render_lines_calls == 0
+        _assert_console_fast_vs_slow_sha256_parity(
+            fast_table, width=72, markup=True, emoji=True, emoji_variant=variant
+        )
+
+    # 2. Comprehensive parity matrix: escaped brackets, valid markup, non-markup, emoji + control fallback
+    mixed_table = Table(
+        box=box.HEAVY_HEAD,
+        padding=(0, 1),
+        show_header=True,
+        show_footer=True,
+        row_styles=["", "dim"],
+    )
+    mixed_table.add_column("Esc/Tag", footer="\\[F1]", width=16, overflow="fold")
+    mixed_table.add_column("Emoji", footer=":warning-text:", width=18, overflow="fold")
+    mixed_table.add_column("Mixed", footer="[1️⃣/2️⃣]", width=20, overflow="ellipsis")
+    mixed_table.add_row("\\[123]", ":smile:", "[1️⃣/2️⃣] 12:30")
+    mixed_table.add_row("\\[bold]x", ":rocket: ASCII", "[中文标签] :smile:")
+    mixed_table.add_row("\\\\[123]", ":warning:", "[2026-12-02] 16:00:05")
+    mixed_table.add_row("\\[", ":warning-emoji:", "foo :rocket:\tbar")
+    mixed_table.add_row("[bold]hi[/]", ":warning-text:", "foo :rocket:\rbar")
+    mixed_table.add_row("[#ff0000]r[/]", ":warning-EMOJI:", "[bold[red]hi[/]")
+    mixed_table.add_row("[@click=x]y[/]", ":o\u212a:", "[1][bold]x[/]")
+    mixed_table.add_row("[link=https://a.b]L[/]", "a:b:smile:", "[not bold]n[/]")
+    mixed_table.add_row("[on red]bg[/]", "메뉴: 12:30", "[bold\nred]nl[/]")
+    mixed_table.add_row("[INFO] [A]", "a::b", "[bold[1] unclosed")
+
+    variants: tuple[EmojiVariant | None, ...] = (None, "emoji", "text")
+    for markup_flag in (True, False):
+        for emoji_flag in (True, False):
+            for variant in variants:
+                _assert_console_fast_vs_slow_sha256_parity(
+                    mixed_table,
+                    width=66,
+                    markup=markup_flag,
+                    emoji=emoji_flag,
+                    emoji_variant=variant,
+                    canonicalize_links=True,
+                )
+
+    # 3. Invalid closing tag MUST still raise MarkupError when markup=True
+    bad_table = Table(box=box.SQUARE)
+    bad_table.add_column("Bad")
+    bad_table.add_row("[/]")
+    bad_con = _make_table_console(width=40, markup=True, emoji=True)
+    with pytest.raises(MarkupError):
+        list(bad_con.render(bad_table))
+
+
+def test_emoji_replace_fast_short_circuit_and_reference_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_emoji_replace space/empty short-circuit avoids _load_emoji and matches reference regex on all inputs."""
+    emoji_replace = emoji_replace_module._emoji_replace
+    emoji_re = emoji_replace_module._EMOJI_RE
+
+    # 1. 2-colon strings with space or empty inner return immediately without loading _EMOJI_STATE
+    load_calls = 0
+    orig_load = emoji_replace_module._load_emoji
+
+    def _counted_load() -> (
+        tuple[Callable[[str], str | None], Callable[[re.Match[str]], str]]
+    ):
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load()
+
+    monkeypatch.setattr(emoji_replace_module, "_EMOJI_STATE", None)
+    monkeypatch.setattr(emoji_replace_module, "_load_emoji", _counted_load)
+
+    for no_load_sample in (
+        "no colons at all",
+        "single: colon",
+        "12:30",
+        "Cafe\u0301 메뉴: ラーメン🍜 ¥1,200 \u23f0\ufe0e12:30 👩\u200d🔧",
+        "key: value, 12:30",
+        "a: b:c",
+        "a::b",
+        "::",
+        ": :",
+    ):
+        for variant in (None, "emoji", "text"):
+            assert (
+                emoji_replace(no_load_sample, default_variant=variant) == no_load_sample
+            )
+    assert load_calls == 0
+
+    # 2. Differential parity against unshortcircuited regex sub across wide edge-case matrix
+    def _ref_sub(repl: Callable[[re.Match[str]], str], text: str) -> str:
+        return emoji_re.sub(repl, text)
+
+    samples = (
+        "",
+        "plain text",
+        "12:30",
+        "16:00:05",
+        "https://example.com:8080/path",
+        "https://a:8080/b:c",
+        "a::b",
+        "::",
+        ": :",
+        "메뉴: ラーメン 12:30",
+        "key: value, time: 12:30",
+        ":smile:",
+        ":SMILE:",
+        "prefix :rocket: suffix",
+        ":warning:",
+        ":warning-text:",
+        ":warning-emoji:",
+        ":warning-EMOJI:",
+        ":warning-foo:",
+        ":-emoji:",
+        ":-text:",
+        ":o\u212a:",
+        ":ok:",
+        ":côte_d’ivoire:",
+        ":keycap_1:",
+        ":keycap_1-text:",
+        ":keycap_1-emoji:",
+        ":man_mechanic:",
+        ":thumbs_up_medium_skin_tone:",
+        "a:b:smile:",
+        ":smile: :rocket: 12:30",
+        "a:[1]-emoji:b",
+        "a:smile:[1]:rocket:",
+        ":smile[1]:",
+        "a:b[1]:smile:",
+    )
+    for sample in samples:
+        for variant in (None, "emoji", "text", "invalid"):
+            got = emoji_replace(sample, default_variant=variant)
+            expected = emoji_replace(
+                sample, default_variant=variant, _emoji_sub=_ref_sub
+            )
+            assert got == expected, (sample, variant, got, expected)
+
+
+@pytest.mark.parametrize(
+    "table_box",
+    [
+        box.HEAVY_HEAD,
+        box.ROUNDED,
+        box.SQUARE,
+        box.SIMPLE,
+        box.MINIMAL,
+        box.ASCII,
+        None,
+    ],
+)
+@pytest.mark.parametrize("show_edge", [True, False])
+def test_table_flat_single_line_row_buf_parity_and_bailouts(
+    table_box: box.Box | None,
+    show_edge: bool,
+) -> None:
+    """Flat single-line row_buf fast path and all mid-row/col-0/0-line bailouts match slow path identically."""
+    # 1. Pure single-line multi-column & single-column tables across show_lines, leading, end_section, row_styles
+    for show_lines, leading in ((False, 0), (True, 0), (False, 1)):
+        for single_col in (False, True):
+            tbl = Table(
+                box=table_box,
+                show_edge=show_edge,
+                show_header=True,
+                show_footer=True,
+                show_lines=show_lines,
+                leading=leading,
+                row_styles=["on blue", "on red"],
+            )
+            tbl.add_column("ID", footer="Tot", justify="right", style="cyan")
+            if not single_col:
+                tbl.add_column("Msg", footer="End", justify="left", style="")
+                tbl.add_column("Tag", footer="Ok", justify="center", style="green")
+            for idx in range(3):
+                if single_col:
+                    tbl.add_row(f"#{idx}", end_section=(idx == 1))
+                else:
+                    tbl.add_row(
+                        f"#{idx}",
+                        f"[1️⃣/2️⃣] row {idx} 12:30",
+                        "[bold]ok[/]" if idx == 1 else Text("plain", style="yellow"),
+                        end_section=(idx == 1),
+                    )
+            _assert_console_fast_vs_slow_sha256_parity(tbl, width=70)
+
+    # 2. Single-row tables (first == last): header-only, footer-only, single data row
+    for sh, sf, add_data in (
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ):
+        one_tbl = Table(
+            box=table_box,
+            show_edge=show_edge,
+            show_header=sh,
+            show_footer=sf,
+            row_styles=["dim"],
+        )
+        one_tbl.add_column("H1", footer="F1", style="cyan")
+        one_tbl.add_column("H2", footer="F2", style="magenta")
+        if add_data:
+            one_tbl.add_row("A", "B")
+        _assert_console_fast_vs_slow_sha256_parity(one_tbl, width=40)
+
+    # 3. Bailout scenarios: mid-row wrap, col-0 wrap, vertical align, padding variants, linked style
+    for vertical in ("top", "middle", "bottom"):
+        for pad in ((0, 0), (0, 1), (1, 1), (0, 2, 0, 0), (0, 0, 0, 2)):
+            bail_tbl = Table(
+                box=table_box,
+                show_edge=show_edge,
+                padding=pad,
+                show_header=True,
+                show_footer=True,
+                row_styles=["", "on black"],
+            )
+            link_style = Style(color="cyan", link="https://example.com/flat")
+            bail_tbl.add_column(
+                "C0", footer="F0", width=6, vertical=vertical, style=link_style
+            )
+            bail_tbl.add_column(
+                "C1", footer="F1", width=8, vertical=vertical, overflow="fold"
+            )
+            bail_tbl.add_column(
+                "C2", footer="F2", width=6, vertical=vertical, style="green"
+            )
+            # Row 0: pure single-line
+            bail_tbl.add_row("a", "ok", "z")
+            # Row 1: mid-row bailout (col 0 = 1 line, col 1 = wraps to 3 lines, col 2 = 1 line)
+            bail_tbl.add_row("b", "简体中文折行测试内容 🚀", "y")
+            # Row 2: col-0 bailout (col 0 = 2 lines, col 1 = 1 line, col 2 = 1 line)
+            bail_tbl.add_row("x1\nx2", "short", "w")
+            _assert_console_fast_vs_slow_sha256_parity(
+                bail_tbl, width=50, canonicalize_links=True
+            )
+
+    # 4. Zero-line column bailouts (width=0 / inner_width=0 on col 0, col 1, and ALL columns -> row_height==0)
+    for col_widths in ((0, 4), (4, 0), (0, 0), (2, 2)):
+        zero_tbl = Table(
+            box=table_box,
+            show_edge=show_edge,
+            padding=(0, 1),
+            show_header=True,
+            show_footer=True,
+        )
+        zero_tbl.add_column("A", footer="FA")
+        zero_tbl.add_column("B", footer="FB")
+        zero_tbl.add_row("hello", "world")
+        con_fast = _make_table_console(width=20, markup=True, emoji=True)
+        con_slow = _make_slow_table_console(width=20, markup=True, emoji=True)
+        opts = con_fast.options.update(width=20, highlight=False, height=None)
+        assert list(zero_tbl._render(con_fast, opts, list(col_widths))) == list(
+            zero_tbl._render(con_slow, opts, list(col_widths))
+        )
+
+    # 5. Partial generator consumption via islice matches exact prefix of full render
+    part_tbl = Table(box=table_box, show_edge=show_edge, padding=(0, 1))
+    part_tbl.add_column("A", style="cyan")
+    part_tbl.add_column("B", style="magenta")
+    for idx in range(5):
+        part_tbl.add_row(f"r{idx}", f"v{idx}")
+    con_p = _make_table_console(width=40, markup=True, emoji=True)
+    full_segs = list(con_p.render(part_tbl))
+    partial_segs = list(islice(con_p.render(part_tbl), 12))
+    assert partial_segs == full_segs[:12]
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_table_4b_cjk_emoji_non_markup_and_flat_parity_all_21_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch, unicode_version: str
+) -> None:
+    """Proposal #4B collapse reuse, non-markup/inline emoji, & flat row_buf match slow path on all 21 versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+
+    # 1. Collapsing wrapped CJK + emoji + non-markup + colon + shortcode table
+    wrap_tbl = Table(
+        box=box.HEAVY_HEAD,
+        padding=(0, 1),
+        show_header=True,
+        show_footer=True,
+        row_styles=["", "dim"],
+    )
+    wrap_tbl.add_column(
+        "编号", footer="总", justify="right", style="cyan", no_wrap=True
+    )
+    wrap_tbl.add_column("状态", footer="态", justify="center", style="green")
+    wrap_tbl.add_column("内容", footer="尾", style="white", overflow="fold")
+    wrap_tbl.add_column(
+        "备注", footer="注", justify="right", style="magenta", overflow="ellipsis"
+    )
+    wrap_tbl.add_row(
+        "#0001",
+        "東京 🇯🇵",
+        "用户👨‍👩‍👧‍👦登录: เป็นเกมที่ต้องมีความอดทน [1\ufe0f\u20e3/2\ufe0f\u20e3]",
+        ":smile: 12:30",
+    )
+    wrap_tbl.add_row(
+        "#0002",
+        "❤\ufe0f\u200d🔥 紧急",
+        "Cafe\u0301 메뉴: ラーメン🍜 ¥1,200 \u23f0\ufe0e12:30 👩\u200d🔧",
+        ":warning-text:",
+    )
+    wrap_tbl.add_row(
+        "#0003",
+        "👍\U0001f3fd 🇨🇳",
+        "\\[123] [bold]高亮[/] [中文标签] :warning-emoji:",
+        "16:00:05",
+    )
+    _assert_console_fast_vs_slow_sha256_parity(wrap_tbl, width=76)
+
+    # 2. Flat single-line CJK + emoji + ASCII table
+    flat_tbl = Table(
+        box=box.ROUNDED,
+        padding=(0, 1),
+        show_header=True,
+        show_footer=True,
+        row_styles=["", "dim"],
+    )
+    flat_tbl.add_column("ID", footer="Sum", justify="right", style="cyan")
+    flat_tbl.add_column("Tag", footer="T", justify="left", style="green")
+    flat_tbl.add_column("Val", footer="V", justify="center", style="magenta")
+    flat_tbl.add_row("#1", "[1️⃣/2️⃣]", "中文 🚀 12:30")
+    flat_tbl.add_row("#2", "[INFO]", ":warning: 👍\U0001f3fd")
+    flat_tbl.add_row("#3", "ASCII", "cafe\u0301 🇺🇸")
+    _assert_console_fast_vs_slow_sha256_parity(flat_tbl, width=80)
