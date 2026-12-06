@@ -136,6 +136,7 @@ def _wrap_plain_str_lines(
     _set_cell_size = set_cell_size
     fold = overflow == "fold"
     ellipsis = overflow == "ellipsis"
+    center_or_right = justify == "center" or justify == "right"
     paragraphs = text.split("\n") if has_newline else (text,)
     line_pairs: list[tuple[str, int]] = []
     append_pair = line_pairs.append
@@ -147,191 +148,127 @@ def _wrap_plain_str_lines(
             else (para.isascii() and para.isprintable())
         )
         known_width: int | None = None
+        offsets: list[int] | None = None
         if no_wrap:
-            chunks: list[str] = [para]
             if para_ascii:
                 known_width = len(para)
         elif para_ascii:
-            para_len = len(para)
-            if para_len <= width:
-                chunks = [para]
-                known_width = para_len
-            else:
+            para_width = len(para)
+            if para_width > width:
                 offsets = divide_line(para, width, fold=fold)
-                if not offsets:
-                    chunks = [para]
-                    known_width = para_len
-                else:
-                    if justify == "full":
-                        return None
-                    chunks = []
-                    prev = 0
-                    for off in offsets:
-                        chunks.append(para[prev:off])
-                        prev = off
-                    chunks.append(para[prev:])
+            if not offsets:
+                known_width = para_width
+        elif len(para) * 2 > width:
+            if unicode_version is None:
+                unicode_version = _resolve_unicode_version("auto")
+            para_width = _cell_len(para, unicode_version)
+            if para_width > width:
+                offsets = divide_line(
+                    para, width, fold=fold, unicode_version=unicode_version
+                )
+            if not offsets:
+                known_width = para_width
+
+        if offsets:
+            if justify == "full":
+                return None
+            chunks: list[str] = []
+            prev = 0
+            for off in offsets:
+                chunks.append(para[prev:off])
+                prev = off
+            chunks.append(para[prev:])
         else:
-            para_len = len(para)
-            if para_len * 2 <= width:
-                chunks = [para]
-            else:
-                if unicode_version is None:
-                    unicode_version = _resolve_unicode_version("auto")
-                para_width = _cell_len(para, unicode_version)
-                if para_width <= width:
-                    chunks = [para]
-                    known_width = para_width
-                else:
-                    offsets = divide_line(
-                        para, width, fold=fold, unicode_version=unicode_version
-                    )
-                    if not offsets:
-                        chunks = [para]
-                        known_width = para_width
-                    else:
-                        if justify == "full":
-                            return None
-                        chunks = []
-                        prev = 0
-                        for off in offsets:
-                            chunks.append(para[prev:off])
-                            prev = off
-                        chunks.append(para[prev:])
+            chunks = [para]
 
         for chunk in chunks:
             chunk_width = known_width
-            if justify == "center" or justify == "right":
+            if center_or_right:
                 if chunk and chunk[-1].isspace():
                     chunk = chunk.rstrip()
                     chunk_width = None
-                chunk_ascii = (
-                    para_ascii
-                    if (para_ascii or chunk is para)
-                    else (chunk.isascii() and chunk.isprintable())
-                )
-                if chunk_ascii:
-                    c_width = len(chunk)
-                    if c_width > width:
-                        out = f"{chunk[: width - 1]}…" if ellipsis else chunk[:width]
-                        append_pair((out, width))
-                        continue
-                    excess = width - c_width
-                    if excess > 0:
-                        if justify == "center":
-                            left = excess // 2
-                            out = f"{' ' * left}{chunk}{' ' * (excess - left)}"
-                        else:
-                            out = f"{' ' * excess}{chunk}"
-                        append_pair((out, width))
-                    else:
-                        append_pair((chunk, width))
-                else:
-                    if unicode_version is None:
-                        unicode_version = _resolve_unicode_version("auto")
-                    c_width = (
-                        _cell_len(chunk, unicode_version)
-                        if chunk_width is None
-                        else chunk_width
-                    )
-                    if c_width > width:
-                        out = (
-                            f"{_set_cell_size(chunk, width - 1, unicode_version)}…"
-                            if ellipsis
-                            else _set_cell_size(chunk, width, unicode_version)
-                        )
-                        append_pair((out, width))
-                        continue
-                    excess = width - c_width
-                    if excess > 0:
-                        if justify == "center":
-                            left = excess // 2
-                            if (
-                                left > 0
-                                and chunk
-                                and "\u200d" in chunk
-                                and get_character_cell_size(chunk[0], unicode_version)
-                                == 0
-                            ):
-                                padded_left = f"{' ' * left}{chunk}"
-                                right = width - _cell_len(padded_left, unicode_version)
-                                out = (
-                                    f"{padded_left}{' ' * right}"
-                                    if right > 0
-                                    else padded_left
-                                )
-                            else:
-                                out = f"{' ' * left}{chunk}{' ' * (excess - left)}"
-                            append_pair((out, width))
-                        else:
-                            out = f"{' ' * excess}{chunk}"
-                            if (
-                                chunk
-                                and "\u200d" in chunk
-                                and get_character_cell_size(chunk[0], unicode_version)
-                                == 0
-                            ):
-                                append_pair((out, _cell_len(out, unicode_version)))
-                            else:
-                                append_pair((out, width))
-                    else:
-                        append_pair((chunk, width))
+            elif not no_wrap:
+                chunk_len = len(chunk)
+                if chunk_len > width and chunk[-1].isspace():
+                    over = chunk_len - width
+                    ws_count = chunk_len - len(chunk.rstrip())
+                    chunk = chunk[: chunk_len - (ws_count if ws_count < over else over)]
+                    chunk_width = None
+            chunk_ascii = (
+                para_ascii
+                if (para_ascii or chunk is para)
+                else (chunk.isascii() and chunk.isprintable())
+            )
+            if chunk_ascii:
+                c_width = len(chunk)
+                chunk_version: str | None = None
             else:
-                if not no_wrap:
-                    chunk_len = len(chunk)
-                    if chunk_len > width and chunk[-1].isspace():
-                        ws_count = chunk_len - len(chunk.rstrip())
-                        crop = (
-                            ws_count
-                            if ws_count < chunk_len - width
-                            else chunk_len - width
-                        )
-                        chunk = chunk[: chunk_len - crop]
-                        chunk_width = None
-                chunk_ascii = (
-                    para_ascii
-                    if (para_ascii or chunk is para)
-                    else (chunk.isascii() and chunk.isprintable())
+                if unicode_version is None:
+                    unicode_version = _resolve_unicode_version("auto")
+                chunk_version = unicode_version
+                c_width = (
+                    _cell_len(chunk, chunk_version)
+                    if chunk_width is None
+                    else chunk_width
                 )
-                if chunk_ascii:
-                    c_width = len(chunk)
-                    if c_width > width:
-                        out = f"{chunk[: width - 1]}…" if ellipsis else chunk[:width]
-                        append_pair((out, width))
-                    elif justify == "left":
-                        out = (
-                            f"{chunk}{' ' * (width - c_width)}"
-                            if c_width < width
-                            else chunk
-                        )
-                        append_pair((out, width))
+            if c_width > width:
+                target = width - 1 if ellipsis else width
+                head = (
+                    chunk[:target]
+                    if chunk_version is None
+                    else _set_cell_size(chunk, target, chunk_version)
+                )
+                append_pair((f"{head}…" if ellipsis else head, width))
+                continue
+            excess = width - c_width
+            if center_or_right:
+                if excess <= 0:
+                    append_pair((chunk, width))
+                    continue
+                left = excess // 2 if justify == "center" else excess
+                zwj_ver = (
+                    chunk_version
+                    if chunk_version is not None
+                    and left > 0
+                    and "\u200d" in chunk
+                    and get_character_cell_size(chunk[0], chunk_version) == 0
+                    else None
+                )
+                if justify == "center":
+                    if zwj_ver is not None:
+                        padded = f"{' ' * left}{chunk}"
+                        right = width - _cell_len(padded, zwj_ver)
+                        out = f"{padded}{' ' * right}" if right > 0 else padded
                     else:
-                        append_pair((chunk, c_width))
+                        out = f"{' ' * left}{chunk}{' ' * (excess - left)}"
+                    append_pair((out, width))
                 else:
-                    if unicode_version is None:
-                        unicode_version = _resolve_unicode_version("auto")
-                    c_width = (
-                        _cell_len(chunk, unicode_version)
-                        if chunk_width is None
-                        else chunk_width
-                    )
-                    if c_width > width:
-                        out = (
-                            f"{_set_cell_size(chunk, width - 1, unicode_version)}…"
-                            if ellipsis
-                            else _set_cell_size(chunk, width, unicode_version)
-                        )
-                        append_pair((out, width))
-                    elif justify == "left":
-                        out = (
-                            f"{chunk}{' ' * (width - c_width)}"
-                            if c_width < width
-                            else chunk
-                        )
-                        append_pair((out, width))
-                    else:
-                        append_pair((chunk, c_width))
+                    out = f"{' ' * left}{chunk}"
+                    out_w = _cell_len(out, zwj_ver) if zwj_ver is not None else width
+                    append_pair((out, out_w))
+            elif justify == "left":
+                append_pair((f"{chunk}{' ' * excess}" if excess > 0 else chunk, width))
+            else:
+                append_pair((chunk, c_width))
 
     return line_pairs, unicode_version
+
+
+def _build_single_line_segments(
+    out: str,
+    out_width: int,
+    width: int,
+    style: Style | None,
+    pad: bool,
+    new_lines: bool,
+) -> list[list[Segment]]:
+    """Build a single-line segment list, preserving empty Segment('') parity."""
+    line_segs = [Segment(out, style if style else None)]
+    if out_width < width and pad:
+        line_segs.append(Segment(" " * (width - out_width), style))
+    if new_lines:
+        line_segs.append(Segment("\n"))
+    return [line_segs]
 
 
 class ConsoleDimensions(NamedTuple):
@@ -1075,13 +1012,14 @@ class Console:
                     if windows_console_features.truecolor
                     else ColorSystem.EIGHT_BIT
                 )
-            color_term = self._environ.get("COLORTERM", "").strip().lower()
-            if color_term in ("truecolor", "24bit"):
-                return ColorSystem.TRUECOLOR
-            term = self._environ.get("TERM", "").strip().lower()
-            _term_name, _hyphen, colors = term.rpartition("-")
-            if colors in _TERM_COLORS:
-                return _TERM_COLORS[colors]
+        color_term = self._environ.get("COLORTERM", "").strip().lower()
+        if color_term in ("truecolor", "24bit"):
+            return ColorSystem.TRUECOLOR
+        term = self._environ.get("TERM", "").strip().lower()
+        _term_name, _hyphen, colors = term.rpartition("-")
+        if colors in _TERM_COLORS:
+            return _TERM_COLORS[colors]
+        if WINDOWS:  # pragma: no cover
             from ._windows import _windows_supports_truecolor
 
             return (
@@ -1089,14 +1027,7 @@ class Console:
                 if _windows_supports_truecolor()
                 else ColorSystem.EIGHT_BIT
             )
-        else:
-            color_term = self._environ.get("COLORTERM", "").strip().lower()
-            if color_term in ("truecolor", "24bit"):
-                return ColorSystem.TRUECOLOR
-            term = self._environ.get("TERM", "").strip().lower()
-            _term_name, _hyphen, colors = term.rpartition("-")
-            color_system = _TERM_COLORS.get(colors, ColorSystem.STANDARD)
-            return color_system
+        return ColorSystem.STANDARD
 
     def _enter_buffer(self) -> None:
         """Enter in to a buffer context, and buffer all output."""
@@ -1579,17 +1510,10 @@ class Console:
         measurement = Measurement.get(self, options or self.options, renderable)
         return measurement
 
-    def _try_render_plain_line(
-        self,
-        renderable: str,
-        options: ConsoleOptions,
-        unicode_version: str | None = None,
-    ) -> tuple[str, int] | None:
-        """Render a single-line fitting plain string without Text allocation."""
-        width = options.max_width
-        if (
-            width >= 1
-            and type(self) is Console
+    def _is_plain_str(self, renderable: str, options: ConsoleOptions) -> bool:
+        """Return True if a string bypasses highlight, markup, and emoji parsing."""
+        return (
+            options.max_width >= 1
             and (
                 not (
                     options.highlight or (options.highlight is None and self._highlight)
@@ -1602,78 +1526,66 @@ class Console:
                 or "[" not in renderable
             )
             and (not self._emoji or ":" not in renderable or renderable.count(":") < 2)
-        ):
-            if renderable.isascii():
-                if len(renderable) > width or not renderable.isprintable():
-                    return None
-                overflow = options.overflow or "fold"
-                justify = options.justify or "default"
-                if overflow == "ignore" or justify == "default" or justify == "full":
-                    return renderable, len(renderable)
-                if justify == "left":
-                    return renderable + " " * (width - len(renderable)), width
-                if justify == "right":
-                    stripped = renderable.rstrip()
-                    return " " * (width - len(stripped)) + stripped, width
-                if justify == "center":
-                    stripped = renderable.rstrip()
-                    excess = width - len(stripped)
-                    left = excess // 2
-                    return " " * left + stripped + " " * (excess - left), width
-                return renderable, len(renderable)
+        )
 
+    def _try_render_plain_line(
+        self,
+        renderable: str,
+        options: ConsoleOptions,
+        unicode_version: str | None = None,
+    ) -> tuple[str, int] | None:
+        """Render a single-line fitting plain string without Text allocation."""
+        if type(self) is not Console or not self._is_plain_str(renderable, options):
+            return None
+        width = options.max_width
+        overflow = options.overflow or "fold"
+        resolved_version: str | None = None
+        if renderable.isascii():
+            s_width = len(renderable)
+            if s_width > width or not renderable.isprintable():
+                return None
+        else:
             if _PLAIN_LINE_EXCLUDE_RE.search(renderable) is not None:
                 return None
-            if unicode_version is None:
-                unicode_version = _resolve_unicode_version("auto")
-            s_width = cell_len(renderable, unicode_version)
-            if s_width > width:
-                return None
-            overflow = options.overflow or "fold"
-            if not (
+            resolved_version = (
+                _resolve_unicode_version("auto")
+                if unicode_version is None
+                else unicode_version
+            )
+            s_width = cell_len(renderable, resolved_version)
+            if s_width > width or not (
                 options.no_wrap
                 or overflow == "ignore"
                 or len(renderable) <= width
                 or not renderable[-1].isspace()
             ):
                 return None
-            justify = options.justify or "default"
-            if overflow == "ignore" or justify == "default" or justify == "full":
-                return renderable, s_width
-            if justify == "left":
-                return renderable + " " * (width - s_width), width
-            if justify == "right":
-                stripped = renderable.rstrip()
-                stripped_width = (
-                    s_width
-                    if len(stripped) == len(renderable)
-                    else cell_len(stripped, unicode_version)
-                )
-                if (
-                    stripped
-                    and "\u200d" in stripped
-                    and get_character_cell_size(stripped[0], unicode_version) == 0
-                ):
-                    return None
-                return " " * (width - stripped_width) + stripped, width
-            if justify == "center":
-                stripped = renderable.rstrip()
-                stripped_width = (
-                    s_width
-                    if len(stripped) == len(renderable)
-                    else cell_len(stripped, unicode_version)
-                )
-                if (
-                    stripped
-                    and "\u200d" in stripped
-                    and get_character_cell_size(stripped[0], unicode_version) == 0
-                ):
-                    return None
-                excess = width - stripped_width
-                left = excess // 2
-                return " " * left + stripped + " " * (excess - left), width
+        justify = options.justify or "default"
+        if overflow == "ignore" or justify == "default" or justify == "full":
             return renderable, s_width
-        return None
+        if justify == "left":
+            return renderable + " " * (width - s_width), width
+        if justify == "right" or justify == "center":
+            stripped = renderable.rstrip()
+            if resolved_version is None:
+                stripped_width = len(stripped)
+            else:
+                stripped_width = (
+                    s_width
+                    if len(stripped) == len(renderable)
+                    else cell_len(stripped, resolved_version)
+                )
+                if (
+                    "\u200d" in stripped
+                    and get_character_cell_size(stripped[0], resolved_version) == 0
+                ):
+                    return None
+            excess = width - stripped_width
+            if justify == "right":
+                return " " * excess + stripped, width
+            left = excess // 2
+            return " " * left + stripped + " " * (excess - left), width
+        return renderable, s_width
 
     def render(
         self, renderable: RenderableType, options: ConsoleOptions | None = None
@@ -1747,21 +1659,9 @@ class Console:
         new_lines: bool,
     ) -> list[list[Segment]] | None:
         """Render a plain string directly into lines of Segments without Text/Lines."""
-        width = options.max_width
-        if (
-            width < 1
-            or (
-                (options.highlight or (options.highlight is None and self._highlight))
-                and type(highlighter := self.highlighter) is not NullHighlighter
-                and highlighter is not None
-            )
-            or (
-                (options.markup or (options.markup is None and self._markup))
-                and "[" in renderable
-            )
-            or (self._emoji and ":" in renderable and renderable.count(":") >= 2)
-        ):
+        if not self._is_plain_str(renderable, options):
             return None
+        width = options.max_width
         wrap_result = _wrap_plain_str_lines(
             renderable,
             width,
@@ -1772,33 +1672,23 @@ class Console:
         if wrap_result is None:
             return None
         line_pairs = wrap_result[0]
+        if len(line_pairs) == 1:
+            out, out_width = line_pairs[0]
+            return _build_single_line_segments(
+                out, out_width, width, style, pad, new_lines
+            )
         _Segment = Segment
         seg_style = style if style else None
         new_line_seg = _Segment("\n") if new_lines else None
-        if len(line_pairs) == 1:
-            out, out_width = line_pairs[0]
-            line_segs = [_Segment(out, seg_style)]
-            if out_width < width and pad:
-                line_segs.append(_Segment(" " * (width - out_width), style))
-            if new_line_seg is not None:
-                line_segs.append(new_line_seg)
-            return [line_segs]
-
         lines: list[list[Segment]] = []
         append_line = lines.append
         for out, out_width in line_pairs:
             if out:
+                line_segs = [_Segment(out, seg_style)]
                 if out_width < width and pad:
-                    line_segs = [
-                        _Segment(out, seg_style),
-                        _Segment(" " * (width - out_width), style),
-                    ]
-                else:
-                    line_segs = [_Segment(out, seg_style)]
-            elif pad:
-                line_segs = [_Segment(" " * width, style)]
+                    line_segs.append(_Segment(" " * (width - out_width), style))
             else:
-                line_segs = []
+                line_segs = [_Segment(" " * width, style)] if pad else []
             if new_line_seg is not None:
                 line_segs.append(new_line_seg)
             append_line(line_segs)
@@ -1841,15 +1731,14 @@ class Console:
                         return []
                     result = self._try_render_plain_line(renderable, render_options)
                     if result is not None:
-                        out, out_width = result
-                        width = render_options.max_width
-                        seg_style = style if style else None
-                        line_segs = [Segment(out, seg_style)]
-                        if out_width < width and pad:
-                            line_segs.append(Segment(" " * (width - out_width), style))
-                        if new_lines:
-                            line_segs.append(Segment("\n"))
-                        return [line_segs]
+                        return _build_single_line_segments(
+                            result[0],
+                            result[1],
+                            render_options.max_width,
+                            style,
+                            pad,
+                            new_lines,
+                        )
                     plain_lines = self._render_plain_str_lines(
                         renderable,
                         render_options,
@@ -1859,27 +1748,12 @@ class Console:
                     )
                     if plain_lines is not None:
                         return plain_lines
-                    text_renderable = self.render_str(
+                    renderable = self.render_str(
                         renderable,
                         highlight=render_options.highlight,
                         markup=render_options.markup,
                     )
-                    if type(text_renderable) is Text:
-                        fast_lines = text_renderable._render_lines_fast(
-                            self,
-                            render_options,
-                            style=style,
-                            pad=pad,
-                            new_lines=new_lines,
-                        )
-                        if fast_lines is not None:
-                            return fast_lines
-                        _rendered = text_renderable.__rich_console__(
-                            self, render_options
-                        )
-                    else:
-                        _rendered = self.render(text_renderable, render_options)
-                elif type(renderable) is Text:
+                if type(renderable) is Text:
                     if render_options.max_width < 1:
                         return []
                     fast_lines = renderable._render_lines_fast(
