@@ -90,36 +90,39 @@ def _interior_grapheme_offsets(plain: str) -> set[int]:
     return interior
 
 
+def _make_protected_splitter(plain: str) -> Callable[[int, int], bool] | None:
+    """Return a lazy check for mid-grapheme span boundaries, or ``None`` if unneeded."""
+    if plain.isascii() or _PROTECTED_GRAPHEME_RE.search(plain) is None:
+        return None
+    plain_len = len(plain)
+    may_split = _may_split_grapheme
+    interior: set[int] | None = None
+
+    def _splits(start: int, end: int) -> bool:
+        nonlocal interior
+        if interior is None:
+            if not (
+                may_split(plain, start, plain_len) or may_split(plain, end, plain_len)
+            ):
+                return False
+            interior = _interior_grapheme_offsets(plain)
+        return bool(interior) and (start in interior or end in interior)
+
+    return _splits
+
+
 def _remove_mid_grapheme_spans(text: "Text", start_index: int) -> None:
     """Drop newly added spans whose start or end falls inside a protected grapheme."""
     spans = text.spans
     if len(spans) <= start_index:
         return
-    plain = text.plain
-    if plain.isascii() or _PROTECTED_GRAPHEME_RE.search(plain) is None:
+    splits = _make_protected_splitter(text.plain)
+    if splits is None:
         return
-    plain_len = len(plain)
-    may_split = _may_split_grapheme
-    interior: set[int] | None = None
-    filtered: list[Span] | None = None
-    for offset in range(start_index, len(spans)):
-        span = spans[offset]
-        if interior is None:
-            if not (
-                may_split(plain, span.start, plain_len)
-                or may_split(plain, span.end, plain_len)
-            ):
-                continue
-            interior = _interior_grapheme_offsets(plain)
-            if not interior:
-                return
-        if span.start in interior or span.end in interior:
-            if filtered is None:
-                filtered = spans[start_index:offset]
-            continue
-        if filtered is not None:
-            filtered.append(span)
-    if filtered is not None:
+    filtered = [
+        span for span in spans[start_index:] if not splits(span.start, span.end)
+    ]
+    if len(filtered) != len(spans) - start_index:
         spans[start_index:] = filtered
 
 
@@ -228,22 +231,25 @@ def _get_console_theme_get(
     return console._theme_stack.get if type(console) is console_type else None
 
 
-def _resolve_style_with_theme(
+def _resolve_style(
     console: "Console",
     style: StyleType,
-    theme_get: Callable[[str], Style | None],
+    theme_get: Callable[[str], Style | None] | None,
 ) -> Style:
     """Resolve a style matching ``Console.get_style(style, default=_NULL_STYLE)``."""
-    if isinstance(style, str):
-        resolved = theme_get(style)
-        if resolved is None:
-            try:
-                resolved = Style.parse(style)
-            except StyleSyntaxError:
-                return _NULL_STYLE
-        return resolved.copy() if resolved._link else resolved
-    if isinstance(style, Style):
-        return style
+    if theme_get is not None:
+        if isinstance(style, str):
+            resolved = theme_get(style)
+            if resolved is None:
+                if not style:
+                    return _NULL_STYLE
+                try:
+                    resolved = Style.parse(style)
+                except StyleSyntaxError:
+                    return _NULL_STYLE
+            return resolved.copy() if resolved._link else resolved
+        if isinstance(style, Style):
+            return style
     return console.get_style(style, default=_NULL_STYLE)
 
 
@@ -253,20 +259,10 @@ def _resolve_joined_base_style(
     theme_get: Callable[[str], Style | None] | None = None,
 ) -> Style:
     """Resolve effective base style matching ``Text("\\n").join([line]).render(console)``."""
-    if theme_get is not None:
-        empty_style = theme_get("")
-        if empty_style is None:
-            empty_style = _NULL_STYLE
-        elif empty_style._link:
-            empty_style = empty_style.copy()
-        if not style:
-            return empty_style
-        line_style = _resolve_style_with_theme(console, style, theme_get)
-    else:
-        empty_style = console.get_style("", default=_NULL_STYLE)
-        if not style:
-            return empty_style
-        line_style = console.get_style(style, default=_NULL_STYLE)
+    empty_style = _resolve_style(console, "", theme_get)
+    if not style:
+        return empty_style
+    line_style = _resolve_style(console, style, theme_get)
     if line_style._null and not empty_style._link:
         return empty_style
     if empty_style._null and not line_style._link:
@@ -296,9 +292,7 @@ def _render_spans(
                 break
             prev_end = span_end
 
-    get_style = console.get_style
-    parse_style = Style.parse
-    null_style = _NULL_STYLE
+    _resolve = _resolve_style
     segments: list[Segment] = []
     append = segments.append
 
@@ -310,25 +304,7 @@ def _render_spans(
         for start, span_end, style in raw_spans:
             if start > cursor:
                 append(_Segment(text[cursor:start], base_style))
-            if theme_get is not None:
-                if isinstance(style, str):
-                    resolved_style = theme_get(style)
-                    if resolved_style is None:
-                        try:
-                            resolved_style = parse_style(style)
-                        except StyleSyntaxError:
-                            resolved_style = null_style
-                    span_style = (
-                        resolved_style.copy()
-                        if resolved_style._link
-                        else resolved_style
-                    )
-                elif isinstance(style, Style):
-                    span_style = style
-                else:
-                    span_style = get_style(style, default=null_style)
-            else:
-                span_style = get_style(style, default=null_style)
+            span_style = _resolve(console, style, theme_get)
             if span_style._null:
                 seg_style = base_style
             elif base_is_null and not span_style._link:
@@ -353,39 +329,11 @@ def _render_spans(
             append(_Segment(end))
         return segments
 
-    style_map: list[Style] = [base_style]
-    has_link = bool(base_style._link)
-    style_map_append = style_map.append
-    if theme_get is not None:
-        for span in raw_spans:
-            span_raw_style = span.style
-            if isinstance(span_raw_style, str):
-                resolved_style = theme_get(span_raw_style)
-                if resolved_style is None:
-                    try:
-                        resolved_style = parse_style(span_raw_style)
-                    except StyleSyntaxError:
-                        resolved_style = null_style
-                if resolved_style._link:
-                    has_link = True
-                    style_map_append(resolved_style.copy())
-                else:
-                    style_map_append(resolved_style)
-            elif isinstance(span_raw_style, Style):
-                if span_raw_style._link:
-                    has_link = True
-                style_map_append(span_raw_style)
-            else:
-                resolved_style = get_style(span_raw_style, default=null_style)
-                if resolved_style._link:
-                    has_link = True
-                style_map_append(resolved_style)
-    else:
-        for span in raw_spans:
-            resolved_style = get_style(span.style, default=null_style)
-            if resolved_style._link:
-                has_link = True
-            style_map_append(resolved_style)
+    style_map: list[Style] = [
+        base_style,
+        *(_resolve(console, span.style, theme_get) for span in raw_spans),
+    ]
+    has_link = any(style._link for style in style_map)
 
     spans: list[tuple[int, bool, int]] = [(0, False, 0)]
     append_event = spans.append
@@ -409,51 +357,24 @@ def _render_spans(
         if base_style._link:
             span_link_ids[0] = base_style._link_id
 
-        def _apply_winning_link_id(
-            sorted_ids: tuple[int, ...], combined: Style
-        ) -> Style:
-            if combined._link:
-                for sid in reversed(sorted_ids):
-                    if style_map[sid]._link:
-                        link_id = span_link_ids.get(sid)
-                        if link_id is None:
-                            span_link_ids[sid] = combined._link_id
-                        else:
-                            combined._link_id = link_id
-                        break
-            return combined
-
         def _get_linked_style() -> Style:
             """Construct current style from stack, preserving per-span link identity."""
-            stack_len = len(stack)
-            if stack_len == 1:
+            if len(stack) == 1:
                 return style_map[stack[0]]
-            if stack_len == 2:
-                s0, s1 = stack
-                if s0 < s1:
-                    key: tuple[int, ...] = (s0, s1)
-                    sa, sb = style_map[s0], style_map[s1]
-                else:
-                    key = (s1, s0)
-                    sa, sb = style_map[s1], style_map[s0]
-                cached_style = id_style_cache_get(key)
-                if cached_style is not None:
-                    return cached_style
-                if sb._null and not sa._link:
-                    current_style = sa
-                elif sa._null and not sb._link:
-                    current_style = sb
-                else:
-                    current_style = _apply_winning_link_id(key, sa + sb)
-                id_style_cache[key] = current_style
-                return current_style
             key = tuple(sorted(stack))
             cached_style = id_style_cache_get(key)
             if cached_style is not None:
                 return cached_style
-            current_style = _apply_winning_link_id(
-                key, combine(style_map[sid] for sid in key)
-            )
+            current_style = combine(style_map[sid] for sid in key)
+            if current_style._link:
+                for sid in reversed(key):
+                    if style_map[sid]._link:
+                        link_id = span_link_ids.get(sid)
+                        if link_id is None:
+                            span_link_ids[sid] = current_style._link_id
+                        else:
+                            current_style._link_id = link_id
+                        break
             id_style_cache[key] = current_style
             return current_style
 
@@ -464,26 +385,8 @@ def _render_spans(
 
         def _get_plain_style() -> Style:
             """Construct current style from stack."""
-            stack_len = len(stack)
-            if stack_len == 1:
+            if len(stack) == 1:
                 return style_map[stack[0]]
-            if stack_len == 2:
-                s0, s1 = stack
-                if s0 < s1:
-                    sa, sb = style_map[s0], style_map[s1]
-                else:
-                    sa, sb = style_map[s1], style_map[s0]
-                if sb._null:
-                    return sa
-                if sa._null:
-                    return sb
-                pair: tuple[Style, ...] = (sa, sb)
-                cached_style = style_cache_get(pair)
-                if cached_style is not None:
-                    return cached_style
-                current_style = sa + sb
-                style_cache[pair] = current_style
-                return current_style
             styles = tuple(style_map[_style_id] for _style_id in sorted(stack))
             cached_style = style_cache_get(styles)
             if cached_style is not None:
@@ -511,6 +414,68 @@ def _render_spans(
     return segments
 
 
+def _render_line_segments(
+    console: "Console",
+    plain: str,
+    style: StyleType,
+    spans: list[Span],
+    end: str,
+    *,
+    is_disjoint: bool | None = None,
+    theme_get: Callable[[str], Style | None] | None = None,
+) -> list[Segment]:
+    """Render a single line with joined-base style semantics."""
+    if not spans:
+        segments: list[Segment] = []
+        if not style:
+            segments.append(Segment(plain))
+        elif plain:
+            segments.append(
+                Segment(plain, _resolve_joined_base_style(console, style, theme_get))
+            )
+        if end:
+            segments.append(Segment(end))
+        return segments
+    return _render_spans(
+        console,
+        plain,
+        spans,
+        _resolve_joined_base_style(console, style, theme_get),
+        end,
+        is_disjoint=is_disjoint,
+        theme_get=theme_get,
+    )
+
+
+def _clamp_spans_inplace(line: "Text") -> None:
+    """Clamp out-of-bounds spans and drop empty spans in place."""
+    spans = line._spans
+    if not spans:
+        return
+    text_length = line._length
+    if any(start < 0 or end > text_length or start >= end for start, end, _ in spans):
+        _Span = Span
+        line._spans = [
+            _Span(s0, e0, style)
+            for start, end, style in spans
+            if (s0 := 0 if start < 0 else start)
+            < (e0 := text_length if end > text_length else end)
+        ]
+
+
+def _crop_str(
+    text: str, width: int, is_ellipsis: bool, unicode_version: str | None = None
+) -> str:
+    """Crop ``text`` to ``width`` cells, appending an ellipsis when requested."""
+    if unicode_version is None:
+        return f"{text[: width - 1]}…" if is_ellipsis else text[:width]
+    return (
+        f"{set_cell_size(text, width - 1, unicode_version)}…"
+        if is_ellipsis
+        else set_cell_size(text, width, unicode_version)
+    )
+
+
 def _make_divided_lines(
     text: str,
     chunks: list[str],
@@ -519,10 +484,12 @@ def _make_divided_lines(
     overflow: "OverflowMethod | None",
     *,
     _text_is_clean: bool = False,
+    _fast: bool = True,
 ) -> Lines:
     """Create ``Lines`` of ``Text`` chunks without per-chunk control-code scans."""
     if _text_is_clean or (
-        type(text) is str
+        _fast
+        and type(text) is str
         and (
             (text.isascii() and text.isprintable())
             or _CONTROL_STRIP_RE.search(text) is None
@@ -1058,53 +1025,18 @@ class Text(JupyterMixin):
         plain = self.plain
         if isinstance(re_highlight, str):
             re_highlight = re.compile(re_highlight)
-        named_groups: tuple[tuple[int, str], ...] | None
-        if type(re_highlight) is re.Pattern:
-            named_groups = (
+        is_std_pattern: bool = type(re_highlight) is re.Pattern
+        named_groups: tuple[tuple[int, str], ...] | None = (
+            (
                 _compile_named_groups(re_highlight, style_prefix)
                 if re_highlight.groupindex
                 else ()
             )
-        else:
-            named_groups = None
+            if is_std_pattern
+            else None
+        )
 
-        if plain.isascii() or _PROTECTED_GRAPHEME_RE.search(plain) is None:
-            for match in re_highlight.finditer(plain):
-                get_span = match.span
-                if style:
-                    start, end = get_span()
-                    match_style = style(plain[start:end]) if callable(style) else style
-                    if match_style is not None and end > start:
-                        append_span(_Span(start, end, match_style))
-
-                count += 1
-                if named_groups:
-                    for group_index, group_style in named_groups:
-                        start, end = get_span(group_index)
-                        if start != -1 and end > start:
-                            append_span(_Span(start, end, group_style))
-                elif named_groups is None:
-                    for name in match.groupdict().keys():
-                        start, end = get_span(name)
-                        if start != -1 and end > start:
-                            append_span(_Span(start, end, f"{style_prefix}{name}"))
-            return count
-
-        plain_len = len(plain)
-        may_split = _may_split_grapheme
-        interior: set[int] | None = None
-
-        def _splits_protected(start: int, end: int) -> bool:
-            nonlocal interior
-            if interior is None:
-                if not (
-                    may_split(plain, start, plain_len)
-                    or may_split(plain, end, plain_len)
-                ):
-                    return False
-                interior = _interior_grapheme_offsets(plain)
-            return bool(interior) and (start in interior or end in interior)
-
+        splits = _make_protected_splitter(plain)
         for match in re_highlight.finditer(plain):
             get_span = match.span
             attempted = False
@@ -1112,30 +1044,28 @@ class Text(JupyterMixin):
             if style:
                 attempted = True
                 start, end = get_span()
-                if not _splits_protected(start, end):
+                if splits is None or not splits(start, end):
                     kept = True
                     match_style = style(plain[start:end]) if callable(style) else style
                     if match_style is not None and end > start:
                         append_span(_Span(start, end, match_style))
 
-            if named_groups:
-                for group_index, group_style in named_groups:
-                    start, end = get_span(group_index)
-                    if start != -1 and end > start:
-                        attempted = True
-                        if not _splits_protected(start, end):
-                            kept = True
-                            append_span(_Span(start, end, group_style))
-            elif named_groups is None:
-                for name in match.groupdict().keys():
-                    start, end = get_span(name)
-                    if start != -1 and end > start:
-                        attempted = True
-                        if not _splits_protected(start, end):
-                            kept = True
-                            append_span(_Span(start, end, f"{style_prefix}{name}"))
+            groups: Iterable[tuple[int | str, str]] = (
+                named_groups
+                if named_groups is not None
+                else (
+                    (name, f"{style_prefix}{name}") for name in match.groupdict().keys()
+                )
+            )
+            for group_key, group_style in groups:
+                start, end = get_span(group_key)
+                if start != -1 and end > start:
+                    attempted = True
+                    if splits is None or not splits(start, end):
+                        kept = True
+                        append_span(_Span(start, end, group_style))
 
-            if kept or (not attempted and not _splits_protected(*get_span())):
+            if splits is None or kept or (not attempted and not splits(*get_span())):
                 count += 1
         return count
 
@@ -1162,24 +1092,10 @@ class Text(JupyterMixin):
         _Span = Span
         plain = self.plain
         flags = 0 if case_sensitive else re.IGNORECASE
-        if plain.isascii() or _PROTECTED_GRAPHEME_RE.search(plain) is None:
-            for match in re.finditer(re_words, plain, flags=flags):
-                start, end = match.span(0)
-                add_span(_Span(start, end, style))
-                count += 1
-            return count
-
-        plain_len = len(plain)
-        may_split = _may_split_grapheme
-        interior: set[int] | None = None
+        splits = _make_protected_splitter(plain)
         for match in re.finditer(re_words, plain, flags=flags):
             start, end = match.span(0)
-            if interior is None:
-                if may_split(plain, start, plain_len) or may_split(
-                    plain, end, plain_len
-                ):
-                    interior = _interior_grapheme_offsets(plain)
-            if interior and (start in interior or end in interior):
+            if splits is not None and splits(start, end):
                 continue
             add_span(_Span(start, end, style))
             count += 1
@@ -1236,15 +1152,12 @@ class Text(JupyterMixin):
                     is_disjoint = False
                 prev_end = span_end
         width = max_width
-        can_fast = False
         out = plain
         out_spans = raw_spans
         out_is_ascii_printable = False
-        if overflow == "ignore":
-            can_fast = True
-        elif (justify == "default" or justify == "full") and plain_len * 2 <= width:
-            can_fast = True
-        else:
+        if overflow != "ignore" and not (
+            justify in ("default", "full") and plain_len * 2 <= width
+        ):
             if plain.isascii() and plain.isprintable():
                 plain_width = plain_len
                 resolved_version = ""
@@ -1252,83 +1165,54 @@ class Text(JupyterMixin):
             else:
                 resolved_version = _resolve_unicode_version("auto")
                 plain_width = cell_len(plain, resolved_version)
-            if plain_width <= width and (
+            if plain_width > width or not (
                 no_wrap or plain_len <= width or not plain[-1].isspace()
             ):
-                if justify == "default" or justify == "full":
-                    can_fast = True
-                elif justify == "left":
-                    if plain_width < width:
-                        out = plain + " " * (width - plain_width)
-                    can_fast = True
-                elif justify == "right" or justify == "center":
-                    stripped = plain.rstrip()
-                    if not raw_spans or len(stripped) == plain_len:
-                        if not (
-                            resolved_version
-                            and stripped
-                            and "\u200d" in stripped
-                            and get_character_cell_size(stripped[0], resolved_version)
-                            == 0
-                        ):
-                            stripped_width = (
-                                plain_width
-                                if len(stripped) == plain_len
-                                else (
-                                    len(stripped)
-                                    if not resolved_version
-                                    else cell_len(stripped, resolved_version)
-                                )
-                            )
-                            if justify == "right":
-                                left = width - stripped_width
-                                out = " " * left + stripped if left else stripped
-                            else:
-                                excess = width - stripped_width
-                                left = excess // 2
-                                out = (
-                                    " " * left + stripped + " " * (excess - left)
-                                    if excess
-                                    else stripped
-                                )
-                            if raw_spans and left:
-                                _Span = Span
-                                out_spans = [
-                                    _Span(s + left, e + left, st)
-                                    for s, e, st in raw_spans
-                                ]
-                            can_fast = True
+                return None
+            if justify == "left":
+                if plain_width < width:
+                    out = plain + " " * (width - plain_width)
+            elif justify in ("right", "center"):
+                stripped = plain.rstrip()
+                if (raw_spans and len(stripped) != plain_len) or (
+                    resolved_version
+                    and stripped
+                    and "\u200d" in stripped
+                    and get_character_cell_size(stripped[0], resolved_version) == 0
+                ):
+                    return None
+                stripped_width = (
+                    plain_width
+                    if len(stripped) == plain_len
+                    else (
+                        cell_len(stripped, resolved_version)
+                        if resolved_version
+                        else len(stripped)
+                    )
+                )
+                excess = width - stripped_width
+                if excess:
+                    left = excess if justify == "right" else excess // 2
+                    out = f"{' ' * left}{stripped}{' ' * (excess - left)}"
+                    if raw_spans and left:
+                        _Span = Span
+                        out_spans = [
+                            _Span(s + left, e + left, st) for s, e, st in raw_spans
+                        ]
                 else:
-                    can_fast = True
-
-        if not can_fast:
-            return None
+                    out = stripped
 
         crop_safe = (
             overflow != "ignore"
             and (self.end == "\n" or self.end == "")
             and (out_is_ascii_printable or len(out) * 2 <= width or not out_spans)
         )
-        if not out_spans:
-            segments: list[Segment] = []
-            if not self.style:
-                segments.append(Segment(out))
-            elif out:
-                segments.append(
-                    Segment(
-                        out,
-                        _resolve_joined_base_style(console, self.style, theme_get),
-                    )
-                )
-            if self.end:
-                segments.append(Segment(self.end))
-            return segments, crop_safe
         return (
-            _render_spans(
+            _render_line_segments(
                 console,
                 out,
+                self.style,
                 out_spans,
-                _resolve_joined_base_style(console, self.style, theme_get),
                 self.end,
                 is_disjoint=is_disjoint,
                 theme_get=theme_get,
@@ -1356,44 +1240,16 @@ class Text(JupyterMixin):
                 tab_size=tab_size,
                 no_wrap=no_wrap,
             )
-        else:
-            lines = self.wrap(
-                console,
-                options.max_width,
-                justify=justify,
-                overflow=overflow,
-                tab_size=tab_size,
-                no_wrap=no_wrap,
-            )
-        if is_exact_text:
             if len(lines) == 1:
                 line = lines[0]
-                line_spans = line._spans
-                theme_get = _get_console_theme_get(console)
-                if not line_spans:
-                    segments: list[Segment] = []
-                    if not line.style:
-                        segments.append(Segment(line.plain))
-                    elif line.plain:
-                        segments.append(
-                            Segment(
-                                line.plain,
-                                _resolve_joined_base_style(
-                                    console, line.style, theme_get
-                                ),
-                            )
-                        )
-                    if self.end:
-                        segments.append(Segment(self.end))
-                    return iter(segments)
                 return iter(
-                    _render_spans(
+                    _render_line_segments(
                         console,
                         line.plain,
-                        line_spans,
-                        _resolve_joined_base_style(console, line.style, theme_get),
+                        line.style,
+                        line._spans,
                         self.end,
-                        theme_get=theme_get,
+                        theme_get=_get_console_theme_get(console),
                     )
                 )
             if not self._spans and not self.style and justify != "full":
@@ -1403,6 +1259,15 @@ class Text(JupyterMixin):
                     if self.end
                     else (Segment(joined),)
                 )
+        else:
+            lines = self.wrap(
+                console,
+                options.max_width,
+                justify=justify,
+                overflow=overflow,
+                tab_size=tab_size,
+                no_wrap=no_wrap,
+            )
         all_lines = Text("\n").join(lines)
         return all_lines.render(console, end=self.end)
 
@@ -1445,18 +1310,19 @@ class Text(JupyterMixin):
         theme_get: Callable[[str], Style | None] | None = None
         default_line_style: StyleType = self.style
         default_effective_base: Style = _NULL_STYLE
+
+        def _resolve_effective_base(line_style: StyleType) -> Style | None:
+            joined_base = _resolve_joined_base_style(console, line_style, theme_get)
+            if joined_base._link:
+                return None
+            return outer_style + joined_base if outer_style is not None else joined_base
+
         if has_any_spans:
             theme_get = _get_console_theme_get(console)
-            default_joined_base = _resolve_joined_base_style(
-                console, default_line_style, theme_get
-            )
-            if default_joined_base._link:
+            resolved_default = _resolve_effective_base(default_line_style)
+            if resolved_default is None:
                 return None
-            default_effective_base = (
-                outer_style + default_joined_base
-                if outer_style is not None
-                else default_joined_base
-            )
+            default_effective_base = resolved_default
 
         _Segment = Segment
         _cell_len = cell_len
@@ -1469,99 +1335,69 @@ class Text(JupyterMixin):
         for line in raw_lines:
             line_plain = line.plain
             line_spans = line._spans
-            if not line_spans:
-                if not has_any_spans:
-                    line_segs = (
-                        [_Segment(line_plain, outer_style)]
-                        if (line_plain or line_count == 1)
-                        else []
-                    )
-                else:
-                    if (
-                        line.style is default_line_style
-                        or line.style == default_line_style
-                    ):
-                        effective_base = default_effective_base
-                    else:
-                        line_joined_base = _resolve_joined_base_style(
-                            console, line.style, theme_get
-                        )
-                        if line_joined_base._link:
-                            return None
-                        effective_base = (
-                            outer_style + line_joined_base
-                            if outer_style is not None
-                            else line_joined_base
-                        )
-                    line_segs = (
-                        [_Segment(line_plain, effective_base)] if line_plain else []
-                    )
-                if pad and not exact_justified:
-                    if not (is_right_justify and "\u200d" not in line_plain):
-                        if line_plain.isascii() and line_plain.isprintable():
-                            line_width = len(line_plain)
-                        else:
-                            if resolved_version is None:
-                                resolved_version = _resolve_unicode_version("auto")
-                            line_width = _cell_len(line_plain, resolved_version)
-                        if line_width < width:
-                            line_segs.append(
-                                _Segment(" " * (width - line_width), style)
-                            )
+            needs_pad = pad and not exact_justified
+            if not has_any_spans:
+                line_segs = (
+                    [_Segment(line_plain, outer_style)]
+                    if (line_plain or line_count == 1)
+                    else []
+                )
             else:
-                if no_wrap and any(
-                    s < 0 or e > len(line_plain) for s, e, _ in line_spans
+                if (
+                    line_spans
+                    and no_wrap
+                    and any(s < 0 or e > len(line_plain) for s, e, _ in line_spans)
                 ):
                     return None
                 if line.style is default_line_style or line.style == default_line_style:
                     effective_base = default_effective_base
                 else:
-                    line_joined_base = _resolve_joined_base_style(
-                        console, line.style, theme_get
-                    )
-                    if line_joined_base._link:
+                    resolved_line_base = _resolve_effective_base(line.style)
+                    if resolved_line_base is None:
                         return None
-                    effective_base = (
-                        outer_style + line_joined_base
-                        if outer_style is not None
-                        else line_joined_base
+                    effective_base = resolved_line_base
+                if not line_spans:
+                    line_segs = (
+                        [_Segment(line_plain, effective_base)] if line_plain else []
                     )
-                line_segs = _render_spans(
-                    console,
-                    line_plain,
-                    line_spans,
-                    effective_base,
-                    "",
-                    theme_get=theme_get,
-                )
-                if (outer_style is not None or line_count > 1) and any(
-                    seg.style is not None and seg.style._link for seg in line_segs
-                ):
-                    return None
-                if len(line_segs) > 1 and "\u200d" in line_plain:
-                    if resolved_version is None:
-                        resolved_version = _resolve_unicode_version("auto")
-                    line_width = _Segment._get_line_length_resolved(
-                        line_segs, resolved_version
+                else:
+                    line_segs = _render_spans(
+                        console,
+                        line_plain,
+                        line_spans,
+                        effective_base,
+                        "",
+                        theme_get=theme_get,
                     )
-                    if line_width > width:
-                        line_segs, resolved_version = _Segment._crop_line(
-                            line_segs, width, resolved_version
+                    if (outer_style is not None or line_count > 1) and any(
+                        seg.style is not None and seg.style._link for seg in line_segs
+                    ):
+                        return None
+                    if len(line_segs) > 1 and "\u200d" in line_plain:
+                        if resolved_version is None:
+                            resolved_version = _resolve_unicode_version("auto")
+                        line_width = _Segment._get_line_length_resolved(
+                            line_segs, resolved_version
                         )
-                    elif line_width < width and pad:
-                        line_segs.append(_Segment(" " * (width - line_width), style))
-                elif pad and not exact_justified:
-                    if not (is_right_justify and "\u200d" not in line_plain):
-                        if line_plain.isascii() and line_plain.isprintable():
-                            line_width = len(line_plain)
-                        else:
-                            if resolved_version is None:
-                                resolved_version = _resolve_unicode_version("auto")
-                            line_width = _cell_len(line_plain, resolved_version)
-                        if line_width < width:
+                        if line_width > width:
+                            line_segs, resolved_version = _Segment._crop_line(
+                                line_segs, width, resolved_version
+                            )
+                        elif line_width < width and pad:
                             line_segs.append(
                                 _Segment(" " * (width - line_width), style)
                             )
+                        needs_pad = False
+
+            if needs_pad and not (is_right_justify and "\u200d" not in line_plain):
+                if line_plain.isascii() and line_plain.isprintable():
+                    line_width = len(line_plain)
+                else:
+                    if resolved_version is None:
+                        resolved_version = _resolve_unicode_version("auto")
+                    line_width = _cell_len(line_plain, resolved_version)
+                if line_width < width:
+                    line_segs.append(_Segment(" " * (width - line_width), style))
 
             if new_line_seg is not None:
                 line_segs.append(new_line_seg)
@@ -1655,17 +1491,12 @@ class Text(JupyterMixin):
         if not self._spans:
             return iter((_Segment(text), _Segment(end)) if end else (_Segment(text),))
         theme_get = _get_console_theme_get(console)
-        base_style = (
-            _resolve_style_with_theme(console, self.style, theme_get)
-            if theme_get is not None
-            else console.get_style(self.style, default=_NULL_STYLE)
-        )
         return iter(
             _render_spans(
                 console,
                 text,
                 self._spans,
-                base_style,
+                _resolve_style(console, self.style, theme_get),
                 end,
                 theme_get=theme_get,
             )
@@ -1766,39 +1597,31 @@ class Text(JupyterMixin):
         resolved_version: str | None,
     ) -> str | None:
         _overflow = overflow or self.overflow or DEFAULT_OVERFLOW
-        if _overflow != "ignore":
-            if max_width <= 0:
-                self.plain = ""
+        if _overflow == "ignore":
+            return resolved_version
+        if max_width <= 0:
+            self.plain = ""
+            return resolved_version
+        plain = self.plain
+        if not pad and len(plain) * 2 <= max_width:
+            return resolved_version
+        is_ellipsis = _overflow == "ellipsis"
+        if plain.isascii() and plain.isprintable():
+            length = len(plain)
+            if length > max_width:
+                self.plain = _crop_str(plain, max_width, is_ellipsis)
                 return resolved_version
-            plain = self.plain
-            if not pad and len(plain) * 2 <= max_width:
-                return resolved_version
-            if plain.isascii() and plain.isprintable():
-                length = len(plain)
-                if length > max_width:
-                    if _overflow == "ellipsis":
-                        self.plain = f"{plain[: max_width - 1]}…"
-                    else:
-                        self.plain = plain[:max_width]
-                elif pad and length < max_width:
-                    padded = f"{plain}{' ' * (max_width - length)}"
-                    self._text = [padded]
-                    self._length = len(padded)
-                return resolved_version
+        else:
             if resolved_version is None:
                 resolved_version = _resolve_unicode_version("auto")
             length = cell_len(plain, resolved_version)
             if length > max_width:
-                if _overflow == "ellipsis":
-                    self.plain = (
-                        set_cell_size(plain, max_width - 1, resolved_version) + "…"
-                    )
-                else:
-                    self.plain = set_cell_size(plain, max_width, resolved_version)
-            elif pad and length < max_width:
-                padded = f"{plain}{' ' * (max_width - length)}"
-                self._text = [padded]
-                self._length = len(padded)
+                self.plain = _crop_str(plain, max_width, is_ellipsis, resolved_version)
+                return resolved_version
+        if pad and length < max_width:
+            padded = f"{plain}{' ' * (max_width - length)}"
+            self._text = [padded]
+            self._length = len(padded)
         return resolved_version
 
     def truncate(
@@ -1902,41 +1725,28 @@ class Text(JupyterMixin):
             else:
                 assert len(character) == 1, "Character must be a string of length 1"
                 char_width = get_character_cell_size(character)
+            left_cells = (
+                0
+                if align == "left"
+                else (excess_space // 2 if align == "center" else excess_space)
+            )
+            right_cells = excess_space - left_cells
             if char_width <= 1:
-                if align == "left":
-                    self.pad_right(excess_space, character)
-                elif align == "center":
-                    left = excess_space // 2
-                    self.pad_left(left, character)
-                    self.pad_right(excess_space - left, character)
-                else:
-                    self.pad_left(excess_space, character)
+                if left_cells:
+                    self.pad_left(left_cells, character)
+                if right_cells:
+                    self.pad_right(right_cells, character)
             else:
-                if align == "left":
-                    count, remainder = divmod(excess_space, char_width)
-                    if count:
-                        self.pad_right(count, character)
-                    if remainder:
-                        self.pad_right(remainder, " ")
-                elif align == "center":
-                    left_cells = excess_space // 2
-                    right_cells = excess_space - left_cells
-                    left_count, left_remainder = divmod(left_cells, char_width)
-                    if left_count:
-                        self.pad_left(left_count, character)
-                    if left_remainder:
-                        self.pad_left(left_remainder, " ")
-                    right_count, right_remainder = divmod(right_cells, char_width)
-                    if right_count:
-                        self.pad_right(right_count, character)
-                    if right_remainder:
-                        self.pad_right(right_remainder, " ")
-                else:
-                    count, remainder = divmod(excess_space, char_width)
-                    if count:
-                        self.pad_left(count, character)
-                    if remainder:
-                        self.pad_left(remainder, " ")
+                for pad_fn, cells in (
+                    (self.pad_left, left_cells),
+                    (self.pad_right, right_cells),
+                ):
+                    if cells:
+                        count, remainder = divmod(cells, char_width)
+                        if count:
+                            pad_fn(count, character)
+                        if remainder:
+                            pad_fn(remainder, " ")
 
     def append(self, text: "Text | str", style: "str | Style | None" = None) -> "Text":
         """Add text with an optional style.
@@ -1962,22 +1772,11 @@ class Text(JupyterMixin):
                     self._spans.append(Span(offset, offset + text_length, style))
                 self._length += text_length
             elif isinstance(text, Text):
-                _Span = Span
                 if style is not None:
                     raise ValueError(
                         "style must not be set when appending Text instance"
                     )
-                text_length = self._length
-                if text.style:
-                    self._spans.append(
-                        _Span(text_length, text_length + len(text), text.style)
-                    )
-                self._text.append(text.plain)
-                self._spans.extend(
-                    _Span(start + text_length, end + text_length, style)
-                    for start, end, style in text._spans.copy()
-                )
-                self._length += len(text)
+                self.append_text(text)
         return self
 
     def append_text(self, text: "Text") -> "Text":
@@ -2083,23 +1882,16 @@ class Text(JupyterMixin):
         find = text.find
         offsets: list[int] = []
         append_offset = offsets.append
-        if include_separator:
-            pos = find(separator)
-            while pos != -1:
-                pos += sep_len
+        pos = find(separator)
+        while pos != -1:
+            if not include_separator:
                 append_offset(pos)
-                pos = find(separator, pos)
-            lines = self.divide(offsets)
-        else:
-            pos = find(separator)
-            while pos != -1:
-                append_offset(pos)
-                pos += sep_len
-                append_offset(pos)
-                pos = find(separator, pos)
-            lines = Lines(
-                line for line in self.divide(offsets) if line.plain != separator
-            )
+            pos += sep_len
+            append_offset(pos)
+            pos = find(separator, pos)
+        lines = self.divide(offsets)
+        if not include_separator:
+            lines = Lines(line for line in lines if line.plain != separator)
 
         if not allow_blank and text.endswith(separator):
             lines.pop()
@@ -2119,22 +1911,7 @@ class Text(JupyterMixin):
 
         if not _offsets:
             line = self.copy()
-            if line._spans:
-                text_length = line._length
-                for start, end, _ in line._spans:
-                    if start < 0 or end > text_length or start >= end:
-                        _Span = Span
-                        clamped_spans: list[Span] = []
-                        append_span = clamped_spans.append
-                        for span_start, span_end, span_style in line._spans:
-                            if span_start < 0:
-                                span_start = 0
-                            if span_end > text_length:
-                                span_end = text_length
-                            if span_start < span_end:
-                                append_span(_Span(span_start, span_end, span_style))
-                        line._spans = clamped_spans
-                        break
+            _clamp_spans_inplace(line)
             return Lines([line])
 
         text = self.plain
@@ -2142,28 +1919,14 @@ class Text(JupyterMixin):
         divide_offsets = [0, *_offsets, text_length]
         line_ranges = list(zip(divide_offsets, divide_offsets[1:]))
 
-        style = self.style
-        justify = self.justify
-        overflow = self.overflow
-        if type(self) is Text:
-            new_lines = _make_divided_lines(
-                text,
-                [text[start:end] for start, end in line_ranges],
-                style,
-                justify,
-                overflow,
-            )
-        else:
-            _Text = Text
-            new_lines = Lines(
-                _Text(
-                    text[start:end],
-                    style=style,
-                    justify=justify,
-                    overflow=overflow,
-                )
-                for start, end in line_ranges
-            )
+        new_lines = _make_divided_lines(
+            text,
+            [text[start:end] for start, end in line_ranges],
+            self.style,
+            self.justify,
+            self.overflow,
+            _fast=type(self) is Text,
+        )
         if not self._spans:
             return new_lines
 
@@ -2180,124 +1943,81 @@ class Text(JupyterMixin):
                 has_empty_line = True
 
         if is_monotonic:
-            if not has_empty_line:
-                _line_appends = [line._spans.append for line in new_lines._lines]
-                for span_start, span_end, span_style in self._spans:
-                    if span_start < 0:
-                        span_start = 0
-                    if span_end > text_length:
-                        span_end = text_length
-                    if span_start >= span_end:
-                        continue
-
-                    start_line_no = _bisect_right(divide_offsets, span_start) - 1
-                    end_line_no = _bisect_left(divide_offsets, span_end) - 1
-
-                    for line_no in range(start_line_no, end_line_no + 1):
-                        line_start, line_end = line_ranges[line_no]
-                        new_start = max(0, span_start - line_start)
-                        new_end = min(span_end - line_start, line_end - line_start)
-                        _line_appends[line_no](_Span(new_start, new_end, span_style))
-            else:
-                active_monotonic = [
-                    (line._spans.append, line_start, line_end)
-                    for line, (line_start, line_end) in zip(
-                        new_lines._lines, line_ranges
-                    )
-                    if line_start < line_end
+            if has_empty_line:
+                active = [
+                    (line_ranges[i], new_lines._lines[i]._spans.append)
+                    for i, (ls, le) in enumerate(line_ranges)
+                    if ls < le
                 ]
-                if not active_monotonic:
+                if not active:
                     return new_lines
-                active_offsets = [0, *(line_end for _, _, line_end in active_monotonic)]
-                for span_start, span_end, span_style in self._spans:
-                    if span_start < 0:
-                        span_start = 0
-                    if span_end > text_length:
-                        span_end = text_length
-                    if span_start >= span_end:
-                        continue
+                target_ranges = [r for r, _ in active]
+                target_appends = [fn for _, fn in active]
+                target_offsets = [0, *(le for _, le in target_ranges)]
+            else:
+                target_ranges = line_ranges
+                target_appends = [line._spans.append for line in new_lines._lines]
+                target_offsets = divide_offsets
 
-                    start_idx = _bisect_right(active_offsets, span_start) - 1
-                    end_idx = _bisect_left(active_offsets, span_end) - 1
-
-                    for idx in range(start_idx, end_idx + 1):
-                        append_span, line_start, line_end = active_monotonic[idx]
-                        new_start = max(0, span_start - line_start)
-                        new_end = min(span_end - line_start, line_end - line_start)
-                        append_span(_Span(new_start, new_end, span_style))
+            for span_start, span_end, span_style in self._spans:
+                span_start = 0 if span_start < 0 else span_start
+                span_end = text_length if span_end > text_length else span_end
+                if span_start >= span_end:
+                    continue
+                start_idx = _bisect_right(target_offsets, span_start) - 1
+                end_idx = _bisect_left(target_offsets, span_end) - 1
+                for idx in range(start_idx, end_idx + 1):
+                    line_start, line_end = target_ranges[idx]
+                    target_appends[idx](
+                        _Span(
+                            max(0, span_start - line_start),
+                            min(span_end, line_end) - line_start,
+                            span_style,
+                        )
+                    )
         else:
             active_lines = [
-                (line_start, line_end, line_no)
-                for line_no, (raw_start, raw_end) in enumerate(line_ranges)
-                for line_start, line_end in (
-                    slice(raw_start, raw_end).indices(text_length)[:2],
-                )
-                if line_end > line_start
+                (ls, le, line_no)
+                for line_no, (rs, re_) in enumerate(line_ranges)
+                for ls, le, _ in (slice(rs, re_).indices(text_length),)
+                if le > ls
             ]
-            if not active_lines:
-                return new_lines
-
-            indexed_spans: list[tuple[int, int, int, str | Style]] = []
-            for span_idx, (span_start, span_end, span_style) in enumerate(self._spans):
-                if span_start < 0:
-                    span_start = 0
-                if span_end > text_length:
-                    span_end = text_length
-                if span_start < span_end:
-                    indexed_spans.append((span_start, span_end, span_idx, span_style))
-
-            if not indexed_spans:
+            indexed_spans = [
+                (s0, e0, idx, st)
+                for idx, (s, e, st) in enumerate(self._spans)
+                if (s0 := 0 if s < 0 else s)
+                < (e0 := text_length if e > text_length else e)
+            ]
+            if not active_lines or not indexed_spans:
                 return new_lines
 
             lines_by_start = sorted(active_lines)
-            line_starts = [line_start for line_start, _, _ in lines_by_start]
-            line_entries: list[list[tuple[int, Span]]] = [
-                [] for _ in range(len(line_ranges))
-            ]
-
-            # Case A: span_start <= line_start < span_end
-            for span_start, span_end, span_idx, span_style in indexed_spans:
-                lo = _bisect_left(line_starts, span_start)
-                hi = _bisect_left(line_starts, span_end)
-                for idx in range(lo, hi):
-                    line_start, line_end, line_no = lines_by_start[idx]
-                    new_end = (
-                        span_end - line_start
-                        if span_end < line_end
-                        else line_end - line_start
-                    )
-                    line_entries[line_no].append(
-                        (span_idx, _Span(0, new_end, span_style))
-                    )
-
-            # Case B: line_start < span_start < line_end
+            line_starts = [ls for ls, _, _ in lines_by_start]
             spans_by_start = sorted(indexed_spans, key=itemgetter(0))
-            span_starts = [span_start for span_start, _, _, _ in spans_by_start]
-            needs_sort: set[int] = set()
-            for line_start, line_end, line_no in active_lines:
-                lo = _bisect_right(span_starts, line_start)
-                hi = _bisect_left(span_starts, line_end)
-                if lo < hi:
-                    entries = line_entries[line_no]
-                    if entries or hi - lo > 1:
-                        needs_sort.add(line_no)
-                    for idx in range(lo, hi):
-                        span_start, span_end, span_idx, span_style = spans_by_start[idx]
-                        new_start = span_start - line_start
-                        new_end = (
-                            span_end - line_start
-                            if span_end < line_end
-                            else line_end - line_start
-                        )
-                        entries.append(
-                            (span_idx, _Span(new_start, new_end, span_style))
-                        )
+            span_starts = [s for s, _, _, _ in spans_by_start]
+            line_entries: list[list[tuple[int, Span]]] = [[] for _ in line_ranges]
 
-            for line_no, entries in enumerate(line_entries):
-                if entries:
-                    if line_no in needs_sort:
+            for s, e, idx, st in indexed_spans:
+                for i in range(
+                    _bisect_left(line_starts, s), _bisect_left(line_starts, e)
+                ):
+                    ls, le, ln = lines_by_start[i]
+                    line_entries[ln].append((idx, _Span(0, min(e, le) - ls, st)))
+
+            for ls, le, ln in active_lines:
+                lo, hi = _bisect_right(span_starts, ls), _bisect_left(span_starts, le)
+                if lo < hi:
+                    entries = line_entries[ln]
+                    entries.extend(
+                        (idx, _Span(s - ls, min(e, le) - ls, st))
+                        for s, e, idx, st in spans_by_start[lo:hi]
+                    )
+                    if len(entries) > 1:
                         entries.sort(key=itemgetter(0))
-                    new_lines._lines[line_no]._spans = [span for _, span in entries]
+
+            for line, entries in zip(new_lines._lines, line_entries):
+                if entries:
+                    line._spans = [span for _, span in entries]
 
         return new_lines
 
@@ -2306,18 +2026,10 @@ class Text(JupyterMixin):
         if amount <= 0:
             return
         max_offset = max(0, len(self.plain) - amount)
-        _Span = Span
-        self._spans[:] = [
-            (
-                span
-                if span.end < max_offset
-                else _Span(span.start, min(max_offset, span.end), span.style)
-            )
-            for span in self._spans
-            if span.start < max_offset
-        ]
         self._text = [self.plain[:max_offset]]
         self._length = max_offset
+        if self._spans:
+            self._trim_spans()
 
     def _wrap_resolved(
         self,
@@ -2342,234 +2054,111 @@ class Text(JupyterMixin):
             if type(plain) is str and "\t" not in plain:
                 is_ascii_printable = plain.isascii() and plain.isprintable()
                 if is_ascii_printable or _CONTROL_STRIP_RE.search(plain) is None:
-                    has_newline = False if is_ascii_printable else "\n" in plain
                     paragraphs: Iterable[str] = (
-                        plain.split("\n") if has_newline else (plain,)
+                        (plain,)
+                        if is_ascii_printable or "\n" not in plain
+                        else plain.split("\n")
                     )
-                    _new_text = Text.__new__
-                    _Text = Text
                     _cell_len = cell_len
-                    _set_cell_size = set_cell_size
                     _divide_line = divide_line
-                    style = self.style
-                    self_justify = self.justify
-                    self_overflow = self.overflow
-                    meta_no_wrap = None if has_newline else self.no_wrap
-                    meta_end = "\n" if has_newline else self.end
-                    meta_tab_size = None if has_newline else self.tab_size
                     is_ignore = wrap_overflow == "ignore"
                     is_ellipsis = wrap_overflow == "ellipsis"
                     can_fold_skip = not no_wrap and fold and width >= 2
-                    lines_list: list[Text] = []
-                    append_line = lines_list.append
+                    chunks: list[str] = []
+                    append_chunk = chunks.append
 
                     for line_plain in paragraphs:
-                        if is_ignore:
-                            chunk = line_plain
-                        elif width <= 0:
-                            chunk = ""
-                        elif no_wrap:
-                            if len(line_plain) * 2 <= width:
-                                chunk = line_plain
-                            elif is_ascii_printable or (
-                                line_plain.isascii() and line_plain.isprintable()
-                            ):
-                                if len(line_plain) > width:
-                                    chunk = (
-                                        f"{line_plain[: width - 1]}…"
-                                        if is_ellipsis
-                                        else line_plain[:width]
-                                    )
-                                else:
-                                    chunk = line_plain
-                            else:
-                                if resolved_version is None:
-                                    resolved_version = _resolve_unicode_version("auto")
-                                if _cell_len(line_plain, resolved_version) > width:
-                                    chunk = (
-                                        f"{_set_cell_size(line_plain, width - 1, resolved_version)}…"
-                                        if is_ellipsis
-                                        else _set_cell_size(
-                                            line_plain, width, resolved_version
-                                        )
-                                    )
-                                else:
-                                    chunk = line_plain
-                        elif len(line_plain) * 2 <= width:
-                            chunk = line_plain
-                        elif is_ascii_printable or (
+                        if is_ignore or (width > 0 and len(line_plain) * 2 <= width):
+                            append_chunk(line_plain)
+                            continue
+                        if width <= 0:
+                            append_chunk("")
+                            continue
+                        if is_ascii_printable or (
                             line_plain.isascii() and line_plain.isprintable()
                         ):
                             if len(line_plain) <= width:
-                                chunk = line_plain
-                            else:
-                                fast_offsets = _divide_line(
-                                    line_plain, width, fold=fold
-                                )
-                                if not fast_offsets:
-                                    chunk = line_plain
-                                    chunk_len = len(chunk)
-                                    if chunk and chunk_len > width and chunk[-1] == " ":
-                                        crop = min(
-                                            chunk_len - len(chunk.rstrip(" ")),
-                                            chunk_len - width,
-                                        )
-                                        chunk = chunk[: chunk_len - crop]
-                                        chunk_len -= crop
-                                    if chunk_len > width:
-                                        chunk = (
-                                            f"{chunk[: width - 1]}…"
-                                            if is_ellipsis
-                                            else chunk[:width]
-                                        )
-                                else:
-                                    prev = 0
-                                    for off in (*fast_offsets, len(line_plain)):
-                                        part = line_plain[prev:off]
-                                        prev = off
-                                        part_len = len(part)
-                                        if (
-                                            part
-                                            and part_len > width
-                                            and part[-1] == " "
-                                        ):
-                                            crop = min(
-                                                part_len - len(part.rstrip(" ")),
-                                                part_len - width,
-                                            )
-                                            part = part[: part_len - crop]
-                                            part_len -= crop
-                                        if part_len > width:
-                                            part = (
-                                                f"{part[: width - 1]}…"
-                                                if is_ellipsis
-                                                else part[:width]
-                                            )
-                                        line_obj = _new_text(_Text)
-                                        line_obj._text = [part]
-                                        line_obj.style = style
-                                        line_obj.justify = self_justify
-                                        line_obj.overflow = self_overflow
-                                        line_obj.no_wrap = None
-                                        line_obj.end = "\n"
-                                        line_obj.tab_size = None
-                                        line_obj._spans = []
-                                        line_obj._length = len(part)
-                                        append_line(line_obj)
-                                    continue
-                        else:
-                            if resolved_version is None:
-                                resolved_version = _resolve_unicode_version("auto")
-                            para_width = _cell_len(line_plain, resolved_version)
-                            if para_width <= width:
-                                chunk = line_plain
-                                chunk_len = len(chunk)
-                                if chunk and chunk_len > width and chunk[-1].isspace():
-                                    crop = min(
-                                        chunk_len - len(chunk.rstrip()),
-                                        chunk_len - width,
-                                    )
-                                    chunk = chunk[: chunk_len - crop]
-                            else:
-                                fast_offsets = _divide_line(
-                                    line_plain,
-                                    width,
-                                    fold=fold,
-                                    unicode_version=resolved_version,
-                                )
-                                if not fast_offsets:
-                                    chunk = line_plain
-                                    chunk_len = len(chunk)
-                                    stripped = False
-                                    if (
-                                        chunk
-                                        and chunk_len > width
-                                        and chunk[-1].isspace()
-                                    ):
-                                        crop = min(
-                                            chunk_len - len(chunk.rstrip()),
-                                            chunk_len - width,
-                                        )
-                                        chunk = chunk[: chunk_len - crop]
-                                        chunk_len -= crop
-                                        stripped = True
-                                    if not stripped or (
-                                        chunk_len * 2 > width
-                                        and _cell_len(chunk, resolved_version) > width
-                                    ):
-                                        chunk = (
-                                            f"{_set_cell_size(chunk, width - 1, resolved_version)}…"
-                                            if is_ellipsis
-                                            else _set_cell_size(
-                                                chunk, width, resolved_version
-                                            )
-                                        )
-                                else:
-                                    prev = 0
-                                    for off in (*fast_offsets, len(line_plain)):
-                                        raw_chunk = line_plain[prev:off]
-                                        prev = off
-                                        part = raw_chunk
-                                        part_len = len(part)
-                                        ends_with_space = (
-                                            bool(raw_chunk) and raw_chunk[-1].isspace()
-                                        )
-                                        if ends_with_space and part_len > width:
-                                            crop = min(
-                                                part_len - len(part.rstrip()),
-                                                part_len - width,
-                                            )
-                                            part = part[: part_len - crop]
-                                            part_len -= crop
-                                        if (
-                                            not (can_fold_skip and not ends_with_space)
-                                            and part_len * 2 > width
-                                        ):
-                                            if part.isascii() and part.isprintable():
-                                                if part_len > width:
-                                                    part = (
-                                                        f"{part[: width - 1]}…"
-                                                        if is_ellipsis
-                                                        else part[:width]
-                                                    )
-                                            elif (
-                                                _cell_len(part, resolved_version)
-                                                > width
-                                            ):
-                                                part = (
-                                                    f"{_set_cell_size(part, width - 1, resolved_version)}…"
-                                                    if is_ellipsis
-                                                    else _set_cell_size(
-                                                        part, width, resolved_version
-                                                    )
-                                                )
-                                        line_obj = _new_text(_Text)
-                                        line_obj._text = [part]
-                                        line_obj.style = style
-                                        line_obj.justify = self_justify
-                                        line_obj.overflow = self_overflow
-                                        line_obj.no_wrap = None
-                                        line_obj.end = "\n"
-                                        line_obj.tab_size = None
-                                        line_obj._spans = []
-                                        line_obj._length = len(part)
-                                        append_line(line_obj)
-                                    continue
+                                append_chunk(line_plain)
+                                continue
+                            ascii_offsets: list[int] | tuple[()] = (
+                                ()
+                                if no_wrap
+                                else _divide_line(line_plain, width, fold=fold)
+                            )
+                            prev = 0
+                            for off in (*ascii_offsets, len(line_plain)):
+                                part = line_plain[prev:off]
+                                prev = off
+                                if len(part) > width:
+                                    if not no_wrap and part[-1] == " ":
+                                        part = part[: max(width, len(part.rstrip()))]
+                                    if len(part) > width:
+                                        part = _crop_str(part, width, is_ellipsis)
+                                append_chunk(part)
+                            continue
 
-                        line_obj = _new_text(_Text)
-                        line_obj._text = [chunk]
-                        line_obj.style = style
-                        line_obj.justify = self_justify
-                        line_obj.overflow = self_overflow
-                        line_obj.no_wrap = meta_no_wrap
-                        line_obj.end = meta_end
-                        line_obj.tab_size = meta_tab_size
-                        line_obj._spans = []
-                        line_obj._length = len(chunk)
-                        append_line(line_obj)
+                        if resolved_version is None:
+                            resolved_version = _resolve_unicode_version("auto")
+                        if _cell_len(line_plain, resolved_version) <= width:
+                            if (
+                                not no_wrap
+                                and len(line_plain) > width
+                                and line_plain[-1].isspace()
+                            ):
+                                line_plain = line_plain[
+                                    : max(width, len(line_plain.rstrip()))
+                                ]
+                            append_chunk(line_plain)
+                            continue
 
-                    result = Lines.__new__(Lines)
-                    result._lines = lines_list
+                        wide_offsets: list[int] | tuple[()] = (
+                            ()
+                            if no_wrap
+                            else _divide_line(
+                                line_plain,
+                                width,
+                                fold=fold,
+                                unicode_version=resolved_version,
+                            )
+                        )
+                        has_offsets = bool(wide_offsets)
+                        prev = 0
+                        for off in (*wide_offsets, len(line_plain)):
+                            part = line_plain[prev:off]
+                            prev = off
+                            ends_with_space = bool(part) and part[-1].isspace()
+                            stripped = False
+                            if not no_wrap and ends_with_space and len(part) > width:
+                                part = part[: max(width, len(part.rstrip()))]
+                                stripped = True
+                            if (
+                                has_offsets and can_fold_skip and not ends_with_space
+                            ) or len(part) * 2 <= width:
+                                pass
+                            elif part.isascii() and part.isprintable():
+                                if len(part) > width:
+                                    part = _crop_str(part, width, is_ellipsis)
+                            elif (not has_offsets and not stripped) or _cell_len(
+                                part, resolved_version
+                            ) > width:
+                                part = _crop_str(
+                                    part, width, is_ellipsis, resolved_version
+                                )
+                            append_chunk(part)
+
+                    result = _make_divided_lines(
+                        plain,
+                        chunks,
+                        self.style,
+                        self.justify,
+                        self.overflow,
+                        _text_is_clean=True,
+                    )
+                    if len(chunks) == 1:
+                        line0 = result._lines[0]
+                        line0.no_wrap = self.no_wrap
+                        line0.end = self.end
+                        line0.tab_size = self.tab_size
                     return result, resolved_version
 
         lines = Lines()
@@ -2590,50 +2179,28 @@ class Text(JupyterMixin):
                     continue
                 new_lines = Lines([line])
             else:
+                offsets: list[int] = []
                 already_fits = False
-                if width <= 0:
-                    offsets: list[int] = []
-                elif len(line_plain) * 2 <= width:
-                    offsets = []
-                    already_fits = True
-                elif line_plain.isascii() and line_plain.isprintable():
-                    if len(line_plain) <= width:
-                        offsets = []
+                if width > 0:
+                    if len(line_plain) * 2 <= width:
                         already_fits = True
+                    elif line_plain.isascii() and line_plain.isprintable():
+                        already_fits = len(line_plain) <= width
+                        if not already_fits:
+                            offsets = divide_line(line_plain, width, fold=fold)
                     else:
-                        offsets = divide_line(line_plain, width, fold=fold)
-                else:
-                    if resolved_version is None:
-                        resolved_version = _resolve_unicode_version("auto")
-                    if cell_len(line_plain, resolved_version) <= width:
-                        offsets = []
-                        already_fits = True
-                    else:
-                        offsets = divide_line(
-                            line_plain,
-                            width,
-                            fold=fold,
-                            unicode_version=resolved_version,
-                        )
+                        if resolved_version is None:
+                            resolved_version = _resolve_unicode_version("auto")
+                        already_fits = cell_len(line_plain, resolved_version) <= width
+                        if not already_fits:
+                            offsets = divide_line(
+                                line_plain,
+                                width,
+                                fold=fold,
+                                unicode_version=resolved_version,
+                            )
                 if is_exact_text and not offsets:
-                    if line._spans:
-                        text_length = line._length
-                        for start, end, _ in line._spans:
-                            if start < 0 or end > text_length or start >= end:
-                                _Span = Span
-                                clamped_spans: list[Span] = []
-                                append_span = clamped_spans.append
-                                for span_start, span_end, span_style in line._spans:
-                                    if span_start < 0:
-                                        span_start = 0
-                                    if span_end > text_length:
-                                        span_end = text_length
-                                    if span_start < span_end:
-                                        append_span(
-                                            _Span(span_start, span_end, span_style)
-                                        )
-                                line._spans = clamped_spans
-                                break
+                    _clamp_spans_inplace(line)
                     line.rstrip_end(width)
                     if wrap_justify == "default":
                         if not already_fits:
