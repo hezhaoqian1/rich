@@ -127,18 +127,48 @@ def ratio_distribute(
     total_ratio = sum(ratios)
     assert total_ratio > 0, "Sum of ratios must be > 0"
 
+    if minimums is not None:
+        result = minimums[: len(ratios)]
+        min_sum = sum(result)
+        if not result or min_sum == total:
+            return result
+        if min_sum < total:
+            active = [index for index, ratio in enumerate(ratios) if ratio > 0]
+            remaining = total - sum(
+                minimum for ratio, minimum in zip(ratios, result) if ratio <= 0
+            )
+            active_ratio = sum(ratios[index] for index in active)
+            while active:
+                unlocked: list[int] = []
+                for index in active:
+                    if ratios[index] * remaining <= result[index] * active_ratio:
+                        remaining -= result[index]
+                        active_ratio -= ratios[index]
+                    else:
+                        unlocked.append(index)
+                if len(unlocked) == len(active):
+                    break
+                active = unlocked
+            remaining_min = sum(result[index] for index in active)
+            for index in active:
+                ratio, minimum = ratios[index], result[index]
+                remaining_min -= minimum
+                raw = -(-(ratio * remaining) // active_ratio)
+                distributed = max(minimum, min(raw, remaining - remaining_min))
+                result[index] = distributed
+                active_ratio -= ratio
+                remaining -= distributed
+            return result
+
     total_remaining = total
     distributed_total: list[int] = []
     append = distributed_total.append
-    if minimums is None:
-        _minimums = [0] * len(ratios)
-    else:
-        _minimums = minimums
+    _minimums = [0] * len(ratios) if minimums is None else minimums
     for ratio, minimum in zip(ratios, _minimums):
         if total_ratio > 0:
             distributed = max(minimum, ceil(ratio * total_remaining / total_ratio))
         else:
-            distributed = total_remaining
+            distributed = max(minimum, total_remaining)
         append(distributed)
         total_ratio -= ratio
         total_remaining -= distributed

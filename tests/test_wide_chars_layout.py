@@ -1767,3 +1767,139 @@ def test_layout_empty_renderable_renders_blank_pane_not_placeholder() -> None:
     assert ph_lines[0].startswith("╭")
     assert "'主区'" in ph_lines[0]
     assert "Layout(" in "\n".join(ph_lines)
+
+
+def test_ratio_distribute_respects_right_hand_and_cascading_minimums() -> None:
+    """ratio_distribute preserves exact total and every slot minimum when space is sufficient."""
+    from rich._ratio import ratio_distribute
+
+    assert ratio_distribute(27, [2, 1], [3, 18]) == [9, 18]
+    assert ratio_distribute(10, [1, 2], [5, 1]) == [5, 5]
+    assert ratio_distribute(24, [2, 2, 2], [1, 7, 13]) == [4, 7, 13]
+    assert ratio_distribute(13, [1, 1, 1, 7], [1, 1, 1, 9]) == [2, 1, 1, 9]
+    assert ratio_distribute(13, [1, 1, 7, 1], [1, 1, 9, 1]) == [2, 1, 9, 1]
+    assert ratio_distribute(13, [7, 1, 1, 1], [9, 1, 1, 1]) == [10, 1, 1, 1]
+
+    # Single-slot edge cases (above, equal to, and below minimum, plus total == 0)
+    assert ratio_distribute(10, [1], [3]) == [10]
+    assert ratio_distribute(3, [1], [3]) == [3]
+    assert ratio_distribute(2, [1], [3]) == [3]
+    assert ratio_distribute(0, [1], [3]) == [3]
+    assert ratio_distribute(10, [1]) == [10]
+
+    # Zero-minimum ratio guard keeps zero-minimum slots at 0
+    assert ratio_distribute(27, [1, 1, 1], [3, 0, 18]) == [9, 0, 18]
+    assert ratio_distribute(10, [1, 1], [5, 0]) == [10, 0]
+    assert ratio_distribute(10, [1, 1], [0, 5]) == [0, 10]
+    assert ratio_distribute(0, [1, 1], [1, 0]) == [1, 0]
+
+    # Zero-ratio slots with positive minimums retain their minimum
+    assert ratio_distribute(10, [1, 0], [2, 5]) == [5, 5]
+    assert ratio_distribute(10, [0, 1], [5, 2]) == [5, 5]
+
+    # Exact total returns minimums; insufficient total preserves max(minimum, ...) without negatives
+    assert ratio_distribute(21, [2, 1], [3, 18]) == [3, 18]
+    assert ratio_distribute(5, [1, 1], [2, 5]) == [3, 5]
+    assert ratio_distribute(20, [2, 1], [3, 18]) == [14, 18]
+    assert ratio_distribute(0, [1, 3], [1, 1]) == [1, 1]
+    assert ratio_distribute(-5, [1, 1], [3, 5]) == [3, 5]
+    assert ratio_distribute(3, [1, 1], [5, 0]) == [5, 0]
+    assert ratio_distribute(3, [1, 0], [5, 2]) == [5, 2]
+
+    # Empty and mismatched-length minimums match existing truncation semantics
+    assert ratio_distribute(10, [1], []) == []
+    assert ratio_distribute(10, [1, 2], [4]) == [10]
+    assert ratio_distribute(10, [1], [4, 5]) == [10]
+
+    # Caller minimums list is never mutated or aliased
+    mins_fit = [3, 18]
+    res_fit = ratio_distribute(27, [2, 1], mins_fit)
+    assert res_fit == [9, 18]
+    assert mins_fit == [3, 18]
+
+    mins_exact = [3, 18]
+    res_exact = ratio_distribute(21, [2, 1], mins_exact)
+    assert res_exact == [3, 18]
+    assert res_exact is not mins_exact
+
+    with pytest.raises(AssertionError):
+        ratio_distribute(10, [1, 1], [0, 0])
+    with pytest.raises(AssertionError):
+        ratio_distribute(10, [0, 1], [5, 0])
+
+    # minimums=None retains existing behavior
+    assert ratio_distribute(10, [1, 1, 1]) == [4, 3, 3]
+    assert ratio_distribute(0, [1, 3]) == [0, 0]
+    assert ratio_distribute(-5, [1, 1]) == [0, 0]
+    assert ratio_distribute(-5, [1, 0]) == [0, 0]
+    assert ratio_distribute(10, [1, 0]) == [10, 0]
+
+    # Exact integer ceiling avoids float precision drift on large totals
+    big = 10**20
+    assert ratio_distribute(big + 1, [1, 1], [1, big]) == [1, big]
+    assert ratio_distribute(big + 2, [1, 1], [1, big]) == [2, big]
+
+
+def test_ratio_distribute_seeded_property_sum_and_minimums() -> None:
+    """For all totals >= sum(minimums), ratio_distribute sums to total and honors all minimums."""
+    from rich._ratio import ratio_distribute
+
+    rng = random.Random(20261206)
+    for _ in range(500):
+        n = rng.randint(1, 6)
+        ratios = [rng.randint(0, 10) for _ in range(n)]
+        minimums = [rng.randint(0, 20) for _ in range(n)]
+        if not any(r > 0 and m > 0 for r, m in zip(ratios, minimums)):
+            idx = rng.randrange(n)
+            ratios[idx] = rng.randint(1, 10)
+            minimums[idx] = rng.randint(1, 20)
+        min_sum = sum(minimums)
+        for total in (
+            min_sum - rng.randint(1, 10),
+            min_sum,
+            min_sum + 1,
+            min_sum + 2,
+            min_sum + rng.randint(3, 40),
+        ):
+            result = ratio_distribute(total, ratios, minimums)
+            assert len(result) == n
+            assert all(r >= m for r, m in zip(result, minimums))
+            assert all(r == 0 for r, m in zip(result, minimums) if m == 0)
+            if total >= min_sum:
+                assert sum(result) == total, (total, ratios, minimums, result)
+            else:
+                assert sum(result) >= min_sum, (total, ratios, minimums, result)
+
+
+def test_table_expand_ratio_honors_right_hand_min_width_with_cjk() -> None:
+    """Expanded Chinese Table with ratio= preserves right-hand column min_width when space suffices."""
+    local_box = _make_local_square_box()
+    table = Table(box=local_box, expand=True)
+    table.add_column("任务说明", ratio=2)
+    table.add_column("更新时间", ratio=1, min_width=16)
+    table.add_row("部署中文日志服务", "2026-12-06 23:00")
+
+    console = _make_console(30)
+    assert table._calculate_column_widths(
+        console, console.options.update_width(27)
+    ) == [9, 18]
+    lines = _render_lines(table, 30)
+    assert all(cell_len(line) == 30 for line in lines)
+    _assert_no_dangling_marks(lines)
+    assert any("2026-12-06 23:00" in line for line in lines), lines
+
+    cascade_table = Table(box=local_box, expand=True)
+    cascade_table.add_column("摘要", ratio=2)
+    cascade_table.add_column("节点", ratio=2, min_width=8)
+    cascade_table.add_column("时间戳", ratio=2, min_width=12)
+    cascade_table.add_row("中文同步", "北京节点", "12-06 23:00!")
+
+    # Width 34 -> 4 borders leave 30 cells; flex minimums are [3, 10, 14] (sum 27 < 30)
+    cascade_console = _make_console(34)
+    assert cascade_table._calculate_column_widths(
+        cascade_console, cascade_console.options.update_width(30)
+    ) == [6, 10, 14]
+    cascade_lines = _render_lines(cascade_table, 34)
+    assert all(cell_len(line) == 34 for line in cascade_lines)
+    _assert_no_dangling_marks(cascade_lines)
+    assert any("北京节点" in line and "12-06 23:00!" in line for line in cascade_lines)
