@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 import io
+import re
 
 import pytest
 
@@ -1354,3 +1355,294 @@ def test_markdown_absorbed_new_line_false_children_preserve_preceding_blank_line
     assert set(hr_lines[2]) == {"-"}
     assert hr_lines[3] == ""
     assert hr_lines[4].strip() == "后置段落"
+
+
+_OSC8_OPEN_RE = re.compile(r"\x1b\]8;id=([^;]+);([^\x1b]+)\x1b\\")
+
+
+def _render_ansi(
+    markdown: Markdown,
+    *,
+    width: int = 80,
+    theme: Theme | None = None,
+) -> str:
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        width=width,
+        color_system="truecolor",
+        legacy_windows=False,
+        theme=theme,
+        _environ={},
+    )
+    console.print(markdown)
+    return buffer.getvalue()
+
+
+def _link_ids_for_url(segments: list[Segment], url: str) -> set[str]:
+    return {
+        segment.style._link_id
+        for segment in segments
+        if segment.style is not None and segment.style.link == url
+    }
+
+
+def _osc8_ids_for_url(ansi: str, url: str) -> set[str]:
+    return {link_id for link_id, target in _OSC8_OPEN_RE.findall(ansi) if target == url}
+
+
+@pytest.mark.parametrize(
+    "markup,inline_code_lexer,width,expected_tokens",
+    [
+        (
+            "[点击这里\n查看文档](https://example.com)",
+            None,
+            80,
+            ("点击这里", "查看文档"),
+        ),
+        (
+            "[点击这里  \n查看文档](https://example.com)",
+            None,
+            80,
+            ("点击这里", "查看文档"),
+        ),
+        (
+            "[点击 **这里** 查看](https://example.com)",
+            None,
+            80,
+            ("点击", "这里", "查看"),
+        ),
+        (
+            "[点击 *斜体* 查看](https://example.com)",
+            None,
+            80,
+            ("点击", "斜体", "查看"),
+        ),
+        (
+            "[点击 ~~删除~~ 查看](https://example.com)",
+            None,
+            80,
+            ("点击", "删除", "查看"),
+        ),
+        (
+            "[查看 `config.yml` 文档](https://example.com)",
+            None,
+            80,
+            ("查看", "config.yml", "文档"),
+        ),
+        (
+            "[运行 `import this` 示例](https://example.com)",
+            "python",
+            80,
+            ("运行", "import", "this", "示例"),
+        ),
+        (
+            "[按 <kbd>Ctrl</kbd> 查看](https://example.com)",
+            None,
+            80,
+            ("按", "Ctrl", "查看"),
+        ),
+        (
+            "[点击这里 **加粗重点** 查看完整文档](https://example.com)",
+            None,
+            12,
+            ("点击", "重点", "文档"),
+        ),
+    ],
+)
+def test_markdown_multi_token_links_share_single_osc8_link_id(
+    markup: str,
+    inline_code_lexer: str | None,
+    width: int,
+    expected_tokens: tuple[str, ...],
+) -> None:
+    """Multi-token Markdown hyperlinks must render with one unified OSC-8 _link_id."""
+    url = "https://example.com"
+    markdown = Markdown(markup, inline_code_lexer=inline_code_lexer)
+
+    segments = _render_segments(markdown, width=width)
+    for token in expected_tokens:
+        token_segments = _find_segments(segments, token)
+        assert token_segments, f"Missing token {token!r} in {segments!r}"
+        assert all(
+            segment.style is not None and segment.style.link == url
+            for segment in token_segments
+        )
+
+    link_ids = _link_ids_for_url(segments, url)
+    assert len(link_ids) == 1
+    assert next(iter(link_ids)) != ""
+
+    ansi = _render_ansi(markdown, width=width)
+    osc8_ids = _osc8_ids_for_url(ansi, url)
+    assert len(osc8_ids) == 1
+
+
+def test_markdown_multi_token_link_preserves_inline_sgr_styles() -> None:
+    """Unifying OSC-8 _link_id across a multi-token link must preserve bold/italic/strike/code SGR styles."""
+    url = "https://example.com"
+    markup = "[前 **粗** *斜* ~~删~~ `代码` 后](https://example.com)"
+    segments = _render_segments(Markdown(markup), width=80)
+
+    assert len(_link_ids_for_url(segments, url)) == 1
+
+    bold_segs = _find_segments(segments, "粗")
+    italic_segs = _find_segments(segments, "斜")
+    strike_segs = _find_segments(segments, "删")
+    code_segs = _find_segments(segments, "代码")
+    plain_segs = _find_segments(segments, "前")
+    assert bold_segs and italic_segs and strike_segs and code_segs and plain_segs
+
+    assert all(
+        seg.style is not None
+        and seg.style.bold is True
+        and seg.style.underline is True
+        and seg.style.color == Color.parse("blue")
+        for seg in bold_segs
+    )
+    assert all(
+        seg.style is not None and seg.style.italic is True for seg in italic_segs
+    )
+    assert all(
+        seg.style is not None and seg.style.strike is True for seg in strike_segs
+    )
+    assert all(
+        seg.style is not None
+        and seg.style.color == Color.parse("cyan")
+        and seg.style.bgcolor == Color.parse("black")
+        for seg in code_segs
+    )
+    assert all(
+        seg.style is not None
+        and not seg.style.bold
+        and not seg.style.italic
+        and not seg.style.strike
+        and seg.style.underline is True
+        and seg.style.color == Color.parse("blue")
+        for seg in plain_segs
+    )
+
+    lexed = _render_segments(
+        Markdown(
+            "[运行 `import this` 示例](https://example.com)", inline_code_lexer="python"
+        ),
+        width=80,
+    )
+    assert len(_link_ids_for_url(lexed, url)) == 1
+    import_segs = _find_segments(lexed, "import")
+    this_segs = _find_segments(lexed, "this")
+    assert import_segs and this_segs
+    assert import_segs[0].style is not None and this_segs[0].style is not None
+    assert import_segs[0].style.color != this_segs[0].style.color
+
+
+def test_markdown_multi_token_links_in_blocks_tables_and_images_share_link_id() -> None:
+    """Multi-token links in headings, blockquotes, lists, table headers/cells, and linked images share one _link_id."""
+    markup = (
+        "# [中文 **标题** 链接](https://example.com/h1)\n\n"
+        "> [引用 **重点** 文档](https://example.com/quote)\n\n"
+        "- [无序 **列表** 文档](https://example.com/ul)\n\n"
+        "1. [有序 *列表* 文档](https://example.com/ol)\n\n"
+        "| [表头 **链接**](https://example.com/th) | 说明 |\n"
+        "|---|---|\n"
+        "| [单元格 **重点** 文档](https://example.com/td) | 普通 |\n\n"
+        "[构建 ![通过](ok.svg) 详情](https://example.com/img)\n"
+    )
+    markdown = Markdown(markup)
+    urls = (
+        "https://example.com/h1",
+        "https://example.com/quote",
+        "https://example.com/ul",
+        "https://example.com/ol",
+        "https://example.com/th",
+        "https://example.com/td",
+        "https://example.com/img",
+    )
+
+    for width in (80, 24):
+        segments = _render_segments(markdown, width=width)
+        ansi = _render_ansi(markdown, width=width)
+        seen_ids: set[str] = set()
+        for url in urls:
+            seg_ids = _link_ids_for_url(segments, url)
+            osc_ids = _osc8_ids_for_url(ansi, url)
+            assert len(seg_ids) == 1, f"width={width} url={url} seg_ids={seg_ids}"
+            assert len(osc_ids) == 1, f"width={width} url={url} osc_ids={osc_ids}"
+            seen_ids.update(seg_ids)
+        assert len(seen_ids) == len(urls)
+
+    # Custom ImageItem subclass inside a link must still render without error.
+    class CustomImageItem(ImageItem):
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            yield Text(f"[IMG:{self.destination}]", end="")
+
+    class CustomMarkdown(Markdown):
+        elements = {**Markdown.elements, "image": CustomImageItem}
+
+    custom_rendered = _render_plain(
+        CustomMarkdown("[![alt](pic.png)](https://example.com/custom)"), width=40
+    )
+    assert "[IMG:pic.png]" in custom_rendered
+
+
+def test_markdown_adjacent_same_url_links_and_edge_cases_keep_distinct_link_ids() -> (
+    None
+):
+    """Distinct adjacent same-URL links keep distinct _link_ids; empty/no-hyperlink links stay safe."""
+    url = "https://a.com"
+
+    # Two single-token links to the same URL must keep 2 distinct _link_ids.
+    single_segs = _render_segments(
+        Markdown("[文档一](https://a.com) [文档二](https://a.com)"), width=80
+    )
+    assert len(_link_ids_for_url(single_segs, url)) == 2
+    assert (
+        len(
+            _osc8_ids_for_url(
+                _render_ansi(
+                    Markdown("[文档一](https://a.com) [文档二](https://a.com)"),
+                    width=80,
+                ),
+                url,
+            )
+        )
+        == 2
+    )
+
+    # Two multi-token links to the same URL (separated by space or directly adjacent)
+    # must each unify internally while staying distinct from each other.
+    for sep in (" ", ""):
+        markup = f"[文档 **一**](https://a.com){sep}[文档 **二**](https://a.com)"
+        segs = _render_segments(Markdown(markup), width=80)
+        one_ids = {
+            seg.style._link_id
+            for seg in _find_segments(segs, "一")
+            if seg.style is not None and seg.style.link == url
+        }
+        two_ids = {
+            seg.style._link_id
+            for seg in _find_segments(segs, "二")
+            if seg.style is not None and seg.style.link == url
+        }
+        assert len(one_ids) == 1
+        assert len(two_ids) == 1
+        assert one_ids != two_ids
+        assert _link_ids_for_url(segs, url) == one_ids | two_ids
+
+    # hyperlinks=False emits zero OSC-8 sequences and preserves (url) text.
+    no_hl = Markdown("[点击 **这里** 查看](https://a.com)", hyperlinks=False)
+    no_hl_ansi = _render_ansi(no_hl, width=80)
+    assert "\x1b]8;" not in no_hl_ansi
+    assert "(https://a.com)" in _render_plain(no_hl, width=80)
+
+    # Empty href and empty link text must not crash or emit broken OSC-8 sequences.
+    edge_ansi = _render_ansi(
+        Markdown("[点击 **这里**]() 与 [](https://a.com) 结尾"), width=80
+    )
+    assert "\x1b]8;" not in edge_ansi
+    edge_plain = _render_plain(
+        Markdown("[点击 **这里**]() 与 [](https://a.com) 结尾"), width=80
+    )
+    assert "点击 这里" in edge_plain and "结尾" in edge_plain

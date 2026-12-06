@@ -709,6 +709,7 @@ class Markdown(JupyterMixin):
         inline_style_tags = self.inlines
         new_line = False
         kbd_depth = 0
+        link_spans: list[tuple[Text | None, int, int, str]] = []
 
         for token in self._flatten_tokens(tokens):
             node_type = token.type
@@ -730,6 +731,18 @@ class Markdown(JupyterMixin):
                     link_style = console.get_style("markdown.link_url", default="none")
                     link_style += Style(link=href)
                     context.enter_style(link_style)
+                    top = context.stack.top if context.stack else None
+                    raw_target = (
+                        top.content
+                        if isinstance(top, TableDataElement)
+                        else getattr(top, "text", None)
+                    )
+                    if isinstance(raw_target, Text):
+                        link_spans.append(
+                            (raw_target, len(raw_target), len(raw_target._spans), href)
+                        )
+                    else:
+                        link_spans.append((None, 0, 0, href))
                 else:
                     context.stack.push(Link.create(self, token))
             elif node_type == "html_inline":
@@ -746,6 +759,15 @@ class Markdown(JupyterMixin):
             elif node_type == "link_close":
                 if self.hyperlinks:
                     context.leave_style()
+                    if link_spans:
+                        target, start, start_spans, href = link_spans.pop()
+                        if (
+                            target is not None
+                            and href
+                            and len(target) > start
+                            and len(target._spans) > start_spans + 1
+                        ):
+                            target.stylize(Style(link=href), start, len(target))
                 else:
                     element = context.stack.pop()
                     assert isinstance(element, Link)
