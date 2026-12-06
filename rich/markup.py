@@ -4,7 +4,7 @@ from operator import itemgetter
 from typing import Callable, Iterable, Match, NamedTuple
 
 from ._emoji_replace import _emoji_replace
-from .control import _CONTROL_STRIP_TRANSLATE
+from .control import _CONTROL_STRIP_RE, _CONTROL_STRIP_TRANSLATE
 from .emoji import EmojiVariant
 from .errors import MarkupError
 from .style import Style
@@ -17,7 +17,6 @@ RE_TAGS = re.compile(
 
 RE_HANDLER = re.compile(r"^([\w.]*?)(\(.*?\))?$")
 
-_CONTROL_STRIP_RE = re.compile(r"[\x07\x08\x0b\x0c\x0d]")
 _SPAN_START = itemgetter(0)
 _TAG_FIRST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz#/@")
 
@@ -157,6 +156,11 @@ def _parse_meta_params(open_params: str | None) -> object:
     return meta_params
 
 
+def _part_error_pos(parts: list[str], part_idx: int) -> int:
+    """Compute raw source offset of ``parts[part_idx]``'s leading ``'['``."""
+    return sum(len(parts[i]) for i in range(part_idx)) + part_idx - 1
+
+
 def render(
     markup: str,
     style: str | Style = "",
@@ -179,15 +183,13 @@ def render(
         Text: A test instance.
     """
     emoji_replace = _emoji_replace
-    if "[" not in markup:
-        if emoji:
-            first_colon = markup.find(":")
-            if first_colon != -1 and markup.find(":", first_colon + 1) != -1:
-                markup = emoji_replace(markup, default_variant=emoji_variant)
-        return Text(markup, style=style)
-
     first_colon = markup.find(":") if emoji else -1
     has_colon = first_colon != -1 and markup.find(":", first_colon + 1) != -1
+    if "[" not in markup:
+        if has_colon:
+            markup = emoji_replace(markup, default_variant=emoji_variant)
+        return Text(markup, style=style)
+
     has_escaped_bracket = "\\[" in markup
     needs_strip = (
         not (markup.isascii() and markup.isprintable())
@@ -212,6 +214,7 @@ def render(
     last_span_start = -1
     needs_sort = False
     params: str | None
+    span_style: str | Style
 
     if not has_escaped_bracket:
         tag_first_chars = _TAG_FIRST_CHARS
@@ -229,80 +232,48 @@ def render(
         for part_idx in range(1, len(parts)):
             part = parts[part_idx]
             if part and part[0] in tag_first_chars:
-                tag_text, close, after_chunk = part.partition("]")
+                tag_text, close, chunk = part.partition("]")
                 if close:
                     if tag_text[0] == "/":
-                        if tag_text == "/":
-                            try:
-                                open_start, open_name, open_params = pop()
-                            except IndexError:
-                                error_pos = (
-                                    sum(len(parts[i]) for i in range(part_idx))
-                                    + part_idx
-                                    - 1
-                                )
-                                raise MarkupError(
-                                    f"closing tag '[/]' at position {error_pos} has nothing to close"
-                                ) from None
-                        else:
-                            tag_name = (
+                        style_name = (
+                            ""
+                            if tag_text == "/"
+                            else (
                                 split_tag_text(tag_text)[0]
                                 if "=" in tag_text
                                 else tag_text
-                            )
-                            style_name = tag_name[1:].strip()
-                            if style_name:
-                                style_name = normalize(style_name)
-                                for idx in range(len(style_stack) - 1, -1, -1):
-                                    if style_stack[idx][1] == style_name:
-                                        open_start, open_name, open_params = pop(idx)
-                                        break
-                                else:
-                                    error_pos = (
-                                        sum(len(parts[i]) for i in range(part_idx))
-                                        + part_idx
-                                        - 1
-                                    )
-                                    raise MarkupError(
-                                        f"closing tag '[{tag_text}]' at position {error_pos} doesn't match any open tag"
-                                    ) from None
+                            )[1:].strip()
+                        )
+                        if style_name:
+                            style_name = normalize(style_name)
+                            for idx in range(len(style_stack) - 1, -1, -1):
+                                if style_stack[idx][1] == style_name:
+                                    open_start, open_name, open_params = pop(idx)
+                                    break
                             else:
-                                try:
-                                    open_start, open_name, open_params = pop()
-                                except IndexError:
-                                    error_pos = (
-                                        sum(len(parts[i]) for i in range(part_idx))
-                                        + part_idx
-                                        - 1
-                                    )
-                                    raise MarkupError(
-                                        f"closing tag '[/]' at position {error_pos} has nothing to close"
-                                    ) from None
-
-                        if open_name and open_name[0] == "@":
-                            append_span(
-                                _Span(
-                                    open_start,
-                                    text_length,
-                                    Style(
-                                        meta={
-                                            open_name: _parse_meta_params(open_params)
-                                        }
-                                    ),
-                                )
-                            )
+                                error_pos = _part_error_pos(parts, part_idx)
+                                raise MarkupError(
+                                    f"closing tag '[{tag_text}]' at position {error_pos} doesn't match any open tag"
+                                ) from None
                         else:
-                            append_span(
-                                _Span(
-                                    open_start,
-                                    text_length,
-                                    (
-                                        open_name
-                                        if open_params is None
-                                        else f"{open_name} {open_params}"
-                                    ),
-                                )
+                            try:
+                                open_start, open_name, open_params = pop()
+                            except IndexError:
+                                error_pos = _part_error_pos(parts, part_idx)
+                                raise MarkupError(
+                                    f"closing tag '[/]' at position {error_pos} has nothing to close"
+                                ) from None
+
+                        span_style = (
+                            Style(meta={open_name: _parse_meta_params(open_params)})
+                            if open_name and open_name[0] == "@"
+                            else (
+                                open_name
+                                if open_params is None
+                                else f"{open_name} {open_params}"
                             )
+                        )
+                        append_span(_Span(open_start, text_length, span_style))
                         if open_start <= last_span_start:
                             needs_sort = True
                         else:
@@ -314,41 +285,12 @@ def render(
                             raw_name = tag_text
                             params = None
                         append_style((text_length, normalize(raw_name), params))
+                else:
+                    chunk = "[" + part
+            else:
+                chunk = "[" + part
 
-                    if after_chunk:
-                        if (
-                            has_colon
-                            and ":" in after_chunk
-                            and after_chunk.count(":") > 1
-                        ):
-                            after_chunk = emoji_replace(
-                                after_chunk, default_variant=emoji_variant
-                            )
-                        if needs_strip:
-                            after_chunk = after_chunk.translate(strip_table)
-                        if after_chunk:
-                            append_chunk(after_chunk)
-                            text_length += len(after_chunk)
-                    continue
-
-            chunk = "[" + part
-            if has_colon and ":" in chunk and chunk.count(":") > 1:
-                chunk = emoji_replace(chunk, default_variant=emoji_variant)
-            if needs_strip:
-                chunk = chunk.translate(strip_table)
             if chunk:
-                append_chunk(chunk)
-                text_length += len(chunk)
-    else:
-        _divmod = divmod
-        position = 0
-        for match in RE_TAGS.finditer(markup):
-            full_text, escapes, tag_text = match.groups()
-            start, end = match.span()
-            if start > position:
-                chunk = markup[position:start]
-                if "\\[" in chunk:
-                    chunk = chunk.replace("\\[", "[")
                 if has_colon and ":" in chunk and chunk.count(":") > 1:
                     chunk = emoji_replace(chunk, default_variant=emoji_variant)
                 if needs_strip:
@@ -356,38 +298,23 @@ def render(
                 if chunk:
                     append_chunk(chunk)
                     text_length += len(chunk)
-
-            if escapes:
-                backslashes, escaped = _divmod(len(escapes), 2)
-                if backslashes:
-                    append_chunk("\\" * backslashes)
-                    text_length += backslashes
-                    start += backslashes * 2
-                if escaped:
-                    chunk = full_text[len(escapes) :]
-                    if has_colon and ":" in chunk and chunk.count(":") > 1:
-                        chunk = emoji_replace(chunk, default_variant=emoji_variant)
-                    if needs_strip:
-                        chunk = chunk.translate(strip_table)
-                    if chunk:
-                        append_chunk(chunk)
-                        text_length += len(chunk)
-                    position = end
-                    continue
-
-            if tag_text[0] == "/":
-                if tag_text == "/":
-                    try:
-                        open_start, open_name, open_params = pop()
-                    except IndexError:
-                        raise MarkupError(
-                            f"closing tag '[/]' at position {start} has nothing to close"
-                        ) from None
-                else:
-                    tag_name = (
-                        split_tag_text(tag_text)[0] if "=" in tag_text else tag_text
+    else:
+        for start, parsed_text, tag in _parse(markup):
+            if parsed_text is not None:
+                if "\\[" in parsed_text:
+                    parsed_text = parsed_text.replace("\\[", "[")
+                if has_colon and ":" in parsed_text and parsed_text.count(":") > 1:
+                    parsed_text = emoji_replace(
+                        parsed_text, default_variant=emoji_variant
                     )
-                    style_name = tag_name[1:].strip()
+                if needs_strip:
+                    parsed_text = parsed_text.translate(strip_table)
+                if parsed_text:
+                    append_chunk(parsed_text)
+                    text_length += len(parsed_text)
+            elif tag is not None:
+                if tag.name.startswith("/"):
+                    style_name = tag.name[1:].strip()
                     if style_name:
                         style_name = normalize(style_name)
                         for idx in range(len(style_stack) - 1, -1, -1):
@@ -396,7 +323,7 @@ def render(
                                 break
                         else:
                             raise MarkupError(
-                                f"closing tag '[{tag_text}]' at position {start} doesn't match any open tag"
+                                f"closing tag '{tag.markup}' at position {start} doesn't match any open tag"
                             ) from None
                     else:
                         try:
@@ -406,56 +333,30 @@ def render(
                                 f"closing tag '[/]' at position {start} has nothing to close"
                             ) from None
 
-                if open_name and open_name[0] == "@":
-                    append_span(
-                        _Span(
-                            open_start,
-                            text_length,
-                            Style(meta={open_name: _parse_meta_params(open_params)}),
+                    span_style = (
+                        Style(meta={open_name: _parse_meta_params(open_params)})
+                        if open_name and open_name[0] == "@"
+                        else (
+                            open_name
+                            if open_params is None
+                            else f"{open_name} {open_params}"
                         )
                     )
+                    append_span(_Span(open_start, text_length, span_style))
+                    if open_start <= last_span_start:
+                        needs_sort = True
+                    else:
+                        last_span_start = open_start
                 else:
-                    append_span(
-                        _Span(
-                            open_start,
-                            text_length,
-                            (
-                                open_name
-                                if open_params is None
-                                else f"{open_name} {open_params}"
-                            ),
-                        )
-                    )
-                if open_start <= last_span_start:
-                    needs_sort = True
-                else:
-                    last_span_start = open_start
-            else:
-                if "=" in tag_text:
-                    raw_name, params = split_tag_text(tag_text)
-                else:
-                    raw_name = tag_text
-                    params = None
-                append_style((text_length, normalize(raw_name), params))
-            position = end
-
-        if position < len(markup):
-            chunk = markup[position:]
-            if "\\[" in chunk:
-                chunk = chunk.replace("\\[", "[")
-            if has_colon and ":" in chunk and chunk.count(":") > 1:
-                chunk = emoji_replace(chunk, default_variant=emoji_variant)
-            if needs_strip:
-                chunk = chunk.translate(strip_table)
-            if chunk:
-                append_chunk(chunk)
-                text_length += len(chunk)
+                    append_style((text_length, normalize(tag.name), tag.parameters))
 
     while style_stack:
         open_start, open_name, open_params = pop()
-        span_style = open_name if open_params is None else f"{open_name} {open_params}"
-        if span_style:
-            append_span(_Span(open_start, text_length, span_style))
+        unclosed_style = (
+            open_name if open_params is None else f"{open_name} {open_params}"
+        )
+        if unclosed_style:
+            append_span(_Span(open_start, text_length, unclosed_style))
             if open_start <= last_span_start:
                 needs_sort = True
             else:
