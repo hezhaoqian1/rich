@@ -52,131 +52,132 @@ def _split_text_cached(text: str, cut: int, unicode_version: str) -> tuple[str, 
     return _split_text(text, cut, unicode_version)
 
 
-def _trailing_ri_count(text: str) -> int:
-    """Return the count of consecutive Regional Indicator codepoints at the end of ``text``."""
-    count = 0
-    index = len(text) - 1
-    while index >= 0 and "\U0001f1e6" <= text[index] <= "\U0001f1ff":
-        count += 1
-        index -= 1
-    return count
-
-
-def _has_cross_segment_grapheme(
-    prev_text: str, next_text: str, unicode_version: str
-) -> bool:
-    """Return True if two contiguous non-empty, non-control segments may share a grapheme."""
+def _boundary_joins(
+    prev_text: str,
+    next_text: str,
+    unicode_version: str | None,
+    prev_run: list["Segment"] | None = None,
+) -> tuple[bool, str | None]:
+    """Return ``(joins, unicode_version)`` if ``next_text`` may share a grapheme with ``prev_text``."""
     prev_char = prev_text[-1]
     if prev_char == "\u200d":
-        return True
+        return True, unicode_version
     next_char = next_text[0]
-    if (next_char.isascii() and next_char.isprintable()) or next_char in _SINGLE_CELLS:
-        return False
+    if (
+        prev_char.isspace()
+        or "\u2500" <= prev_char <= "\u259f"
+        or (next_char.isascii() and next_char.isprintable())
+        or next_char in _SINGLE_CELLS
+    ):
+        return False, unicode_version
+    unicode_version = unicode_version or _resolve_version("auto")
     if "\U0001f1e6" <= next_char <= "\U0001f1ff":
-        return (
-            "\U0001f1e6" <= prev_char <= "\U0001f1ff"
-            and unicode_version not in _PRE_RI_VERSIONS
-            and bool(_trailing_ri_count(prev_text) & 1)
-        )
-    if prev_char.isspace() or "\u2500" <= prev_char <= "\u259f":
-        return False
-    return get_character_cell_size(next_char, unicode_version) == 0
-
-
-def _run_has_cross_segment_grapheme(
-    run: list["Segment"], next_text: str, unicode_version: str
-) -> bool:
-    """Return True if ``next_text`` may share a grapheme with the end of non-control ``run``."""
-    prev_text = run[-1].text
-    prev_char = prev_text[-1]
-    if prev_char == "\u200d":
-        return True
-    next_char = next_text[0]
-    if (next_char.isascii() and next_char.isprintable()) or next_char in _SINGLE_CELLS:
-        return False
-    if "\U0001f1e6" <= next_char <= "\U0001f1ff":
-        if (
+        if not (
             "\U0001f1e6" <= prev_char <= "\U0001f1ff"
             and unicode_version not in _PRE_RI_VERSIONS
         ):
-            ri_count = 0
-            for seg in reversed(run):
-                text = seg.text
-                trailing = _trailing_ri_count(text)
-                ri_count += trailing
-                if trailing < len(text):
-                    break
-            return bool(ri_count & 1)
-        return False
-    if prev_char.isspace() or "\u2500" <= prev_char <= "\u259f":
-        return False
-    return get_character_cell_size(next_char, unicode_version) == 0
+            return False, unicode_version
+        ri_count = 0
+        for text in (
+            (prev_text,) if prev_run is None else (s.text for s in reversed(prev_run))
+        ):
+            idx = len(text) - 1
+            while idx >= 0 and "\U0001f1e6" <= text[idx] <= "\U0001f1ff":
+                ri_count += 1
+                idx -= 1
+            if idx >= 0:
+                break
+        return bool(ri_count & 1), unicode_version
+    return get_character_cell_size(next_char, unicode_version) == 0, unicode_version
+
+
+def _iter_segment_runs(
+    segments: Iterable["Segment"],
+    unicode_version: str | None = None,
+    *,
+    keep_empty: bool = False,
+) -> Iterable[tuple["Segment | list[Segment]", str | None]]:
+    """Yield single Segments or multi-segment grapheme runs, keeping controls as barriers."""
+    run: list[Segment] = []
+    pending_empty: list[Segment] = []
+    for segment in segments:
+        text, _style, control = segment
+        if control is None and not text:
+            if keep_empty:
+                pending_empty.append(segment)
+            continue
+        if control is None and run:
+            joins, unicode_version = _boundary_joins(
+                run[-1].text, text, unicode_version, run
+            )
+            if joins:
+                if pending_empty:
+                    run.extend(pending_empty)
+                    pending_empty.clear()
+                run.append(segment)
+                continue
+        if run:
+            yield (run[0] if len(run) == 1 else run), unicode_version
+            run = []
+        if pending_empty:
+            yield from ((empty, unicode_version) for empty in pending_empty)
+            pending_empty.clear()
+        if control is None:
+            run = [segment]
+        elif keep_empty or text:
+            yield segment, unicode_version
+    if run:
+        yield (run[0] if len(run) == 1 else run), unicode_version
+    yield from ((empty, unicode_version) for empty in pending_empty)
 
 
 def _measure_line_runs(line: list["Segment"], unicode_version: str) -> int:
-    """Measure the visual cell width of a line, joining only segments that share a grapheme."""
-    _cell_len = cell_len
-    total = 0
-    run: list[Segment] = []
-    for seg in line:
-        text, _style, control = seg
-        if control is not None:
-            if run:
-                total += _cell_len(
-                    run[0].text if len(run) == 1 else "".join(s.text for s in run),
-                    unicode_version,
-                )
-                run.clear()
-            continue
-        if not text:
-            continue
-        if run and _run_has_cross_segment_grapheme(run, text, unicode_version):
-            run.append(seg)
-        else:
-            if run:
-                total += _cell_len(
-                    run[0].text if len(run) == 1 else "".join(s.text for s in run),
-                    unicode_version,
-                )
-                run.clear()
-            run.append(seg)
-    if run:
-        total += _cell_len(
-            run[0].text if len(run) == 1 else "".join(s.text for s in run),
+    """Measure the visual cell width of a line, joining only cross-segment graphemes."""
+    return sum(
+        cell_len(
+            item.text if isinstance(item, Segment) else "".join(s.text for s in item),
             unicode_version,
         )
-    return total
+        for item, _ in _iter_segment_runs(line, unicode_version)
+        if not isinstance(item, Segment) or item.control is None
+    )
 
 
-def _line_has_cross_segment_grapheme(
-    line: list["Segment"], unicode_version: str | None
-) -> tuple[bool, str | None]:
-    """Return ``(has_cross, unicode_version)`` without resolving Unicode on pure ASCII / single-cell lines."""
-    prev_text = ""
-    prev_ends_zwj = False
+def _measure_line(
+    line: list["Segment"], unicode_version: str | None = None
+) -> tuple[int, str | None, bool]:
+    """Return ``(cell_length, unicode_version, has_cross_segment)`` for a line."""
+    _cell_len = cell_len
     _single_cells = _SINGLE_CELLS
+    _is_single_cell = _is_single_cell_widths
+    line_length, prev_text, prev_ends_zwj = 0, "", False
     for text, _style, control in line:
         if control is not None:
-            prev_text = ""
-            prev_ends_zwj = False
+            prev_text, prev_ends_zwj = "", False
             continue
         if not text:
             continue
-        if prev_ends_zwj:
-            return True, unicode_version
-        first = text[0]
-        if (first.isascii() and first.isprintable()) or first in _single_cells:
-            prev_text = text
-            prev_ends_zwj = text[-1] == "\u200d"
+        if (text.isascii() and text.isprintable()) or (
+            text in _single_cells if len(text) == 1 else _is_single_cell(text)
+        ):
+            if not prev_ends_zwj:
+                line_length += len(text)
+                prev_text = text
+                continue
         else:
+            joins = False
             if prev_text:
-                if unicode_version is None:
-                    unicode_version = _resolve_version("auto")
-                if _has_cross_segment_grapheme(prev_text, text, unicode_version):
-                    return True, unicode_version
-            prev_text = text
-            prev_ends_zwj = text[-1] == "\u200d"
-    return False, unicode_version
+                joins, unicode_version = _boundary_joins(
+                    prev_text, text, unicode_version
+                )
+            if not joins:
+                unicode_version = unicode_version or _resolve_version("auto")
+                line_length += _cell_len(text, unicode_version)
+                prev_text, prev_ends_zwj = text, text[-1] == "\u200d"
+                continue
+        unicode_version = unicode_version or _resolve_version("auto")
+        return _measure_line_runs(line, unicode_version), unicode_version, True
+    return line_length, unicode_version, False
 
 
 def _segment_at_offset(
@@ -189,68 +190,80 @@ def _segment_at_offset(
     return seg_ranges[-1][2]
 
 
-def _slice_run_segments(
+def _run_seg_ranges(run: list["Segment"]) -> list[tuple[int, int, "Segment"]]:
+    """Map codepoint ranges to segments in a non-empty run."""
+    seg_ranges: list[tuple[int, int, Segment]] = []
+    offset = 0
+    for seg in run:
+        seg_end = offset + len(seg.text)
+        seg_ranges.append((offset, seg_end, seg))
+        offset = seg_end
+    return seg_ranges
+
+
+def _take_run_cells(
+    spans: list[tuple[int, int, int]],
+    span_idx: int,
     seg_ranges: list[tuple[int, int, "Segment"]],
-    slice_start: int,
-    slice_end: int,
+    target: int,
     *,
     leading_space: tuple["Segment", "Segment"] | None = None,
-    trailing_space: "Segment | None" = None,
     segment_cls: type["Segment"] | None = None,
-) -> list["Segment"]:
-    """Slice a non-control run to codepoint range ``[slice_start, slice_end)``."""
-    out: list[Segment] = []
-    out_sources: list[Segment] = []
+    stop_on_exact: bool = True,
+) -> tuple[list["Segment"], int, tuple["Segment", "Segment"] | None]:
+    """Consume ``target`` cells from grapheme ``spans`` starting at ``span_idx``."""
+    consumed = 1 if leading_space is not None else 0
+    span_count = len(spans)
+    slice_start = spans[span_idx][0] if span_idx < span_count else seg_ranges[-1][1]
+    slice_end = slice_start
+    trailing_space: Segment | None = None
+    next_leading: tuple[Segment, Segment] | None = None
 
-    if leading_space is not None:
-        space_seg, space_source = leading_space
-        out.append(space_seg)
-        out_sources.append(space_source)
+    while span_idx < span_count:
+        g_start, g_end, g_width = spans[span_idx]
+        if consumed + g_width <= target:
+            consumed += g_width
+            slice_end = g_end
+            span_idx += 1
+            if stop_on_exact and consumed == target:
+                break
+        else:
+            if consumed < target:
+                trailing_space = _segment_at_offset(seg_ranges, g_start)
+                make_cls = segment_cls or type(trailing_space)
+                next_leading = (make_cls(" ", trailing_space.style), trailing_space)
+                span_idx += 1
+            break
 
+    out: list[Segment] = [leading_space[0]] if leading_space else []
+    last_source: Segment | None = leading_space[1] if leading_space else None
     if slice_start < slice_end:
         for seg_start, seg_end, seg in seg_ranges:
-            if seg_start == seg_end:
-                if slice_start <= seg_start < slice_end:
-                    out.append(seg)
-                    out_sources.append(seg)
-                continue
-            if seg_end <= slice_start:
-                continue
             if seg_start >= slice_end:
                 break
-            local_start = 0 if seg_start >= slice_start else slice_start - seg_start
-            local_end = len(seg.text) if seg_end <= slice_end else slice_end - seg_start
-            if (
-                out
-                and leading_space is not None
-                and len(out) == 1
-                and out_sources[0] is seg
-            ):
-                make_cls = segment_cls or type(seg)
-                out[0] = make_cls(" " + seg.text[local_start:local_end], seg.style)
-            elif local_start == 0 and local_end == len(seg.text):
-                out.append(seg)
-                out_sources.append(seg)
-            else:
-                make_cls = segment_cls or type(seg)
-                out.append(make_cls(seg.text[local_start:local_end], seg.style))
-                out_sources.append(seg)
-    elif trailing_space is not None and leading_space is None and slice_start == 0:
-        for seg_start, seg_end, seg in seg_ranges:
-            if seg_start == seg_end == 0:
-                out.append(seg)
-                out_sources.append(seg)
-            elif seg_end > 0:
-                break
+            if seg_end < slice_start or seg_start < seg_end == slice_start:
+                continue
+            local_start = max(0, slice_start - seg_start)
+            local_end = min(len(seg.text), slice_end - seg_start)
+            part_text = seg.text[local_start:local_end]
+            if leading_space is not None and len(out) == 1 and last_source is seg:
+                out[0] = (segment_cls or type(seg))(" " + part_text, seg.style)
+                leading_space = None
+                continue
+            out.append(
+                seg
+                if len(part_text) == len(seg.text)
+                else (segment_cls or type(seg))(part_text, seg.style)
+            )
+            last_source = seg
 
     if trailing_space is not None:
         make_cls = segment_cls or type(trailing_space)
-        if out and out_sources[-1] is trailing_space:
+        if out and last_source is trailing_space:
             out[-1] = make_cls(out[-1].text + " ", trailing_space.style)
         else:
             out.append(make_cls(" ", trailing_space.style))
-
-    return out
+    return out, span_idx, next_leading
 
 
 @rich_repr()
@@ -301,18 +314,7 @@ class Segment(NamedTuple):
 
     @classmethod
     def _split_cells(cls, segment: "Segment", cut: int) -> tuple["Segment", "Segment"]:
-        """Split a segment in to two at a given cell position.
-
-        Note that splitting a double-width character, may result in that character turning
-        into two spaces.
-
-        Args:
-            segment (Segment): A segment to split.
-            cut (int): A cell position to cut on.
-
-        Returns:
-            A tuple of two segments.
-        """
+        """Split a segment in to two at a given cell position."""
         text, style, control = segment
         if cut <= 0:
             return cls("", style), segment
@@ -348,14 +350,9 @@ class Segment(NamedTuple):
             return self, cls("", style)
 
         if _is_single_cell_widths(text):
-            # Fast path with all 1 cell characters
             if cut >= len(text):
                 return self, cls("", style)
-            return (
-                cls(text[:cut], style),
-                cls(text[cut:], style),
-            )
-
+            return cls(text[:cut], style), cls(text[cut:], style)
         return self._split_cells(self, cut)
 
     @classmethod
@@ -391,14 +388,10 @@ class Segment(NamedTuple):
             )
         if post_style:
             result_segments = (
-                cls(
-                    text,
-                    (
-                        None
-                        if control is not None
-                        else (_style + post_style if _style else post_style)
-                    ),
-                    control,
+                (
+                    cls(text, None, control)
+                    if control is not None
+                    else cls(text, _style + post_style if _style else post_style, None)
                 )
                 for text, _style, control in result_segments
             )
@@ -416,12 +409,10 @@ class Segment(NamedTuple):
 
         Returns:
             Iterable[Segment]: And iterable of Segment instances.
-
         """
         if is_control:
             return (segment for segment in segments if segment.control is not None)
-        else:
-            return (segment for segment in segments if segment.control is None)
+        return (segment for segment in segments if segment.control is None)
 
     @classmethod
     def split_lines(cls, segments: Iterable["Segment"]) -> Iterable[list["Segment"]]:
@@ -433,23 +424,7 @@ class Segment(NamedTuple):
         Yields:
             Iterable[list[Segment]]: Iterable of segment lists, one per line.
         """
-        line: list[Segment] = []
-        append = line.append
-
-        for segment in segments:
-            if "\n" in segment.text and segment.control is None:
-                text, style, _ = segment
-                while text:
-                    _text, new_line, text = text.partition("\n")
-                    if _text:
-                        append(cls(_text, style))
-                    if new_line:
-                        yield line
-                        line = []
-                        append = line.append
-            else:
-                append(segment)
-        if line:
+        for line, _ in cls.split_lines_terminator(segments):
             yield line
 
     @classmethod
@@ -466,126 +441,26 @@ class Segment(NamedTuple):
         """
         line: list[Segment] = []
         append = line.append
-
         for segment in segments:
-            if "\n" in segment.text and segment.control is None:
-                text, style, _ = segment
-                while text:
-                    _text, new_line, text = text.partition("\n")
-                    if _text:
-                        append(cls(_text, style))
-                    if new_line:
-                        yield (line, True)
-                        line = []
-                        append = line.append
+            text, style, control = segment
+            if "\n" in text and control is None:
+                if text == "\n":
+                    yield (line, True)
+                    line = []
+                    append = line.append
+                else:
+                    while text:
+                        _text, new_line, text = text.partition("\n")
+                        if _text:
+                            append(cls(_text, style))
+                        if new_line:
+                            yield (line, True)
+                            line = []
+                            append = line.append
             else:
                 append(segment)
         if line:
             yield (line, False)
-
-    @classmethod
-    def _crop_line_cross_segment(
-        cls,
-        line: list["Segment"],
-        length: int,
-        unicode_version: str,
-    ) -> list["Segment"]:
-        """Crop a line containing cross-segment graphemes to ``length`` cells (``length > 0``)."""
-        new_line: list[Segment] = []
-        line_length = 0
-        run: list[Segment] = []
-        non_empty_run: list[Segment] = []
-        pending_empty: list[Segment] = []
-
-        def _flush_run() -> bool:
-            nonlocal line_length
-            if not run:
-                return False
-            run_text = (
-                run[0].text if len(run) == 1 else "".join(seg.text for seg in run)
-            )
-            spans, run_width = split_graphemes(run_text, unicode_version)
-            if line_length + run_width < length:
-                new_line.extend(run)
-                line_length += run_width
-                run.clear()
-                non_empty_run.clear()
-                return False
-            if line_length + run_width == length:
-                new_line.extend(run)
-                run.clear()
-                non_empty_run.clear()
-                return True
-
-            remaining = length - line_length
-            consumed = 0
-            cut_end = 0
-            straddle_offset: int | None = None
-            for g_start, g_end, g_width in spans:
-                if consumed + g_width <= remaining:
-                    consumed += g_width
-                    cut_end = g_end
-                else:
-                    if consumed < remaining:
-                        straddle_offset = g_start
-                    break
-
-            seg_ranges: list[tuple[int, int, Segment]] = []
-            offset = 0
-            for seg in run:
-                seg_end = offset + len(seg.text)
-                seg_ranges.append((offset, seg_end, seg))
-                offset = seg_end
-
-            trailing_source = (
-                _segment_at_offset(seg_ranges, straddle_offset)
-                if straddle_offset is not None
-                else None
-            )
-            new_line.extend(
-                _slice_run_segments(
-                    seg_ranges,
-                    0,
-                    cut_end,
-                    trailing_space=trailing_source,
-                    segment_cls=cls,
-                )
-            )
-            run.clear()
-            non_empty_run.clear()
-            return True
-
-        for segment in line:
-            text, _style, control = segment
-            if control is not None:
-                if _flush_run():
-                    return new_line
-                if pending_empty:
-                    new_line.extend(pending_empty)
-                    pending_empty.clear()
-                new_line.append(segment)
-            elif not text:
-                pending_empty.append(segment)
-            elif non_empty_run and _run_has_cross_segment_grapheme(
-                non_empty_run, text, unicode_version
-            ):
-                if pending_empty:
-                    run.extend(pending_empty)
-                    pending_empty.clear()
-                run.append(segment)
-                non_empty_run.append(segment)
-            else:
-                if _flush_run():
-                    return new_line
-                if pending_empty:
-                    new_line.extend(pending_empty)
-                    pending_empty.clear()
-                run.append(segment)
-                non_empty_run.append(segment)
-
-        if not _flush_run() and pending_empty:
-            new_line.extend(pending_empty)
-        return new_line
 
     @classmethod
     def _crop_line(
@@ -607,83 +482,89 @@ class Segment(NamedTuple):
             return zero_line, unicode_version
 
         if _cross_segment is None and len(line) > 1:
-            _cross_segment, unicode_version = _line_has_cross_segment_grapheme(
-                line, unicode_version
-            )
+            _, unicode_version, _cross_segment = _measure_line(line, unicode_version)
+        new_line: list[Segment] = []
+        line_length = 0
         if _cross_segment:
-            if unicode_version is None:
-                unicode_version = _resolve_version("auto")
-            return (
-                cls._crop_line_cross_segment(line, length, unicode_version),
-                unicode_version,
-            )
+            unicode_version = unicode_version or _resolve_version("auto")
+            for item, _ in _iter_segment_runs(line, unicode_version, keep_empty=True):
+                if isinstance(item, Segment):
+                    if item.control is not None or not item.text:
+                        new_line.append(item)
+                        continue
+                    run, run_text = [item], item.text
+                else:
+                    run, run_text = item, "".join(s.text for s in item)
+                spans, run_width = split_graphemes(run_text, unicode_version)
+                if line_length + run_width <= length:
+                    new_line.extend(run)
+                    line_length += run_width
+                    if line_length == length:
+                        break
+                    continue
+                new_line.extend(
+                    _take_run_cells(
+                        spans,
+                        0,
+                        _run_seg_ranges(run),
+                        length - line_length,
+                        segment_cls=cls,
+                        stop_on_exact=False,
+                    )[0]
+                )
+                break
+            return new_line, unicode_version
 
         _cell_len = cell_len
         _single_cells = _SINGLE_CELLS
         _is_single_cell = _is_single_cell_widths
-        new_line: list[Segment] = []
         append = new_line.append
-        line_length = 0
         for segment in line:
             text, segment_style, control = segment
             if control is not None:
                 append(segment)
                 continue
-            if text.isascii() and text.isprintable():
-                segment_length = len(text)
-                if line_length + segment_length < length:
+            if (text.isascii() and text.isprintable()) or (
+                text in _single_cells if len(text) == 1 else _is_single_cell(text)
+            ):
+                if line_length + len(text) < length:
                     append(segment)
-                    line_length += segment_length
-                else:
-                    remaining = length - line_length
-                    append(
-                        cls(
-                            text[:remaining] if remaining > 0 else "",
-                            segment_style,
-                        )
-                    )
-                    break
-            elif len(text) == 1 and text in _single_cells:
-                if line_length + 1 < length:
-                    append(segment)
-                    line_length += 1
-                else:
-                    append(
-                        cls(
-                            text if length - line_length > 0 else "",
-                            segment_style,
-                        )
-                    )
-                    break
-            elif _is_single_cell(text):
-                segment_length = len(text)
-                if line_length + segment_length < length:
-                    append(segment)
-                    line_length += segment_length
-                else:
-                    remaining = length - line_length
-                    append(
-                        cls(
-                            text[:remaining] if remaining > 0 else "",
-                            segment_style,
-                        )
-                    )
-                    break
-            else:
-                if unicode_version is None:
-                    unicode_version = _resolve_version("auto")
-                segment_length = _cell_len(text, unicode_version)
-                if line_length + segment_length < length:
-                    append(segment)
-                    line_length += segment_length
-                else:
-                    append(
-                        cls(
-                            set_cell_size(text, length - line_length, unicode_version),
-                            segment_style,
-                        )
-                    )
-                    break
+                    line_length += len(text)
+                    continue
+                append(cls(text[: max(0, length - line_length)], segment_style))
+                break
+            unicode_version = unicode_version or _resolve_version("auto")
+            segment_length = _cell_len(text, unicode_version)
+            if line_length + segment_length < length:
+                append(segment)
+                line_length += segment_length
+                continue
+            append(
+                cls(
+                    set_cell_size(text, length - line_length, unicode_version),
+                    segment_style,
+                )
+            )
+            break
+        return new_line, unicode_version
+
+    @classmethod
+    def _adjust_line(
+        cls,
+        line: list["Segment"],
+        length: int,
+        style: Style | None,
+        pad: bool,
+        unicode_version: str | None,
+        *,
+        copy: bool = True,
+    ) -> tuple[list["Segment"], str | None]:
+        line_length, unicode_version, has_cross = _measure_line(line, unicode_version)
+        if line_length > length:
+            return cls._crop_line(line, length, unicode_version, has_cross)
+        new_line = line[:] if copy else line
+        if line_length < length and pad:
+            new_line.append(cls(" " * (length - line_length), style))
         return new_line, unicode_version
 
     @classmethod
@@ -707,197 +588,30 @@ class Segment(NamedTuple):
         Returns:
             Iterable[list[Segment]]: An iterable of lines of segments.
         """
-        line: list[Segment] = []
-        append = line.append
         new_line_segment = cls("\n")
-
-        if (
+        custom_adjust = (
             cls is not Segment
             or Segment.__dict__["adjust_line_length"] is not _SEGMENT_ADJUST_LINE_LENGTH
-        ):
-            for base in cls.__mro__:
-                if "adjust_line_length" in base.__dict__:
-                    if (
-                        base.__dict__["adjust_line_length"]
-                        is not _SEGMENT_ADJUST_LINE_LENGTH
-                    ):
-                        adjust_line_length = cls.adjust_line_length
-                        for segment in segments:
-                            if "\n" in segment.text and segment.control is None:
-                                text, segment_style, _ = segment
-                                while text:
-                                    _text, new_line, text = text.partition("\n")
-                                    if _text:
-                                        append(cls(_text, segment_style))
-                                    if new_line:
-                                        cropped_line = adjust_line_length(
-                                            line, length, style=style, pad=pad
-                                        )
-                                        if include_new_lines:
-                                            cropped_line.append(new_line_segment)
-                                        yield cropped_line
-                                        line.clear()
-                            else:
-                                append(segment)
-                        if line:
-                            yield adjust_line_length(line, length, style=style, pad=pad)
-                        return
-                    break
-
-        _cell_len = cell_len
-        _single_cells = _SINGLE_CELLS
-        _is_single_cell = _is_single_cell_widths
+        ) and (
+            next(
+                b.__dict__["adjust_line_length"]
+                for b in cls.__mro__
+                if "adjust_line_length" in b.__dict__
+            )
+            is not _SEGMENT_ADJUST_LINE_LENGTH
+        )
         unicode_version: str | None = None
-        line_length = 0
-        prev_text = ""
-        prev_ends_zwj = False
-        has_cross_segment = False
-
-        for segment in segments:
-            text, segment_style, control = segment
-            if control is not None:
-                append(segment)
-                prev_text = ""
-                prev_ends_zwj = False
-            elif text.isascii() and text.isprintable():
-                append(segment)
-                if text:
-                    if prev_ends_zwj:
-                        has_cross_segment = True
-                        prev_ends_zwj = False
-                    prev_text = text
-                    if not has_cross_segment:
-                        line_length += len(text)
-            elif text == "\n":
-                if has_cross_segment:
-                    if unicode_version is None:
-                        unicode_version = _resolve_version("auto")
-                    line_length = _measure_line_runs(line, unicode_version)
-                if line_length < length:
-                    if pad:
-                        append(cls(" " * (length - line_length), style))
-                elif line_length > length:
-                    line, unicode_version = cls._crop_line(
-                        line,
-                        length,
-                        unicode_version,
-                        True if has_cross_segment else None,
-                    )
-                if include_new_lines:
-                    line.append(new_line_segment)
-                yield line
-                line = []
-                append = line.append
-                line_length = 0
-                prev_text = ""
-                prev_ends_zwj = False
-                has_cross_segment = False
-            elif len(text) == 1 and text in _single_cells:
-                append(segment)
-                if prev_ends_zwj:
-                    has_cross_segment = True
-                    prev_ends_zwj = False
-                prev_text = text
-                if not has_cross_segment:
-                    line_length += 1
-            elif "\n" in text:
-                while text:
-                    _text, new_line, text = text.partition("\n")
-                    if _text:
-                        append(cls(_text, segment_style))
-                        if not has_cross_segment and line_length <= length:
-                            if _text.isascii() and _text.isprintable():
-                                if prev_ends_zwj:
-                                    has_cross_segment = True
-                                    prev_ends_zwj = False
-                                else:
-                                    line_length += len(_text)
-                                prev_text = _text
-                            elif len(_text) == 1 and _text in _single_cells:
-                                if prev_ends_zwj:
-                                    has_cross_segment = True
-                                    prev_ends_zwj = False
-                                else:
-                                    line_length += 1
-                                prev_text = _text
-                            elif _is_single_cell(_text):
-                                if prev_ends_zwj:
-                                    has_cross_segment = True
-                                    prev_ends_zwj = False
-                                else:
-                                    line_length += len(_text)
-                                prev_text = _text
-                            else:
-                                if unicode_version is None:
-                                    unicode_version = _resolve_version("auto")
-                                if prev_text and _has_cross_segment_grapheme(
-                                    prev_text, _text, unicode_version
-                                ):
-                                    has_cross_segment = True
-                                else:
-                                    line_length += _cell_len(_text, unicode_version)
-                                prev_text = _text
-                                prev_ends_zwj = _text[-1] == "\u200d"
-                    if new_line:
-                        if has_cross_segment:
-                            if unicode_version is None:
-                                unicode_version = _resolve_version("auto")
-                            line_length = _measure_line_runs(line, unicode_version)
-                        if line_length < length:
-                            if pad:
-                                append(cls(" " * (length - line_length), style))
-                        elif line_length > length:
-                            line, unicode_version = cls._crop_line(
-                                line,
-                                length,
-                                unicode_version,
-                                True if has_cross_segment else None,
-                            )
-                        if include_new_lines:
-                            line.append(new_line_segment)
-                        yield line
-                        line = []
-                        append = line.append
-                        line_length = 0
-                        prev_text = ""
-                        prev_ends_zwj = False
-                        has_cross_segment = False
+        adjust_line_length = cls.adjust_line_length
+        adjust_line = cls._adjust_line
+        for line, ended in cls.split_lines_terminator(segments):
+            if custom_adjust:
+                line = adjust_line_length(line, length, style=style, pad=pad)
             else:
-                append(segment)
-                if not has_cross_segment and line_length <= length:
-                    if _is_single_cell(text):
-                        if prev_ends_zwj:
-                            has_cross_segment = True
-                            prev_ends_zwj = False
-                        else:
-                            line_length += len(text)
-                        prev_text = text
-                    else:
-                        if unicode_version is None:
-                            unicode_version = _resolve_version("auto")
-                        if prev_text and _has_cross_segment_grapheme(
-                            prev_text, text, unicode_version
-                        ):
-                            has_cross_segment = True
-                        else:
-                            line_length += _cell_len(text, unicode_version)
-                        prev_text = text
-                        prev_ends_zwj = text[-1] == "\u200d"
-        if line:
-            if has_cross_segment:
-                if unicode_version is None:
-                    unicode_version = _resolve_version("auto")
-                line_length = _measure_line_runs(line, unicode_version)
-            if line_length < length:
-                if pad:
-                    append(cls(" " * (length - line_length), style))
-            elif line_length > length:
-                line, unicode_version = cls._crop_line(
-                    line,
-                    length,
-                    unicode_version,
-                    True if has_cross_segment else None,
+                line, unicode_version = adjust_line(
+                    line, length, style, pad, unicode_version, copy=False
                 )
+            if ended and include_new_lines:
+                line.append(new_line_segment)
             yield line
 
     @classmethod
@@ -919,70 +633,7 @@ class Segment(NamedTuple):
         Returns:
             list[Segment]: A line of segments with the desired length.
         """
-        _cell_len = cell_len
-        _single_cells = _SINGLE_CELLS
-        _is_single_cell = _is_single_cell_widths
-        unicode_version: str | None = None
-        line_length = 0
-        prev_text = ""
-        prev_ends_zwj = False
-        has_cross_segment = False
-        for text, _style, control in line:
-            if control is not None:
-                prev_text = ""
-                prev_ends_zwj = False
-                continue
-            if not text:
-                continue
-            if text.isascii() and text.isprintable():
-                if prev_ends_zwj:
-                    has_cross_segment = True
-                    break
-                line_length += len(text)
-                prev_text = text
-            elif len(text) == 1 and text in _single_cells:
-                if prev_ends_zwj:
-                    has_cross_segment = True
-                    break
-                line_length += 1
-                prev_text = text
-            elif _is_single_cell(text):
-                if prev_ends_zwj:
-                    has_cross_segment = True
-                    break
-                line_length += len(text)
-                prev_text = text
-            else:
-                if unicode_version is None:
-                    unicode_version = _resolve_version("auto")
-                if prev_text and _has_cross_segment_grapheme(
-                    prev_text, text, unicode_version
-                ):
-                    has_cross_segment = True
-                    break
-                line_length += _cell_len(text, unicode_version)
-                prev_text = text
-                prev_ends_zwj = text[-1] == "\u200d"
-
-        if has_cross_segment:
-            if unicode_version is None:
-                unicode_version = _resolve_version("auto")
-            line_length = _measure_line_runs(line, unicode_version)
-
-        new_line: list[Segment]
-
-        if line_length < length:
-            if pad:
-                new_line = line + [cls(" " * (length - line_length), style)]
-            else:
-                new_line = line[:]
-        elif line_length > length:
-            new_line, _ = cls._crop_line(
-                line, length, unicode_version, has_cross_segment
-            )
-        else:
-            new_line = line[:]
-        return new_line
+        return cls._adjust_line(line, length, style, pad, None)[0]
 
     @classmethod
     def _get_line_length_resolved(
@@ -1001,52 +652,7 @@ class Segment(NamedTuple):
         Returns:
             int: The length of the line.
         """
-        _cell_len = cell_len
-        _single_cells = _SINGLE_CELLS
-        _is_single_cell = _is_single_cell_widths
-        unicode_version: str | None = None
-        line_length = 0
-        prev_text = ""
-        prev_ends_zwj = False
-        for text, _style, control in line:
-            if control is not None:
-                prev_text = ""
-                prev_ends_zwj = False
-                continue
-            if not text:
-                continue
-            if text.isascii() and text.isprintable():
-                if prev_ends_zwj:
-                    if unicode_version is None:
-                        unicode_version = _resolve_version("auto")
-                    return _measure_line_runs(line, unicode_version)
-                line_length += len(text)
-                prev_text = text
-            elif len(text) == 1 and text in _single_cells:
-                if prev_ends_zwj:
-                    if unicode_version is None:
-                        unicode_version = _resolve_version("auto")
-                    return _measure_line_runs(line, unicode_version)
-                line_length += 1
-                prev_text = text
-            elif _is_single_cell(text):
-                if prev_ends_zwj:
-                    if unicode_version is None:
-                        unicode_version = _resolve_version("auto")
-                    return _measure_line_runs(line, unicode_version)
-                line_length += len(text)
-                prev_text = text
-            else:
-                if unicode_version is None:
-                    unicode_version = _resolve_version("auto")
-                if prev_text and _has_cross_segment_grapheme(
-                    prev_text, text, unicode_version
-                ):
-                    return _measure_line_runs(line, unicode_version)
-                line_length += _cell_len(text, unicode_version)
-                prev_text = text
-                prev_ends_zwj = text[-1] == "\u200d"
-        return line_length
+        return _measure_line(line)[0]
 
     @classmethod
     def get_shape(cls, lines: list[list["Segment"]]) -> tuple[int, int]:
@@ -1084,17 +690,12 @@ class Segment(NamedTuple):
             list[list[Segment]]: New list of lines.
         """
         _height = len(lines) if height is None else max(0, height)
-
         adjust_line_length = cls.adjust_line_length
         shaped_lines = [
             adjust_line_length(line, width, style=style) for line in lines[:_height]
         ]
         if len(shaped_lines) < _height:
-            blank = (
-                [cls(" " * width + "\n", style)]
-                if new_lines
-                else [cls(" " * width, style)]
-            )
+            blank = [cls(" " * width + ("\n" if new_lines else ""), style)]
             shaped_lines.extend([blank] * (_height - len(shaped_lines)))
         return shaped_lines
 
@@ -1122,10 +723,8 @@ class Segment(NamedTuple):
         extra_lines = height - len(lines)
         if not extra_lines:
             return lines[:]
-        lines = lines[:height]
-        blank = cls(" " * width + "\n", style) if new_lines else cls(" " * width, style)
-        lines = lines + [[blank]] * extra_lines
-        return lines
+        blank = cls(" " * width + ("\n" if new_lines else ""), style)
+        return lines[:height] + [[blank]] * extra_lines
 
     @classmethod
     def align_bottom(
@@ -1151,10 +750,8 @@ class Segment(NamedTuple):
         extra_lines = height - len(lines)
         if not extra_lines:
             return lines[:]
-        lines = lines[:height]
-        blank = cls(" " * width + "\n", style) if new_lines else cls(" " * width, style)
-        lines = [[blank]] * extra_lines + lines
-        return lines
+        blank = cls(" " * width + ("\n" if new_lines else ""), style)
+        return [[blank]] * extra_lines + lines[:height]
 
     @classmethod
     def align_middle(
@@ -1180,12 +777,13 @@ class Segment(NamedTuple):
         extra_lines = height - len(lines)
         if not extra_lines:
             return lines[:]
-        lines = lines[:height]
-        blank = cls(" " * width + "\n", style) if new_lines else cls(" " * width, style)
+        blank = cls(" " * width + ("\n" if new_lines else ""), style)
         top_lines = extra_lines // 2
-        bottom_lines = extra_lines - top_lines
-        lines = [[blank]] * top_lines + lines + [[blank]] * bottom_lines
-        return lines
+        return (
+            [[blank]] * top_lines
+            + lines[:height]
+            + [[blank]] * (extra_lines - top_lines)
+        )
 
     @classmethod
     def simplify(cls, segments: Iterable["Segment"]) -> Iterable["Segment"]:
@@ -1202,7 +800,6 @@ class Segment(NamedTuple):
             last_segment = next(iter_segments)
         except StopIteration:
             return
-
         _Segment = Segment
         for segment in iter_segments:
             if (
@@ -1232,7 +829,7 @@ class Segment(NamedTuple):
             if segment.control is not None or segment.style is None:
                 yield segment
             else:
-                text, style, _control = segment
+                text, style, _ = segment
                 yield cls(text, style.update_link(None) if style else None)
 
     @classmethod
@@ -1258,14 +855,11 @@ class Segment(NamedTuple):
         Yields:
             Segment: Segments with colorless style.
         """
-
         cache: dict[Style, Style] = {}
         for text, style, control in segments:
             if style:
-                colorless_style = cache.get(style)
-                if colorless_style is None:
-                    colorless_style = style.without_color
-                    cache[style] = colorless_style
+                if (colorless_style := cache.get(style)) is None:
+                    colorless_style = cache[style] = style.without_color
                 yield cls(text, colorless_style, control)
             else:
                 yield cls(text, None, control)
@@ -1282,248 +876,86 @@ class Segment(NamedTuple):
         Yields:
             [Iterable[list[Segment]]]: An iterable of Segments in List.
         """
-        split_segments: list["Segment"] = []
+        split_segments: list[Segment] = []
         add_segment = split_segments.append
-
-        iter_cuts = iter(cuts)
-
-        while True:
-            cut = next(iter_cuts, -1)
-            if cut == -1:
-                return
-            if cut != 0:
-                break
-            yield []
-        pos = 0
-
         segments_clear = split_segments.clear
         segments_copy = split_segments.copy
 
+        iter_cuts = iter(cuts)
+        while (cut := next(iter_cuts, -1)) == 0:
+            yield []
+        if cut == -1:
+            return
+
+        pos = 0
         _cell_len = cached_cell_len
-        _single_cells = _SINGLE_CELLS
-        iter_segments = iter(segments)
-        pending: Segment | None = None
-        unicode_version: str | None = None
-
-        while True:
-            if pending is not None:
-                segment = pending
-                pending = None
-            else:
-                try:
-                    segment = next(iter_segments)
-                except StopIteration:
-                    break
-
-            text, _style, control = segment
-            if not text:
-                continue
-
-            run: list[Segment] | None = None
-            if control is None:
-                while True:
-                    try:
-                        next_segment = next(iter_segments)
-                    except StopIteration:
-                        break
-                    next_text, _next_style, next_control = next_segment
-                    if next_control is not None:
-                        if next_text:
-                            pending = next_segment
-                        break
-                    if not next_text:
-                        continue
-                    prev_text = run[-1].text if run is not None else text
-                    if prev_text[-1] == "\u200d":
-                        attaches = True
-                    else:
-                        next_first = next_text[0]
-                        if (
-                            next_first.isascii() and next_first.isprintable()
-                        ) or next_first in _single_cells:
-                            attaches = False
-                        else:
-                            if unicode_version is None:
-                                unicode_version = _resolve_version("auto")
-                            if run is None:
-                                attaches = _has_cross_segment_grapheme(
-                                    prev_text, next_text, unicode_version
-                                )
-                            else:
-                                attaches = _run_has_cross_segment_grapheme(
-                                    run, next_text, unicode_version
-                                )
-                    if attaches:
-                        if run is None:
-                            run = [segment, next_segment]
-                        else:
-                            run.append(next_segment)
-                    else:
-                        pending = next_segment
-                        break
-
-            if run is None:
+        for item, unicode_version in _iter_segment_runs(segments):
+            if isinstance(item, Segment):
+                segment = item
+                text, _style, control = segment
                 while text:
                     end_pos = pos if control is not None else pos + _cell_len(text)
                     if end_pos < cut:
                         add_segment(segment)
                         pos = end_pos
                         break
-
                     if end_pos == cut:
                         add_segment(segment)
-                        yield segments_copy()
-                        segments_clear()
-                        pos = end_pos
-
-                        cut = next(iter_cuts, -1)
-                        if cut == -1:
-                            if split_segments:
-                                yield segments_copy()
-                            return
-
-                        break
-
+                        pos, text = end_pos, ""
                     else:
                         before, segment = segment.split_cells(cut - pos)
                         text, _style, control = segment
                         add_segment(before)
-                        yield segments_copy()
-                        segments_clear()
                         pos = cut
-
-                    cut = next(iter_cuts, -1)
-                    if cut == -1:
-                        if split_segments:
-                            yield segments_copy()
+                    yield segments_copy()
+                    segments_clear()
+                    if (cut := next(iter_cuts, -1)) == -1:
                         return
             else:
-                if unicode_version is None:
-                    unicode_version = _resolve_version("auto")
-                run_text = "".join(seg.text for seg in run)
-                spans, remaining_width = split_graphemes(run_text, unicode_version)
-                seg_ranges: list[tuple[int, int, Segment]] = []
-                offset = 0
-                for seg in run:
-                    seg_end = offset + len(seg.text)
-                    seg_ranges.append((offset, seg_end, seg))
-                    offset = seg_end
-
-                span_idx = 0
-                span_count = len(spans)
+                unicode_version = unicode_version or _resolve_version("auto")
+                spans, remaining_width = split_graphemes(
+                    "".join(s.text for s in item), unicode_version
+                )
+                seg_ranges = _run_seg_ranges(item)
+                span_idx, span_count = 0, len(spans)
                 leading_space: tuple[Segment, Segment] | None = None
-
                 while span_idx < span_count or leading_space is not None:
                     end_pos = pos + remaining_width
-                    if end_pos < cut:
-                        if span_idx == 0 and leading_space is None:
-                            split_segments.extend(run)
-                        else:
-                            slice_start = (
-                                spans[span_idx][0] if span_idx < span_count else offset
-                            )
-                            split_segments.extend(
-                                _slice_run_segments(
-                                    seg_ranges,
-                                    slice_start,
-                                    offset,
-                                    leading_space=leading_space,
-                                )
-                            )
-                        pos = end_pos
-                        break
-
-                    if end_pos == cut:
-                        if span_idx == 0 and leading_space is None:
-                            split_segments.extend(run)
-                        else:
-                            slice_start = (
-                                spans[span_idx][0] if span_idx < span_count else offset
-                            )
-                            split_segments.extend(
-                                _slice_run_segments(
-                                    seg_ranges,
-                                    slice_start,
-                                    offset,
-                                    leading_space=leading_space,
-                                )
-                            )
-                        yield segments_copy()
-                        segments_clear()
-                        pos = end_pos
-
-                        cut = next(iter_cuts, -1)
-                        if cut == -1:
-                            if split_segments:
-                                yield segments_copy()
-                            return
-
-                        break
-
-                    target = cut - pos
-                    if target <= 0:
-                        if leading_space is not None:
-                            ref_seg = leading_space[1]
-                        else:
-                            ref_seg = _segment_at_offset(seg_ranges, spans[span_idx][0])
+                    if end_pos <= cut and span_idx == 0 and leading_space is None:
+                        split_segments.extend(item)
+                        pos, span_idx = end_pos, span_count
+                        if end_pos < cut:
+                            break
+                    elif end_pos > cut and (target := cut - pos) <= 0:
+                        ref_seg = (
+                            leading_space[1]
+                            if leading_space is not None
+                            else _segment_at_offset(seg_ranges, spans[span_idx][0])
+                        )
                         add_segment(type(ref_seg)("", ref_seg.style))
-                        yield segments_copy()
-                        segments_clear()
                         pos = cut
                     else:
-                        consumed = 0
-                        next_leading_space: tuple[Segment, Segment] | None = None
-                        trailing_source: Segment | None = None
-                        cur_leading = leading_space
-                        if cur_leading is not None:
-                            consumed = 1
-                            leading_space = None
-
-                        slice_start = (
-                            spans[span_idx][0] if span_idx < span_count else offset
+                        take_all = end_pos <= cut
+                        take_target = remaining_width if take_all else cut - pos
+                        part, span_idx, leading_space = _take_run_cells(
+                            spans,
+                            span_idx,
+                            seg_ranges,
+                            take_target,
+                            leading_space=leading_space,
+                            stop_on_exact=not take_all,
                         )
-                        slice_end = slice_start
-
-                        while span_idx < span_count:
-                            g_start, g_end, g_width = spans[span_idx]
-                            if consumed + g_width <= target:
-                                consumed += g_width
-                                slice_end = g_end
-                                span_idx += 1
-                                if consumed == target:
-                                    break
-                            else:
-                                if consumed < target:
-                                    straddle_seg = _segment_at_offset(
-                                        seg_ranges, g_start
-                                    )
-                                    trailing_source = straddle_seg
-                                    next_leading_space = (
-                                        type(straddle_seg)(" ", straddle_seg.style),
-                                        straddle_seg,
-                                    )
-                                    span_idx += 1
+                        split_segments.extend(part)
+                        if take_all:
+                            pos = end_pos
+                            if end_pos < cut:
                                 break
-
-                        split_segments.extend(
-                            _slice_run_segments(
-                                seg_ranges,
-                                slice_start,
-                                slice_end,
-                                leading_space=cur_leading,
-                                trailing_space=trailing_source,
-                            )
-                        )
-                        yield segments_copy()
-                        segments_clear()
-                        pos = cut
-                        remaining_width -= target
-                        leading_space = next_leading_space
-
-                    cut = next(iter_cuts, -1)
-                    if cut == -1:
-                        if split_segments:
-                            yield segments_copy()
+                        else:
+                            pos = cut
+                            remaining_width -= take_target
+                    yield segments_copy()
+                    segments_clear()
+                    if (cut := next(iter_cuts, -1)) == -1:
                         return
 
         yield segments_copy()
