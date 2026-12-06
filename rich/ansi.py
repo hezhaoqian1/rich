@@ -5,7 +5,7 @@ from typing import Iterable, Iterator, NamedTuple
 
 from .color import Color
 from .style import Style
-from .text import Text
+from .text import Span, Text
 
 re_ansi = re.compile(
     r"""
@@ -71,7 +71,7 @@ SGR_STYLE_MAP = {
     21: "underline2",
     22: "not dim not bold",
     23: "not italic",
-    24: "not underline",
+    24: "not underline not underline2",
     25: "not blink",
     26: "not blink2",
     27: "not reverse",
@@ -202,17 +202,32 @@ class AnsiDecoder:
         """
         from_ansi = Color.from_ansi
         from_rgb = Color.from_rgb
+        _Span = Span
         _Style = Style
         text = Text()
         append = text.append
+        spans = text.spans
         for plain_text, sgr, osc in _ansi_tokenize(line):
             if plain_text:
                 if "\r" in plain_text:
                     text = Text()
                     append = text.append
+                    spans = text.spans
                     plain_text = plain_text.rsplit("\r", 1)[-1]
                 if plain_text:
-                    append(plain_text, self.style or None)
+                    style = self.style or None
+                    if style is not None and spans:
+                        prev = spans[-1]
+                        if (
+                            prev.end == len(text)
+                            and isinstance(prev.style, _Style)
+                            and prev.style == style
+                            and prev.style._link_id == style._link_id
+                        ):
+                            append(plain_text)
+                            spans[-1] = _Span(prev.start, len(text), prev.style)
+                            continue
+                    append(plain_text, style)
             elif osc is not None:
                 if osc.startswith("8;"):
                     _params, semicolon, link = osc[2:].partition(";")

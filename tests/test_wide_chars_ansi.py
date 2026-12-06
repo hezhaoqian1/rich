@@ -535,22 +535,169 @@ def test_from_ansi_mixed_semicolon_colon_and_osc8_hyperlink() -> None:
 def test_from_ansi_ignores_private_and_intermediate_csi_m_sequences() -> None:
     modify_other_keys = Text.from_ansi("\x1b[32m\x1b[>4;2m中文\x1b[>4;0m继续\x1b[0m")
     assert modify_other_keys.plain == "中文继续"
-    assert modify_other_keys.spans == [
-        Span(0, 2, Style.parse("color(2)")),
-        Span(2, 4, Style.parse("color(2)")),
-    ]
+    assert modify_other_keys.spans == [Span(0, 4, Style.parse("color(2)"))]
 
     private_prefixes = Text.from_ansi("\x1b[31m\x1b[?4m甲\x1b[=1;2m乙\x1b[<0m丙\x1b[0m")
     assert private_prefixes.plain == "甲乙丙"
-    assert private_prefixes.spans == [
-        Span(0, 1, Style.parse("color(1)")),
-        Span(1, 2, Style.parse("color(1)")),
-        Span(2, 3, Style.parse("color(1)")),
-    ]
+    assert private_prefixes.spans == [Span(0, 3, Style.parse("color(1)"))]
 
     intermediate_bytes = Text.from_ansi("\x1b[34m\x1b[1 m中文\x1b[0!m继续\x1b[0m")
     assert intermediate_bytes.plain == "中文继续"
-    assert intermediate_bytes.spans == [
-        Span(0, 2, Style.parse("color(4)")),
-        Span(2, 4, Style.parse("color(4)")),
+    assert intermediate_bytes.spans == [Span(0, 4, Style.parse("color(4)"))]
+
+
+@pytest.mark.parametrize(
+    ("ansi_text", "expected_plain", "expected_style", "expected_rendered"),
+    [
+        (
+            "\x1b[31m1\x1b[K\ufe0f\u20e3\x1b[0m",
+            "1\ufe0f\u20e3",
+            "color(1)",
+            "\x1b[31m1\ufe0f\u20e3\x1b[0m",
+        ),
+        (
+            "\x1b[31m👨\x1b(B\u200d👩\x1b[0m",
+            "👨\u200d👩",
+            "color(1)",
+            "\x1b[31m👨\u200d👩\x1b[0m",
+        ),
+        (
+            "\x1b[31m1\x1b[31m\ufe0f\u20e3\x1b[0m",
+            "1\ufe0f\u20e3",
+            "color(1)",
+            "\x1b[31m1\ufe0f\u20e3\x1b[0m",
+        ),
+        (
+            "\x1b[32m你好\x1b[K世界\x1b(B测试\x1b[32m完成\x1b[0m",
+            "你好世界测试完成",
+            "color(2)",
+            "\x1b[32m你好世界测试完成\x1b[0m",
+        ),
+        (
+            "\x1b[32m旧文本\r新\x1b[K文本\x1b[0m",
+            "新文本",
+            "color(2)",
+            "\x1b[32m新文本\x1b[0m",
+        ),
+    ],
+)
+def test_from_ansi_coalesces_adjacent_identical_spans(
+    ansi_text: str,
+    expected_plain: str,
+    expected_style: str,
+    expected_rendered: str,
+) -> None:
+    text = Text.from_ansi(ansi_text)
+    assert text.plain == expected_plain
+    assert text.spans == [Span(0, len(expected_plain), Style.parse(expected_style))]
+
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+    )
+    console.print(text, end="")
+    rendered = buf.getvalue()
+    assert rendered == expected_rendered
+    assert rendered.count("\x1b[0m") == 1
+
+
+def test_from_ansi_does_not_merge_separated_or_distinct_styles() -> None:
+    separated = Text.from_ansi("\x1b[31m甲\x1b[0m乙\x1b[31m丙\x1b[0m")
+    assert separated.plain == "甲乙丙"
+    assert separated.spans == [
+        Span(0, 1, Style.parse("color(1)")),
+        Span(2, 3, Style.parse("color(1)")),
     ]
+
+    split_reset = Text.from_ansi("\x1b[31m1\x1b[0m\ufe0f\u20e3")
+    assert split_reset.plain == "1\ufe0f\u20e3"
+    assert split_reset.spans == [Span(0, 1, Style.parse("color(1)"))]
+
+    split_color = Text.from_ansi("\x1b[31m1\x1b[32m\ufe0f\u20e3\x1b[0m")
+    assert split_color.plain == "1\ufe0f\u20e3"
+    assert split_color.spans == [
+        Span(0, 1, Style.parse("color(1)")),
+        Span(1, 3, Style.parse("color(2)")),
+    ]
+
+
+def test_from_ansi_osc8_coalesces_single_link_and_preserves_distinct_same_url() -> None:
+    interrupted = Text.from_ansi(
+        "\x1b]8;;https://example.com\x1b\\你好\x1b[K世界\x1b]8;;\x1b\\"
+    )
+    assert interrupted.plain == "你好世界"
+    assert interrupted.spans == [Span(0, 4, Style(link="https://example.com"))]
+
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+    )
+    console.print(interrupted, end="")
+    rendered_single = buf.getvalue()
+    assert rendered_single.count(";https://example.com\x1b\\") == 1
+    assert rendered_single.count("\x1b]8;;\x1b\\") == 1
+
+    for ansi_text in (
+        "\x1b]8;;https://example.com\x1b\\文档一\x1b]8;;\x1b\\"
+        "\x1b]8;;https://example.com\x1b\\文档二\x1b]8;;\x1b\\",
+        "\x1b[31m\x1b]8;;https://example.com\x1b\\文档一\x1b]8;;\x1b\\"
+        "\x1b]8;;https://example.com\x1b\\文档二\x1b]8;;\x1b\\\x1b[0m",
+        "\x1b]8;;https://example.com\x1b\\文档一"
+        "\x1b]8;;https://example.com\x1b\\文档二\x1b]8;;\x1b\\",
+    ):
+        distinct = Text.from_ansi(ansi_text)
+        assert distinct.plain == "文档一文档二"
+        assert len(distinct.spans) == 2
+        first, second = distinct.spans
+        assert (first.start, first.end) == (0, 3)
+        assert (second.start, second.end) == (3, 6)
+        assert isinstance(first.style, Style)
+        assert isinstance(second.style, Style)
+        assert first.style.link == "https://example.com"
+        assert second.style.link == "https://example.com"
+        assert first.style._link_id != ""
+        assert second.style._link_id != ""
+        assert first.style._link_id != second.style._link_id
+
+
+@pytest.mark.parametrize(
+    ("open_seq", "expected_open_style"),
+    [
+        ("\x1b[4m", "underline"),
+        ("\x1b[21m", "underline2"),
+        ("\x1b[4:2m", "underline2"),
+    ],
+)
+def test_from_ansi_sgr_24_clears_single_and_double_underline(
+    open_seq: str, expected_open_style: str
+) -> None:
+    text = Text.from_ansi(f"{open_seq}标题\x1b[24m正文\x1b[0m")
+    assert text.plain == "标题正文"
+    assert text.spans == [
+        Span(0, 2, Style.parse(expected_open_style)),
+        Span(2, 4, Style.parse("not underline not underline2")),
+    ]
+    trailing_style = text.spans[1].style
+    assert isinstance(trailing_style, Style)
+    assert trailing_style.underline is False
+    assert trailing_style.underline2 is False
+
+
+@pytest.mark.parametrize("open_seq", ["\x1b[1;31;21m", "\x1b[1;31;4:2m"])
+def test_from_ansi_sgr_24_preserves_other_active_attributes(open_seq: str) -> None:
+    text = Text.from_ansi(f"{open_seq}标题\x1b[24m正文\x1b[0m")
+    assert text.plain == "标题正文"
+    assert len(text.spans) == 2
+    assert text.spans[0] == Span(0, 2, Style.parse("bold underline2 color(1)"))
+    trailing_style = text.spans[1].style
+    assert isinstance(trailing_style, Style)
+    assert trailing_style.bold is True
+    assert trailing_style.color == Color.parse("color(1)")
+    assert trailing_style.underline is False
+    assert trailing_style.underline2 is False
