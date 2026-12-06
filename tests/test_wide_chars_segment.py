@@ -3306,3 +3306,163 @@ def test_segment_remove_color_preserves_osc8_link_id_without_mutating_styles() -
     first = next(lazy_iter)
     assert consumed == 1
     assert first.style is not None and first.style._link_id == style1._link_id
+
+
+def test_simplify_preserves_distinct_same_url_osc8_links() -> None:
+    """Segment.simplify keeps distinct adjacent same-URL OSC-8 hyperlinks separate."""
+    cases: tuple[tuple[str, str, bool | None, str | None], ...] = (
+        ("上一页", "下一页", None, None),
+        ("上一页", "下一页", True, "cyan"),
+        ("prev", "next", None, None),
+    )
+    for first_text, second_text, bold, color in cases:
+        style1 = Style(link="https://a.com", bold=bold, color=color)
+        style2 = Style(link="https://a.com", bold=bold, color=color)
+        assert style1 == style2
+        assert style1._link_id != style2._link_id
+
+        simplified = list(
+            Segment.simplify(
+                [Segment(first_text, style1), Segment(second_text, style2)]
+            )
+        )
+        assert len(simplified) == 2
+        assert [seg.text for seg in simplified] == [first_text, second_text]
+        assert simplified[0].style is not None and simplified[1].style is not None
+        assert simplified[0].style._link_id == style1._link_id
+        assert simplified[1].style._link_id == style2._link_id
+        assert simplified[0].style._link_id != simplified[1].style._link_id
+
+    # Adjacent runs sharing a _link_id still coalesce within each link without crossing links
+    link1 = Style(link="https://a.com")
+    link2 = Style(link="https://a.com")
+    assert link1._link_id != link2._link_id
+    grouped = list(
+        Segment.simplify(
+            [
+                Segment("上一", link1),
+                Segment("页", link1),
+                Segment("下一", link2),
+                Segment("页", link2),
+            ]
+        )
+    )
+    assert [seg.text for seg in grouped] == ["上一页", "下一页"]
+    assert grouped[0].style is not None and grouped[1].style is not None
+    assert grouped[0].style._link_id == link1._link_id
+    assert grouped[1].style._link_id == link2._link_id
+
+
+def test_simplify_merges_shared_link_id_unlinked_null_none_and_keeps_controls() -> None:
+    """Segment.simplify still merges equal styles with matching _link_id and leaves controls separate."""
+    shared = Style(color="blue", link="https://a.com")
+    left, right = Segment("上一页", shared).split_cells(4)
+    assert left.text == "上一" and right.text == "页"
+    merged_same_instance = list(Segment.simplify([left, right]))
+    assert len(merged_same_instance) == 1
+    assert merged_same_instance[0].text == "上一页"
+    assert merged_same_instance[0].style is not None
+    assert merged_same_instance[0].style._link_id == shared._link_id
+
+    # Distinct Style instances with equal attributes and the exact same _link_id still merge
+    cloned = shared.copy()
+    cloned._link_id = shared._link_id
+    assert cloned is not shared and cloned == shared
+    merged_same_id = list(
+        Segment.simplify([Segment("prev", shared), Segment("ious", cloned)])
+    )
+    assert len(merged_same_id) == 1
+    assert merged_same_id[0].text == "previous"
+    assert merged_same_id[0].style is not None
+    assert merged_same_id[0].style._link_id == shared._link_id
+
+    # Unlinked equal styles (distinct instances), None styles, and Style.null() / Style()
+    unlinked1 = Style(color="red", bold=True)
+    unlinked2 = Style(color="red", bold=True)
+    assert unlinked1 is not unlinked2 and unlinked1 == unlinked2
+    assert list(
+        Segment.simplify([Segment("中文", unlinked1), Segment("文本", unlinked2)])
+    ) == [Segment("中文文本", unlinked1)]
+    assert list(Segment.simplify([Segment("你"), Segment("好")])) == [Segment("你好")]
+    assert list(
+        Segment.simplify(
+            [
+                Segment("a", Style.null()),
+                Segment("b", Style.null()),
+                Segment("c", Style()),
+            ]
+        )
+    ) == [Segment("abc", Style.null())]
+    assert list(Segment.simplify([Segment("a", None), Segment("b", Style.null())])) == [
+        Segment("a", None),
+        Segment("b", Style.null()),
+    ]
+
+    # Control segments (non-empty and empty-sequence) remain unmerged barriers
+    controls: tuple[Sequence[ControlCode], ...] = ([(ControlType.HOME,)], [], ())
+    for ctrl in controls:
+        ctrl_seg = Segment("", shared, ctrl)
+        result = list(
+            Segment.simplify([Segment("上一", shared), ctrl_seg, Segment("页", shared)])
+        )
+        assert result == [Segment("上一", shared), ctrl_seg, Segment("页", shared)]
+        assert result[1] is ctrl_seg
+
+
+def test_export_html_and_jupyter_preserve_adjacent_same_url_links() -> None:
+    """Console.export_html and Jupyter segment rendering emit two <a> tags for distinct same-URL links."""
+    markup = "[link=https://a.com]上一页[/link][link=https://a.com]下一页[/link]"
+    console = Console(
+        file=io.StringIO(),
+        record=True,
+        width=80,
+        force_terminal=True,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+    )
+    console.print(markup)
+
+    html = console.export_html(clear=False)
+    assert (
+        '<a class="r1" href="https://a.com">上一页</a>'
+        '<a class="r1" href="https://a.com">下一页</a>'
+    ) in html
+    assert "上一页下一页" not in html
+
+    html_inline = console.export_html(inline_styles=True)
+    assert (
+        '<a href="https://a.com">上一页</a><a href="https://a.com">下一页</a>'
+        in html_inline
+    )
+    assert "上一页下一页" not in html_inline
+
+    # Single link split across two adjacent recorded segments still merges into one <a> tag
+    single_link = Style(link="https://a.com")
+    console_single = Console(
+        file=io.StringIO(),
+        record=True,
+        width=80,
+        force_terminal=True,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+    )
+    console_single.print(
+        Segments([Segment("上一", single_link), Segment("页", single_link)])
+    )
+    assert (
+        '<a class="r1" href="https://a.com">上一页</a>' in console_single.export_html()
+    )
+
+    # Jupyter HTML rendering delegates to Segment.simplify and also keeps links distinct
+    j_style1 = Style(link="https://a.com")
+    j_style2 = Style(link="https://a.com")
+    jupyter_html = _render_segments(
+        [Segment("上一页", j_style1), Segment("下一页", j_style2)]
+    )
+    assert (
+        '<a href="https://a.com" target="_blank">上一页</a>'
+        '<a href="https://a.com" target="_blank">下一页</a>'
+    ) in jupyter_html
+    assert "上一页下一页" not in jupyter_html

@@ -807,14 +807,17 @@ class Segment(NamedTuple):
             return
         _Segment = Segment
         for segment in iter_segments:
+            last_style, style = last_segment.style, segment.style
             if (
-                last_segment.style == segment.style
+                last_style == style
                 and last_segment.control is None
                 and segment.control is None
-            ):
-                last_segment = _Segment(
-                    last_segment.text + segment.text, last_segment.style
+                and (
+                    not (isinstance(last_style, Style) and isinstance(style, Style))
+                    or last_style._link_id == style._link_id
                 )
+            ):
+                last_segment = _Segment(last_segment.text + segment.text, last_style)
             else:
                 yield last_segment
                 last_segment = segment
