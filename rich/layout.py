@@ -59,8 +59,12 @@ class _Placeholder:
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
-        width = options.max_width
-        height = options.height or options.size.height
+        width = max(0, options.max_width)
+        height = (
+            options.size.height if options.height is None else max(0, options.height)
+        )
+        if width <= 0 or height <= 0:
+            return
         layout = self.layout
         title = (
             f"{layout.name!r} ({width} x {height})"
@@ -162,7 +166,9 @@ class Layout:
         ratio: int = 1,
         visible: bool = True,
     ) -> None:
-        self._renderable = renderable or _Placeholder(self)
+        self._renderable: RenderableType = (
+            _Placeholder(self) if renderable is None else renderable
+        )
         self.size = size
         self.minimum_size = minimum_size
         self.ratio = ratio
@@ -389,8 +395,10 @@ class Layout:
         Returns:
             RenderMap: A dict that maps Layout on to a tuple of Region, lines
         """
-        render_width = options.max_width
-        render_height = options.height or console.height
+        render_width = max(0, options.max_width)
+        render_height = (
+            console.height if options.height is None else max(0, options.height)
+        )
         clipped_map = self._make_clipped_region_map(render_width, render_height)
         render_map: dict["Layout", "LayoutRender"] = {}
         render_lines = console.render_lines
@@ -434,10 +442,14 @@ class Layout:
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
         with self._lock:
-            width = options.max_width or console.width
-            height = options.height or console.height
+            width = max(0, options.max_width)
+            height = (
+                console.height if options.height is None else max(0, options.height)
+            )
             render_map = self.render(console, options.update_dimensions(width, height))
             self._render_map = render_map
+            if width <= 0 or height <= 0:
+                return
             layout_lines: list[list[Segment]] = [[] for _ in range(height)]
             row_widths = [0] * height
             _islice = islice

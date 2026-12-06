@@ -5,11 +5,12 @@ from __future__ import annotations
 import io
 import random
 from collections.abc import Iterable, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 
 from rich import box
+from rich._ratio import ratio_resolve
 from rich.align import Align, AlignMethod, VerticalAlignMethod
 from rich.cells import cell_len
 from rich.columns import Columns
@@ -20,7 +21,7 @@ from rich.console import (
     OverflowMethod,
     RenderableType,
 )
-from rich.layout import Layout, LayoutRender, RenderMap, Splitter
+from rich.layout import Layout, LayoutRender, RenderMap, Splitter, _Placeholder
 from rich.measure import Measurement
 from rich.padding import Padding, PaddingDimensions
 from rich.panel import Panel
@@ -1500,3 +1501,269 @@ def test_layout_top_level_overflow_soft_wrap_crop_false_and_edge_clipping() -> N
             sum(seg.cell_length for seg in line) == 10
             for line in layout.map[layout["right"]].render
         )
+
+
+class _RatioEdge(NamedTuple):
+    size: int | None = None
+    ratio: int = 1
+    minimum_size: int = 1
+
+
+def test_ratio_resolve_falsy_zero_size_minimum_and_ratio() -> None:
+    """ratio_resolve and Layout splitters preserve size=0, minimum_size=0, and ratio=0."""
+    # 1. size=0 stays fixed at 0 instead of turning into flexible None
+    assert ratio_resolve(6, [_RatioEdge(size=0), _RatioEdge(ratio=1)]) == [0, 6]
+    assert ratio_resolve(6, [_RatioEdge(size=-2), _RatioEdge(ratio=1)]) == [0, 6]
+
+    console = _make_console(20)
+    col_layout = Layout(name="root")
+    col_layout.split_column(
+        Layout("标题栏", name="header", size=0),
+        Layout("主体内容", name="body"),
+    )
+    col_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(col_layout, console.options.update_dimensions(20, 6))
+        )
+    ]
+    assert len(col_lines) == 6
+    assert [cell_len(line) for line in col_lines] == [20] * 6
+    assert col_layout.map[col_layout["header"]].region == Region(0, 0, 20, 0)
+    assert col_layout.map[col_layout["header"]].render == []
+    assert col_layout.map[col_layout["body"]].region == Region(0, 0, 20, 6)
+    assert col_lines[0] == "主体内容" + " " * 12
+    assert "标题栏" not in "\n".join(col_lines)
+
+    row_layout = Layout(name="row_root")
+    row_layout.split_row(
+        Layout("侧栏", name="side", size=0),
+        Layout("主体内容", name="body"),
+    )
+    row_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(row_layout, console.options.update_dimensions(20, 3))
+        )
+    ]
+    assert len(row_lines) == 3
+    assert [cell_len(line) for line in row_lines] == [20] * 3
+    assert row_layout.map[row_layout["side"]].region == Region(0, 0, 0, 3)
+    assert row_layout.map[row_layout["body"]].region == Region(0, 0, 20, 3)
+    assert row_lines[0] == "主体内容" + " " * 12
+    assert "侧栏" not in "\n".join(row_lines)
+
+    # 2. minimum_size=0 does not inject a 1-row ghost pane or clip the footer
+    assert ratio_resolve(
+        15,
+        [
+            _RatioEdge(size=10),
+            _RatioEdge(ratio=1, minimum_size=0),
+            _RatioEdge(size=5),
+        ],
+    ) == [10, 0, 5]
+    assert ratio_resolve(
+        10, [_RatioEdge(size=10), _RatioEdge(ratio=1, minimum_size=-3)]
+    ) == [10, 0]
+
+    footer_console = _make_console(24)
+    stacked = Layout(name="stacked")
+    stacked.split_column(
+        Layout("顶部区域", name="header", size=10),
+        Layout("可折叠区", name="middle", ratio=1, minimum_size=0),
+        Layout(Panel("底部状态", title="页脚"), name="footer", size=5),
+    )
+    stacked_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            footer_console.render(
+                stacked, footer_console.options.update_dimensions(24, 15)
+            )
+        )
+    ]
+    assert len(stacked_lines) == 15
+    assert [cell_len(line) for line in stacked_lines] == [24] * 15
+    assert stacked.map[stacked["middle"]].region == Region(0, 10, 24, 0)
+    assert stacked.map[stacked["middle"]].render == []
+    assert stacked.map[stacked["footer"]].region == Region(0, 10, 24, 5)
+    assert stacked_lines[10].startswith("╭")
+    assert "页脚" in stacked_lines[10]
+    assert stacked_lines[14].startswith("╰")
+    assert "可折叠区" not in "\n".join(stacked_lines)
+
+    # 3. ratio=0 is order-independent and all-ratio=0 resolves to minimum sizes
+    assert ratio_resolve(
+        18,
+        [_RatioEdge(ratio=1, minimum_size=10), _RatioEdge(ratio=0, minimum_size=1)],
+    ) == [17, 1]
+    assert ratio_resolve(
+        18,
+        [_RatioEdge(ratio=0, minimum_size=1), _RatioEdge(ratio=1, minimum_size=10)],
+    ) == [1, 17]
+    assert ratio_resolve(
+        18,
+        [_RatioEdge(ratio=1, minimum_size=10), _RatioEdge(ratio=0, minimum_size=0)],
+    ) == [18, 0]
+    assert ratio_resolve(
+        18,
+        [_RatioEdge(ratio=0, minimum_size=0), _RatioEdge(ratio=1, minimum_size=10)],
+    ) == [0, 18]
+    assert ratio_resolve(
+        18,
+        [_RatioEdge(ratio=1, minimum_size=10), _RatioEdge(ratio=-2, minimum_size=1)],
+    ) == [17, 1]
+    assert ratio_resolve(
+        18,
+        [
+            _RatioEdge(ratio=0, minimum_size=3),
+            _RatioEdge(ratio=0, minimum_size=0),
+            _RatioEdge(size=4),
+        ],
+    ) == [3, 0, 4]
+    assert ratio_resolve(18, [_RatioEdge(ratio=0), _RatioEdge(ratio=0)]) == [1, 1]
+
+    ratio_console = _make_console(18)
+    fwd = Layout(name="fwd")
+    fwd.split_row(
+        Layout("主栏中文", name="main", ratio=1, minimum_size=10),
+        Layout("A", name="side", ratio=0, minimum_size=1),
+    )
+    fwd_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            ratio_console.render(fwd, ratio_console.options.update_dimensions(18, 3))
+        )
+    ]
+    assert [cell_len(line) for line in fwd_lines] == [18, 18, 18]
+    assert fwd.map[fwd["main"]].region == Region(0, 0, 17, 3)
+    assert fwd.map[fwd["side"]].region == Region(17, 0, 1, 3)
+
+    rev = Layout(name="rev")
+    rev.split_row(
+        Layout("A", name="side", ratio=0, minimum_size=1),
+        Layout("主栏中文", name="main", ratio=1, minimum_size=10),
+    )
+    rev_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            ratio_console.render(rev, ratio_console.options.update_dimensions(18, 3))
+        )
+    ]
+    assert [cell_len(line) for line in rev_lines] == [18, 18, 18]
+    assert rev.map[rev["side"]].region == Region(0, 0, 1, 3)
+    assert rev.map[rev["main"]].region == Region(1, 0, 17, 3)
+
+    all_zero = Layout(name="all_zero")
+    all_zero.split_row(
+        Layout("甲", name="a", ratio=0, minimum_size=4),
+        Layout("乙", name="b", ratio=0, minimum_size=0),
+    )
+    all_zero_map = all_zero.render(
+        ratio_console, ratio_console.options.update_dimensions(18, 3)
+    )
+    assert all_zero_map[all_zero["a"]].region == Region(0, 0, 4, 3)
+    assert all_zero_map[all_zero["b"]].region == Region(4, 0, 0, 3)
+
+
+def test_layout_zero_height_and_zero_max_width() -> None:
+    """Layout and _Placeholder respect explicit height=0 and max_width=0 without fallback."""
+    console = _make_console(20)
+    leaf = Layout("你好世界", name="leaf")
+
+    console.print(leaf, height=0)
+    assert console.export_text(styles=False) == ""
+    assert leaf.map[leaf].region == Region(0, 0, 20, 0)
+    assert leaf.map[leaf].render == []
+
+    rendered_zero_h = leaf.render(console, console.options.update_height(0))
+    assert rendered_zero_h[leaf].region == Region(0, 0, 20, 0)
+    assert rendered_zero_h[leaf].render == []
+
+    rendered_neg_h = leaf.render(console, console.options.update_height(-2))
+    assert rendered_neg_h[leaf].region == Region(0, 0, 20, 0)
+    assert rendered_neg_h[leaf].render == []
+
+    placeholder_layout = Layout(name="主区")
+    placeholder = _Placeholder(placeholder_layout)
+    assert (
+        list(placeholder.__rich_console__(console, console.options.update_height(0)))
+        == []
+    )
+    assert (
+        list(placeholder.__rich_console__(console, console.options.update_width(0)))
+        == []
+    )
+    ph_console = _make_console(20)
+    ph_console.print(placeholder_layout, height=0)
+    assert ph_console.export_text(styles=False) == ""
+
+    # Direct __rich_console__ and render with max_width=0 must not fall back to console.width
+    assert list(leaf.__rich_console__(console, console.options.update_width(0))) == []
+    assert leaf.map[leaf].region == Region(0, 0, 0, 25)
+    assert leaf.map[leaf].render == []
+
+    rendered_zero_w = leaf.render(console, console.options.update_width(0))
+    assert rendered_zero_w[leaf].region == Region(0, 0, 0, 25)
+    assert rendered_zero_w[leaf].render == []
+
+    w_console = _make_console(20)
+    w_console.print(leaf, width=0)
+    assert w_console.export_text(styles=False) == ""
+
+
+def test_layout_empty_renderable_renders_blank_pane_not_placeholder() -> None:
+    """Layout('') and Layout(Text('')) render blank panes while Layout()/None keep _Placeholder."""
+    console = _make_console(20)
+    options = console.options.update_dimensions(20, 3)
+
+    empty_str = Layout("")
+    assert not isinstance(empty_str.renderable, _Placeholder)
+    empty_str_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(console.render(empty_str, options))
+    ]
+    assert empty_str_lines == [" " * 20] * 3
+
+    updated_empty = Layout()
+    updated_empty.update("")
+    updated_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(console.render(updated_empty, options))
+    ]
+    assert empty_str_lines == updated_lines
+
+    empty_text = Layout(Text(""))
+    assert not isinstance(empty_text.renderable, _Placeholder)
+    empty_text_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(console.render(empty_text, options))
+    ]
+    assert empty_text_lines == [" " * 20] * 3
+
+    split_layout = Layout(name="split")
+    split_layout.split_row("左栏内容", "")
+    assert not isinstance(split_layout.children[1].renderable, _Placeholder)
+    split_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(console.render(split_layout, options))
+    ]
+    assert split_lines == ["左栏内容" + " " * 12, " " * 20, " " * 20]
+    assert [cell_len(line) for line in split_lines] == [20, 20, 20]
+
+    split_layout.add_split("")
+    assert not isinstance(split_layout.children[2].renderable, _Placeholder)
+
+    # Default None renderable still renders _Placeholder
+    default_layout = Layout()
+    assert isinstance(default_layout.renderable, _Placeholder)
+    named_layout = Layout(name="主区")
+    assert isinstance(named_layout.renderable, _Placeholder)
+    ph_lines = [
+        "".join(seg.text for seg in line)
+        for line in Segment.split_lines(
+            console.render(named_layout, console.options.update_dimensions(24, 5))
+        )
+    ]
+    assert ph_lines[0].startswith("╭")
+    assert "'主区'" in ph_lines[0]
+    assert "Layout(" in "\n".join(ph_lines)

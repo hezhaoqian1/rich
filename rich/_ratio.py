@@ -28,7 +28,7 @@ def ratio_resolve(total: int, edges: Sequence[Edge]) -> list[int]:
         list[int]: Number of characters for each edge.
     """
     # Size of edge or None for yet to be determined
-    sizes = [(edge.size or None) for edge in edges]
+    sizes = [None if edge.size is None else max(0, edge.size) for edge in edges]
 
     _Fraction = Fraction
 
@@ -45,18 +45,23 @@ def ratio_resolve(total: int, edges: Sequence[Edge]) -> list[int]:
         if remaining <= 0:
             # No room for flexible edges
             return [
-                ((edge.minimum_size or 1) if size is None else size)
+                (max(0, edge.minimum_size) if size is None else size)
                 for size, edge in zip(sizes, edges)
             ]
         # Calculate number of characters in a ratio portion
-        portion = _Fraction(
-            remaining, sum((edge.ratio or 1) for _, edge in flexible_edges)
-        )
+        total_ratio = sum(max(0, edge.ratio) for _, edge in flexible_edges)
+        if total_ratio <= 0:
+            return [
+                (max(0, edge.minimum_size) if size is None else size)
+                for size, edge in zip(sizes, edges)
+            ]
+        portion = _Fraction(remaining, total_ratio)
 
         # If any edges will be less than their minimum, replace size with the minimum
         for index, edge in flexible_edges:
-            if portion * edge.ratio <= edge.minimum_size:
-                sizes[index] = edge.minimum_size
+            minimum_size = max(0, edge.minimum_size)
+            if portion * max(0, edge.ratio) <= minimum_size:
+                sizes[index] = minimum_size
                 # New fixed size will invalidate calculations, so we need to repeat the process
                 break
         else:
