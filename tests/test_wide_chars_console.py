@@ -3673,3 +3673,323 @@ def test_use_theme_nested_inherit_false_inside_inherit_true_restores_stack() -> 
         console.get_style("inner_style")
     assert console.get_style("base_style") == Style.parse("cyan")
     assert console.get_style("logging.level.info") == Style(color="blue")
+
+
+_SVG_CLASSED_TEXT_RE = re.compile(
+    r'<text class="([^"]+)" x="([0-9.]+)" y="([0-9.]+)" textLength="([0-9.]+)"[^>]*>(.*?)</text>',
+    re.DOTALL,
+)
+_SVG_FILLED_RECT_RE = re.compile(
+    r'<rect fill="([^"]+)" x="([0-9.]+)" y="([0-9.]+)" width="([0-9.]+)" height="([0-9.]+)"'
+)
+_SVG_CLASS_RULE_RE = re.compile(r"\.([A-Za-z0-9_-]+) \{ ([^}]+) \}")
+
+_SPLIT_GRAPHEME_CASES: tuple[tuple[str, str, str, str, int], ...] = (
+    ("zwj", "👨", "\u200d👩", "👨‍👩", 2),
+    ("vs16", "☁", "\ufe0f", "☁\ufe0f", 2),
+    ("skin_tone", "✌", "\U0001f3fb", "✌\U0001f3fb", 2),
+    ("ri_flag", "🇨", "🇳", "🇨🇳", 2),
+    ("combining", "e", "\u0301", "e\u0301", 1),
+)
+
+
+def _svg_classed_texts(svg: str) -> list[tuple[str, float, float, str]]:
+    return [
+        (m.group(1), float(m.group(2)), float(m.group(4)), m.group(5))
+        for m in _SVG_CLASSED_TEXT_RE.finditer(svg)
+    ]
+
+
+def _svg_filled_rects(svg: str) -> list[tuple[str, float, float]]:
+    return [
+        (m.group(1), float(m.group(2)), float(m.group(4)))
+        for m in _SVG_FILLED_RECT_RE.finditer(svg)
+    ]
+
+
+def _assert_svg_rects(svg: str, expected: list[tuple[str, float, float]]) -> None:
+    rects = _svg_filled_rects(svg)
+    assert len(rects) == len(expected)
+    for (fill, x, w), (exp_fill, exp_x, exp_w) in zip(rects, expected):
+        assert fill == exp_fill
+        assert x == pytest.approx(exp_x)
+        assert w == pytest.approx(exp_w)
+
+
+def _assert_svg_xy(
+    actual: list[tuple[float, float]], expected: list[tuple[float, float]]
+) -> None:
+    assert len(actual) == len(expected)
+    for (x, tl), (exp_x, exp_tl) in zip(actual, expected):
+        assert x == pytest.approx(exp_x)
+        assert tl == pytest.approx(exp_tl)
+
+
+@pytest.mark.parametrize(
+    "case_name,part1,part2,expected_glyph,expected_cells",
+    _SPLIT_GRAPHEME_CASES,
+)
+def test_export_svg_cross_segment_grapheme_coalescing_and_rect_width(
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    part1: str,
+    part2: str,
+    expected_glyph: str,
+    expected_cells: int,
+) -> None:
+    """export_svg coalesces cross-segment graphemes onto base style with exact rect/text/x widths."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    char_width = 12.2
+    red_on_green = Style(color="red", bgcolor="green")
+    blue_on_yellow = Style(color="blue", bgcolor="yellow")
+    line_segments = [
+        Segment(part1, red_on_green),
+        Segment(part2, blue_on_yellow),
+        Segment("X", Style(color="white")),
+        Segment("\n"),
+    ]
+    assert Segment.get_line_length(line_segments[:2]) == expected_cells
+
+    console = _make_record_console(width=10)
+    console._record_buffer.extend(line_segments)
+    svg = console.export_svg(unique_id=f"split-{case_name}")
+
+    texts = _svg_classed_texts(svg)
+    css_rules = {m.group(1): m.group(2) for m in _SVG_CLASS_RULE_RE.finditer(svg)}
+
+    glyph_hits = [
+        (cls, x, tl) for cls, x, tl, content in texts if content == expected_glyph
+    ]
+    assert len(glyph_hits) == 1
+    glyph_cls, glyph_x, glyph_tl = glyph_hits[0]
+    assert glyph_x == pytest.approx(0.0)
+    assert glyph_tl == pytest.approx(expected_cells * char_width)
+    # Coalesced grapheme keeps base (red) foreground and never emits a detached second fragment.
+    assert "fill: #cc555a" in css_rules[glyph_cls]
+    assert not any(content == part2 for _cls, _x, _tl, content in texts)
+
+    # Background <rect> covers the full coalesced grapheme with green fill and no stray yellow rect.
+    _assert_svg_rects(svg, [("#98a84b", 0.0, expected_cells * char_width)])
+
+    # Subsequent segment and trailing newline land at exact cell-aligned x coordinates.
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, content in texts if content == "X"],
+        [(expected_cells * char_width, char_width)],
+    )
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, content in texts if content == "\n"],
+        [(10 * char_width, char_width)],
+    )
+
+
+def test_export_svg_cross_segment_mixed_prefix_suffix_swallowed_middle_and_full_width_newline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """export_svg preserves prefix/suffix styles, skips swallowed middle segments, and keeps newline separate."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    char_width = 12.2
+    red_on_green = Style(color="red", bgcolor="green")
+    blue_on_yellow = Style(color="blue", bgcolor="yellow")
+    magenta_on_cyan = Style(color="magenta", bgcolor="cyan")
+
+    # 1. Mixed prefix/suffix: "hello👨" (red/green) + "\u200d👩world" (blue/yellow) + "!"
+    con_mix = _make_record_console(width=16)
+    con_mix._record_buffer.extend(
+        [
+            Segment("hello👨", red_on_green),
+            Segment("\u200d👩world", blue_on_yellow),
+            Segment("!"),
+            Segment("\n"),
+        ]
+    )
+    svg_mix = con_mix.export_svg(unique_id="split-mix")
+    mix_texts = _svg_classed_texts(svg_mix)
+    mix_rules = {m.group(1): m.group(2) for m in _SVG_CLASS_RULE_RE.finditer(svg_mix)}
+
+    by_content = {content: (cls, x, tl) for cls, x, tl, content in mix_texts}
+    assert set(by_content) == {"hello👨‍👩", "world", "!", "\n"}
+    hello_cls, hello_x, hello_tl = by_content["hello👨‍👩"]
+    world_cls, world_x, world_tl = by_content["world"]
+    bang_cls, bang_x, bang_tl = by_content["!"]
+    _nl_cls, nl_x, nl_tl = by_content["\n"]
+
+    assert hello_x == pytest.approx(0.0)
+    assert hello_tl == pytest.approx(7 * char_width)
+    assert world_x == pytest.approx(7 * char_width)
+    assert world_tl == pytest.approx(5 * char_width)
+    assert bang_x == pytest.approx(12 * char_width)
+    assert bang_tl == pytest.approx(char_width)
+    assert nl_x == pytest.approx(16 * char_width)
+    assert nl_tl == pytest.approx(char_width)
+    assert hello_cls != world_cls
+    assert "fill: #cc555a" in mix_rules[hello_cls]
+    assert "fill: #608ab1" in mix_rules[world_cls]
+    assert bang_cls != hello_cls
+    _assert_svg_rects(
+        svg_mix,
+        [
+            ("#98a84b", 0.0, 7 * char_width),
+            ("#d0b344", 7 * char_width, 5 * char_width),
+        ],
+    )
+
+    # 2. 3-segment split with completely swallowed middle ZWJ segment
+    con_mid = _make_record_console(width=10)
+    con_mid._record_buffer.extend(
+        [
+            Segment("👨", red_on_green),
+            Segment("\u200d", magenta_on_cyan),
+            Segment("👩tail", blue_on_yellow),
+            Segment("\n"),
+        ]
+    )
+    svg_mid = con_mid.export_svg(unique_id="split-mid")
+    mid_texts = _svg_classed_texts(svg_mid)
+    assert [content for _cls, _x, _tl, content in mid_texts] == ["👨‍👩", "tail", "\n"]
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, _content in mid_texts],
+        [
+            (0.0, 2 * char_width),
+            (2 * char_width, 4 * char_width),
+            (10 * char_width, char_width),
+        ],
+    )
+    _assert_svg_rects(
+        svg_mid,
+        [
+            ("#98a84b", 0.0, 2 * char_width),
+            ("#d0b344", 2 * char_width, 4 * char_width),
+        ],
+    )
+
+    # 3. Full-width line with no trailing padding spaces must keep "\n" as a separate <text>
+    con_full = _make_record_console(width=5)
+    con_full.print("hello")
+    svg_full = con_full.export_svg(unique_id="full-width-nl")
+    full_texts = _svg_classed_texts(svg_full)
+    assert [content for _cls, _x, _tl, content in full_texts] == ["hello", "\n"]
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, _content in full_texts],
+        [(0.0, 5 * char_width), (5 * char_width, char_width)],
+    )
+
+    # 4. Dangling ZWJ followed by styled space keeps space separate with its own background rect
+    con_zwj_space = _make_record_console(width=6)
+    con_zwj_space._record_buffer.extend(
+        [
+            Segment("a\u200d", red_on_green),
+            Segment(" ", blue_on_yellow),
+            Segment("b"),
+            Segment("\n"),
+        ]
+    )
+    svg_zwj_space = con_zwj_space.export_svg(unique_id="zwj-space")
+    zs_texts = _svg_classed_texts(svg_zwj_space)
+    assert [content for _cls, _x, _tl, content in zs_texts] == ["a\u200d", "b", "\n"]
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, _content in zs_texts],
+        [
+            (0.0, char_width),
+            (2 * char_width, char_width),
+            (6 * char_width, char_width),
+        ],
+    )
+    _assert_svg_rects(
+        svg_zwj_space,
+        [
+            ("#98a84b", 0.0, char_width),
+            ("#d0b344", char_width, char_width),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "case_name,part1,part2,expected_glyph,expected_cells",
+    _SPLIT_GRAPHEME_CASES,
+)
+def test_export_svg_panel_right_border_alignment_with_split_graphemes(
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    part1: str,
+    part2: str,
+    expected_glyph: str,
+    expected_cells: int,
+) -> None:
+    """Panel containing split-style graphemes aligns its right border and background rect in SVG."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    char_width = 12.2
+    panel_width = 14
+
+    text = Text(part1 + part2)
+    text.stylize("red on green", 0, len(part1))
+    text.stylize("blue on yellow", len(part1), len(part1) + len(part2))
+
+    console = _make_record_console(width=panel_width)
+    console.print(Panel(text, width=panel_width))
+    svg = console.export_svg(unique_id=f"panel-{case_name}")
+
+    texts = _svg_classed_texts(svg)
+
+    # Top and bottom borders span full panel_width
+    _assert_svg_xy(
+        [
+            (x, tl)
+            for _cls, x, tl, content in texts
+            if content.startswith("╭") and content.endswith("╮")
+        ],
+        [(0.0, panel_width * char_width)],
+    )
+
+    # Body left and right borders ("│") sit at x = 0 and x = (panel_width - 1) * char_width
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, content in texts if content == "│"],
+        [(0.0, char_width), ((panel_width - 1) * char_width, char_width)],
+    )
+
+    # Coalesced body glyph sits at x = 2 cells with exact width and matching green background rect
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, content in texts if content == expected_glyph],
+        [(2 * char_width, expected_cells * char_width)],
+    )
+    _assert_svg_rects(
+        svg,
+        [("#98a84b", 2 * char_width, expected_cells * char_width)],
+    )
+
+    # Every line's trailing newline lands at exact panel_width * char_width
+    nl_xs = [x for _cls, x, _tl, content in texts if content == "\n"]
+    assert nl_xs == [pytest.approx(panel_width * char_width)] * 3
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_export_svg_cross_segment_graphemes_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    unicode_version: str,
+) -> None:
+    """export_svg x coordinates match Segment.get_line_length for split graphemes across all 21 Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    char_width = 12.2
+    width = 12
+    red = Style(color="red", bgcolor="green")
+    blue = Style(color="blue", bgcolor="yellow")
+
+    for case_name, part1, part2, _expected_glyph, _v17_cells in _SPLIT_GRAPHEME_CASES:
+        pair = [Segment(part1, red), Segment(part2, blue)]
+        expected_cells = Segment.get_line_length(pair)
+        assert expected_cells == cell_len(
+            part1 + part2, unicode_version=unicode_version
+        )
+
+        console = _make_record_console(width=width)
+        console._record_buffer.extend([*pair, Segment("|"), Segment("\n")])
+        svg = console.export_svg(unique_id=f"u-{unicode_version}-{case_name}")
+
+        texts = _svg_classed_texts(svg)
+        rects = _svg_filled_rects(svg)
+
+        sentinel_xs = [x for _cls, x, _tl, content in texts if content == "|"]
+        assert sentinel_xs == [pytest.approx(expected_cells * char_width)]
+        nl_xs = [x for _cls, x, _tl, content in texts if content == "\n"]
+        assert nl_xs == [pytest.approx(width * char_width)]
+        total_rect_w = sum(w for _fill, _x, w in rects)
+        assert total_rect_w == pytest.approx(expected_cells * char_width)

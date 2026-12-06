@@ -37,7 +37,7 @@ from ._pick import pick_bool
 from ._unicode_data import _resolve_version as _resolve_unicode_version
 from ._wrap import divide_line
 from .align import Align, AlignMethod
-from .cells import cell_len, get_character_cell_size, set_cell_size
+from .cells import cell_len, get_character_cell_size, set_cell_size, split_graphemes
 from .color import ColorSystem, blend_rgb
 from .control import Control
 from .emoji import EmojiVariant
@@ -48,7 +48,7 @@ from .pager import Pager, SystemPager
 from .protocol import rich_cast
 from .region import Region
 from .screen import Screen
-from .segment import Segment
+from .segment import Segment, _iter_segment_runs
 from .style import Style, StyleType
 from .styled import Styled
 from .terminal_theme import DEFAULT_TERMINAL_THEME, SVG_EXPORT_THEME, TerminalTheme
@@ -2876,8 +2876,6 @@ class Console:
         import zlib
         from html import escape
 
-        from rich.cells import cell_len
-
         assert (
             self.record
         ), "To export console contents set record=True in the constructor or instance"
@@ -2987,9 +2985,12 @@ class Console:
                 )
             )
         y = 0
+        unicode_version = _resolve_unicode_version("auto")
         for y, line in enumerate(Segment.split_and_crop_lines(segments, length=width)):
             x = 0
-            for text, style, _control in line:
+            for text, style, text_length in _iter_svg_line_segments(
+                line, unicode_version
+            ):
                 style = style or Style()
                 rules = get_svg_style(style)
                 if rules not in classes:
@@ -3013,7 +3014,6 @@ class Console:
                         else style.bgcolor.get_truecolor(_theme).hex
                     )
 
-                text_length = cell_len(text)
                 if has_background:
                     text_backgrounds.append(
                         make_tag(
@@ -3142,6 +3142,35 @@ class Console:
         )
         with open(path, "w", encoding="utf-8") as write_file:
             write_file.write(svg)
+
+
+def _iter_svg_line_segments(
+    line: list[Segment], unicode_version: str
+) -> Iterable[tuple[str, Style | None, int]]:
+    """Yield ``(text, style, cell_width)`` for an SVG line, coalescing cross-segment graphemes."""
+    has_newline = bool(line and line[-1].text == "\n")
+    body = line[:-1] if has_newline else line
+    for item, _ in _iter_segment_runs(body, unicode_version):
+        if isinstance(item, Segment):
+            yield item.text, item.style, cell_len(item.text, unicode_version)
+            continue
+        run_text = "".join(segment.text for segment in item)
+        spans, _ = split_graphemes(run_text, unicode_version)
+        seg_index, seg_end = 0, len(item[0].text)
+        cur_index = cur_start = cur_end = cur_width = 0
+        for g_start, g_end, g_width in spans:
+            while g_start >= seg_end:
+                seg_index += 1
+                seg_end += len(item[seg_index].text)
+            if seg_index == cur_index:
+                cur_end, cur_width = g_end, cur_width + g_width
+            else:
+                yield run_text[cur_start:cur_end], item[cur_index].style, cur_width
+                cur_index = seg_index
+                cur_start, cur_end, cur_width = g_start, g_end, g_width
+        yield run_text[cur_start:cur_end], item[cur_index].style, cur_width
+    if has_newline:
+        yield "\n", line[-1].style, 0
 
 
 if __name__ == "__main__":  # pragma: no cover
