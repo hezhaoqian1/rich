@@ -594,8 +594,7 @@ def _measure_segment_width_and_wide(
     if (text.isascii() and text.isprintable()) or _is_single_cell_widths(text):
         return len(text), False
     spans, width = split_graphemes(text, unicode_version)
-    has_wide = any(span_width > 1 for _, _, span_width in spans)
-    return width, has_wide
+    return width, any(span_width > 1 for _, _, span_width in spans)
 
 
 def _measure_plain_width_and_wide(
@@ -606,40 +605,24 @@ def _measure_plain_width_and_wide(
     """Return (max_line_width, has_wide_grapheme) for sanitized plain text, or None if tab width depends on console."""
     if "\t" in plain and tab_size is None:
         return None
-    lines = plain.split("\n") if "\n" in plain else [plain]
     max_width = 0
     has_wide = False
-    for line in lines:
-        if "\t" in line:
-            assert tab_size is not None
-            if tab_size <= 0:
-                width, line_wide = _measure_segment_width_and_wide(
-                    line.replace("\t", ""), unicode_version
+    for line in plain.split("\n") if "\n" in plain else (plain,):
+        has_tab = "\t" in line
+        if has_tab and tab_size is not None and tab_size > 0:
+            width = 0
+            for index, part in enumerate(line.split("\t")):
+                if index:
+                    width += tab_size - (width % tab_size)
+                part_width, part_wide = _measure_segment_width_and_wide(
+                    part, unicode_version
                 )
-            else:
-                cell_position = 0
-                line_wide = False
-                parts = line.split("\t")
-                for part in parts[:-1]:
-                    part_width, part_wide = _measure_segment_width_and_wide(
-                        part, unicode_version
-                    )
-                    if part_wide:
-                        line_wide = True
-                    cell_position += part_width + 1
-                    tab_remainder = cell_position % tab_size
-                    if tab_remainder:
-                        cell_position += tab_size - tab_remainder
-                tail_width, tail_wide = _measure_segment_width_and_wide(
-                    parts[-1], unicode_version
-                )
-                if tail_wide:
-                    line_wide = True
-                width = cell_position + tail_width
+                width += part_width
+                has_wide = has_wide or part_wide
         else:
-            width, line_wide = _measure_segment_width_and_wide(line, unicode_version)
-        if line_wide:
-            has_wide = True
+            segment = line.replace("\t", "") if has_tab else line
+            width, line_wide = _measure_segment_width_and_wide(segment, unicode_version)
+            has_wide = has_wide or line_wide
         if width > max_width:
             max_width = width
     return max_width, has_wide
@@ -663,74 +646,47 @@ def _compute_compact_wide(
     unicode_version: str,
 ) -> bool:
     """Return True if all rendered spinner states fit within 4 cells and contain at least one wide glyph."""
+    has_wide = False
+
+    def _check(plain: str, tab_size: int | None) -> bool:
+        nonlocal has_wide
+        measured = _measure_plain_width_and_wide(plain, tab_size, unicode_version)
+        if measured is None or measured[0] > _COMPACT_SPINNER_MAX_WIDTH:
+            return False
+        has_wide = has_wide or measured[1]
+        return True
+
     finished_info = _extract_plain_and_tab_size(finished_text)
-    if finished_info is None:
+    if finished_info is None or not _check(*finished_info):
         return False
-    finished_measured = _measure_plain_width_and_wide(
-        finished_info[0], finished_info[1], unicode_version
-    )
-    if finished_measured is None or finished_measured[0] > _COMPACT_SPINNER_MAX_WIDTH:
-        return False
-    has_wide = finished_measured[1]
 
     text_plain: str | None = None
     if spinner_text:
         spinner_text_info = _extract_plain_and_tab_size(spinner_text)
-        if spinner_text_info is None:
+        if spinner_text_info is None or not _check(spinner_text_info[0], 8):
             return False
         text_plain = spinner_text_info[0]
-        text_measured = _measure_plain_width_and_wide(text_plain, 8, unicode_version)
-        if text_measured is None or text_measured[0] > _COMPACT_SPINNER_MAX_WIDTH:
+
+    if not frames or (isinstance(frames, str) and _is_single_cell_widths(frames)):
+        if text_plain is not None and not _check(
+            f"{'x' if frames else ''} {text_plain}", 8
+        ):
             return False
-        if text_measured[1]:
-            has_wide = True
-
-    if not frames:
-        if text_plain is not None:
-            assembled_measured = _measure_plain_width_and_wide(
-                f" {text_plain}", 8, unicode_version
-            )
-            if (
-                assembled_measured is None
-                or assembled_measured[0] > _COMPACT_SPINNER_MAX_WIDTH
-            ):
-                return False
-            if assembled_measured[1]:
-                has_wide = True
-        return has_wide
-
-    if isinstance(frames, str) and _is_single_cell_widths(frames):
-        if text_plain is not None:
-            assembled_measured = _measure_plain_width_and_wide(
-                f"x {text_plain}", 8, unicode_version
-            )
-            if (
-                assembled_measured is None
-                or assembled_measured[0] > _COMPACT_SPINNER_MAX_WIDTH
-            ):
-                return False
-            if assembled_measured[1]:
-                has_wide = True
         return has_wide
 
     for frame in frames:
         frame_info = _extract_plain_and_tab_size(frame)
         if frame_info is None:
             return False
-        if text_plain is not None:
-            # Spinner.render() combines frame and text via Text.assemble(frame, " ", text),
-            # which always uses default tab_size=8.
-            rendered_plain = f"{frame_info[0]} {text_plain}"
-            tab_size: int | None = 8
-        else:
-            rendered_plain, tab_size = frame_info
-        frame_measured = _measure_plain_width_and_wide(
-            rendered_plain, tab_size, unicode_version
+        # Spinner.render() combines frame and text via Text.assemble(frame, " ", text),
+        # which always uses default tab_size=8.
+        rendered_plain, tab_size = (
+            (f"{frame_info[0]} {text_plain}", 8)
+            if text_plain is not None
+            else frame_info
         )
-        if frame_measured is None or frame_measured[0] > _COMPACT_SPINNER_MAX_WIDTH:
+        if not _check(rendered_plain, tab_size):
             return False
-        if frame_measured[1]:
-            has_wide = True
 
     return has_wide
 
@@ -784,14 +740,6 @@ class _ProgressTable(Table):
         ):
             return None
 
-        def _should_probe(column: Column) -> bool:
-            return (
-                column.width is not None
-                or bool(column._cells)
-                or self.show_header
-                or self.show_footer
-            )
-
         flex_widths_iter: Iterator[int] | None = None
         flexible_columns = (
             [(col.ratio or 0) > 0 for col in columns] if self.expand else []
@@ -801,23 +749,16 @@ class _ProgressTable(Table):
             # ratio_distribute can clamp flexible columns up to flex_minimum so
             # sum(pre_widths) > options.max_width even when sum(flex_minimum) fits.
             fixed_width_sum = sum(
-                initial_range.maximum or 1
-                for initial_range, is_flexible in zip(initial_ranges, flexible_columns)
-                if not is_flexible
+                r.maximum or 1
+                for r, is_flex in zip(initial_ranges, flexible_columns)
+                if not is_flex
             )
-            ratios = [
-                col.ratio or 0
-                for col, is_flexible in zip(columns, flexible_columns)
-                if is_flexible
-            ]
-            flex_minimum = [
-                self._get_flex_minimum(column)
-                for column, is_flexible in zip(columns, flexible_columns)
-                if is_flexible
-            ]
+            flex_cols = [c for c, is_flex in zip(columns, flexible_columns) if is_flex]
             flex_widths_iter = iter(
                 ratio_distribute(
-                    options.max_width - fixed_width_sum, ratios, flex_minimum
+                    options.max_width - fixed_width_sum,
+                    [c.ratio or 0 for c in flex_cols],
+                    [self._get_flex_minimum(c) for c in flex_cols],
                 )
             )
 
@@ -834,7 +775,12 @@ class _ProgressTable(Table):
                 if (
                     non_wrap_width + col_max <= options.max_width
                     and col_max == options.max_width
-                    and _should_probe(column)
+                    and (
+                        column.width is not None
+                        or bool(column._cells)
+                        or self.show_header
+                        or self.show_footer
+                    )
                 ):
                     col_max = self._measure_column(
                         console, options.update_width(options.max_width + 1), column
@@ -846,6 +792,12 @@ class _ProgressTable(Table):
 
         return self._make_softened_table(frozenset(active_soft))
 
+    def _widths_or_softened(
+        self, console: Console, options: ConsoleOptions
+    ) -> tuple[list[int], Table | None]:
+        widths, ranges, _, _ = super()._calculate_column_widths_info(console, options)
+        return widths, self._resolve_softened_table(console, options, widths, ranges)
+
     def _calculate_column_widths(
         self, console: Console, options: ConsoleOptions
     ) -> list[int]:
@@ -853,12 +805,7 @@ class _ProgressTable(Table):
             return self._precomputed_widths
         if not self._soft_no_wrap_columns:
             return super()._calculate_column_widths(console, options)
-        widths, initial_ranges, _, _ = super()._calculate_column_widths_info(
-            console, options
-        )
-        softened = self._resolve_softened_table(
-            console, options, widths, initial_ranges
-        )
+        widths, softened = self._widths_or_softened(console, options)
         if softened is not None:
             return softened._calculate_column_widths(console, options)
         return widths
@@ -871,21 +818,15 @@ class _ProgressTable(Table):
             return
 
         max_width = options.max_width if self.width is None else self.width
-        calc_options = options.update_width(max_width - self._extra_width)
-        widths, initial_ranges, _, _ = super()._calculate_column_widths_info(
-            console, calc_options
+        widths, softened = self._widths_or_softened(
+            console, options.update_width(max_width - self._extra_width)
         )
-        softened = self._resolve_softened_table(
-            console, calc_options, widths, initial_ranges
-        )
-        if softened is not None:
-            yield from softened.__rich_console__(console, options)
-            return
-
-        rendered = copy.copy(self)
-        rendered._soft_no_wrap_columns = ()
-        rendered._precomputed_widths = widths
-        yield from rendered.__rich_console__(console, options)
+        if softened is None:
+            rendered = copy.copy(self)
+            rendered._soft_no_wrap_columns = ()
+            rendered._precomputed_widths = widths
+            softened = rendered
+        yield from softened.__rich_console__(console, options)
 
 
 class SpinnerColumn(ProgressColumn):
@@ -948,11 +889,9 @@ class SpinnerColumn(ProgressColumn):
         if isinstance(frames, str):
             frames_snapshot = frames
         elif isinstance(frames, (list, tuple)):
-            frame_strings = [frame for frame in frames if isinstance(frame, str)]
-            if len(frame_strings) == len(frames):
-                frames_snapshot = (
-                    tuple(frame_strings) if isinstance(frames, tuple) else frame_strings
-                )
+            strs = [f for f in frames if isinstance(f, str)]
+            if len(strs) == len(frames):
+                frames_snapshot = tuple(strs) if isinstance(frames, tuple) else strs
 
         self._compact_wide_cache = (
             ((unicode_version, text_key, finished_key, frames_snapshot), result)
@@ -965,9 +904,7 @@ class SpinnerColumn(ProgressColumn):
         """Get a table column, used to build tasks table."""
         if self._table_column is not None:
             return self._table_column
-        if self._should_use_compact_no_wrap():
-            return Column(no_wrap=True)
-        return Column()
+        return Column(no_wrap=self._should_use_compact_no_wrap())
 
     def set_spinner(
         self,
@@ -1949,7 +1886,7 @@ class Progress(JupyterMixin):
             Table: A table instance.
         """
         table_columns: list[Column] = []
-        soft_no_wrap_columns: list[int] | None = None
+        soft_no_wrap_columns: list[int] = []
         for index, _column in enumerate(self.columns):
             if isinstance(_column, str):
                 table_columns.append(Column(no_wrap=True))
@@ -1958,34 +1895,17 @@ class Progress(JupyterMixin):
                 and _column._table_column is None
                 and type(_column).get_table_column is SpinnerColumn.get_table_column
             ):
-                if _column._should_use_compact_no_wrap():
-                    table_columns.append(Column(no_wrap=True))
-                    if soft_no_wrap_columns is None:
-                        soft_no_wrap_columns = [index]
-                    else:
-                        soft_no_wrap_columns.append(index)
-                else:
-                    table_columns.append(Column())
+                compact = _column._should_use_compact_no_wrap()
+                table_columns.append(Column(no_wrap=compact))
+                if compact:
+                    soft_no_wrap_columns.append(index)
             else:
                 table_columns.append(_column.get_table_column().copy())
 
-        table: Table
-        if soft_no_wrap_columns is not None:
-            progress_table = _ProgressTable(
-                *table_columns,
-                box=None,
-                padding=(0, 1),
-                collapse_padding=True,
-                show_header=False,
-                show_footer=False,
-                show_edge=False,
-                pad_edge=False,
-                expand=self.expand,
-            )
-            progress_table._soft_no_wrap_columns = tuple(soft_no_wrap_columns)
-            table = progress_table
-        else:
-            table = Table.grid(*table_columns, padding=(0, 1), expand=self.expand)
+        table_cls = _ProgressTable if soft_no_wrap_columns else Table
+        table = table_cls.grid(*table_columns, padding=(0, 1), expand=self.expand)
+        if isinstance(table, _ProgressTable):
+            table._soft_no_wrap_columns = tuple(soft_no_wrap_columns)
 
         for task in tasks:
             if task.visible:
