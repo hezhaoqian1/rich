@@ -443,8 +443,69 @@ def _segment_cjk_units(
     quote_run_is_opening = False
     open_look_end = -1
     open_look_breakable = False
+    rem_dq_pos = -1
+    rem_dq_count = 0
+    rem_sq_pos = -1
+    rem_sq_count = 0
+    rem_sq_prev_nz = -1
     prev_nz_ch = ""
     prev_nz_idx = -1
+
+    def _remaining_quotes_after(pos: int, quote_ch: str) -> int:
+        nonlocal rem_dq_pos, rem_dq_count
+        nonlocal rem_sq_pos, rem_sq_count, rem_sq_prev_nz
+        if pos >= span_count:
+            return 0
+        if quote_ch == '"':
+            if rem_dq_pos == -1:
+                count = 0
+                for scan_idx in range(pos, span_count):
+                    s_start, _s_end, s_w = spans[scan_idx]
+                    if s_w > 0 and core[s_start] == '"':
+                        count += 1
+                rem_dq_pos = pos
+                rem_dq_count = count
+                return count
+            for scan_idx in range(rem_dq_pos, pos):
+                s_start, _s_end, s_w = spans[scan_idx]
+                if s_w > 0 and core[s_start] == '"':
+                    rem_dq_count -= 1
+            rem_dq_pos = pos
+            return rem_dq_count
+
+        if rem_sq_pos == -1:
+            prev_nz = pos - 1
+            while prev_nz >= 0 and spans[prev_nz][2] == 0:
+                prev_nz -= 1
+            rem_sq_prev_nz = prev_nz
+            scan_prev_nz = prev_nz
+            count = 0
+            for scan_idx in range(pos, span_count):
+                s_start, _s_end, s_w = spans[scan_idx]
+                if s_w == 0:
+                    continue
+                if core[s_start] == "'" and not _is_ascii_apostrophe_span(
+                    core, spans, scan_idx, scan_prev_nz, span_count
+                ):
+                    count += 1
+                scan_prev_nz = scan_idx
+            rem_sq_pos = pos
+            rem_sq_count = count
+            return count
+
+        scan_prev_nz = rem_sq_prev_nz
+        for scan_idx in range(rem_sq_pos, pos):
+            s_start, _s_end, s_w = spans[scan_idx]
+            if s_w == 0:
+                continue
+            if core[s_start] == "'" and not _is_ascii_apostrophe_span(
+                core, spans, scan_idx, scan_prev_nz, span_count
+            ):
+                rem_sq_count -= 1
+            scan_prev_nz = scan_idx
+        rem_sq_prev_nz = scan_prev_nz
+        rem_sq_pos = pos
+        return rem_sq_count
 
     def _ensure_quote_run(start_idx: int, quote_ch: str) -> None:
         nonlocal quote_run_end, quote_run_ch, quote_run_len, quote_run_next_nz
@@ -582,12 +643,17 @@ def _segment_cjk_units(
                         open_single -= matched
                     is_closing_quote = True
                 elif idx < fallback_closing_end:
-                    is_closing_quote = True
-                    closing_quote_end = quote_run_end
-                    quote_run_consumed_end = quote_run_end
-                    quote_run_is_opening = False
+                    if (
+                        quote_run_len % 2 == 0
+                        or _remaining_quotes_after(quote_run_end, curr_ch) % 2 == 0
+                    ):
+                        is_closing_quote = True
+                        closing_quote_end = quote_run_end
+                        quote_run_consumed_end = quote_run_end
+                        quote_run_is_opening = False
                 elif idx >= fallback_non_closing_end:
                     look = quote_run_next_nz
+                    look_is_closing = False
                     while look < span_count:
                         look_start, _look_end, look_w = spans[look]
                         if look_w == 0:
@@ -608,15 +674,20 @@ def _segment_cjk_units(
                                 allow_leading=True,
                             )
                         ):
-                            is_closing_quote = True
+                            look_is_closing = True
                         break
                     else:
-                        is_closing_quote = True
-                    if is_closing_quote:
+                        look_is_closing = True
+                    if look_is_closing:
                         fallback_closing_end = look
-                        closing_quote_end = quote_run_end
-                        quote_run_consumed_end = quote_run_end
-                        quote_run_is_opening = False
+                        if (
+                            quote_run_len % 2 == 0
+                            or _remaining_quotes_after(quote_run_end, curr_ch) % 2 == 0
+                        ):
+                            is_closing_quote = True
+                            closing_quote_end = quote_run_end
+                            quote_run_consumed_end = quote_run_end
+                            quote_run_is_opening = False
                     else:
                         fallback_non_closing_end = look
 

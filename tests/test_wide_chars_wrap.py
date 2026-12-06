@@ -3624,3 +3624,301 @@ def test_keycap_single_quotes_containers_and_unicode_versions() -> None:
                     if fold and width >= 2:
                         for chunk in chunks:
                             assert cell_len(chunk.rstrip(), unicode_version) <= width
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_balanced_straight_quotes_before_no_break_punct_wrap_cleanly(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Balanced straight-quoted punctuation, dotfiles, ports, JSON, and pairs never trigger closing fallback."""
+    console = _make_console(width=40)
+
+    # Double-quoted CJK punctuation, dotfiles, JSON values, ports, ellipses, and em-dashes.
+    assert [
+        line.plain
+        for line in Text('分隔符使用"，"或"；"均可').wrap(
+            console, 14, overflow=overflow
+        )
+    ] == ['分隔符使用"，"', '或"；"均可']
+    assert [
+        line.plain
+        for line in Text('检查：".env"配置').wrap(console, 12, overflow=overflow)
+    ] == ['检查：".env"', "配置"]
+    assert [
+        line.plain
+        for line in Text('响应:{"键":".env"}').wrap(console, 12, overflow=overflow)
+    ] == ['响应:{"键":', '".env"}']
+    assert [
+        line.plain
+        for line in Text('监听：":8080"端口').wrap(console, 12, overflow=overflow)
+    ] == ["监听：", '":8080"端口']
+    assert [
+        line.plain
+        for line in Text('他说："……算了吧"然后走了').wrap(
+            console, 15, overflow=overflow
+        )
+    ] == ['他说："……算了', '吧"然后走了']
+    assert [
+        line.plain
+        for line in Text('标题："——序言"正文').wrap(console, 13, overflow=overflow)
+    ] == ['标题："——序', '言"正文']
+    assert [
+        line.plain for line in Text('"，"和"；"').wrap(console, 6, overflow=overflow)
+    ] == ['"，"和', '"；"']
+    assert [
+        line.plain for line in Text('中文"……"').wrap(console, 6, overflow=overflow)
+    ] == ["中文", '"……"']
+    assert [
+        line.plain
+        for line in Text('中文"""，"""测试').wrap(console, 8, overflow=overflow)
+    ] == ["中文", '"""，"""', "测试"]
+    assert [
+        line.plain
+        for line in Text('节点"北京""，"测试').wrap(console, 12, overflow=overflow)
+    ] == ['节点"北京"', '"，"测试']
+    assert [
+        line.plain
+        for line in Text('节点"北京""""，"""测试').wrap(console, 12, overflow=overflow)
+    ] == ['节点"北京"', '"""，"""测试']
+
+    # Single-quote equivalents, contractions, NFD accented apostrophes, and keycap emojis.
+    assert [
+        line.plain
+        for line in Text("检查：'.env'配置").wrap(console, 12, overflow=overflow)
+    ] == ["检查：'.env'", "配置"]
+    assert [
+        line.plain
+        for line in Text("分隔符使用'，'或'；'均可").wrap(
+            console, 14, overflow=overflow
+        )
+    ] == ["分隔符使用'，'", "或'；'均可"]
+    assert [
+        line.plain
+        for line in Text("测试'.env'和don't").wrap(console, 10, overflow=overflow)
+    ] == ["测试'.env'", "和don't"]
+    assert [
+        line.plain
+        for line in Text("测试'.env'和don't").wrap(console, 12, overflow=overflow)
+    ] == ["测试'.env'和", "don't"]
+    assert [
+        line.plain
+        for line in Text("测试'.env'和don't和'配置'").wrap(
+            console, 10, overflow=overflow
+        )
+    ] == ["测试'.env'", "和don't和", "'配置'"]
+    assert [
+        line.plain
+        for line in Text("测试'.env'和cafe\u0301's配置").wrap(
+            console, 10, overflow=overflow
+        )
+    ] == ["测试'.env'", "和cafe\u0301's配", "置"]
+    assert [
+        line.plain
+        for line in Text("测试'.env'和1\u20e3'a'配置").wrap(
+            console, 10, overflow=overflow
+        )
+    ] == ["测试'.env'", "和1\u20e3'a'配置"]
+    assert [
+        line.plain
+        for line in Text("1️⃣'.env'正常，2️⃣':8080'异常").wrap(
+            console, 12, overflow=overflow
+        )
+    ] == ["1️⃣'.env'正", "常，2️⃣", "':8080'异常"]
+    assert [
+        line.plain
+        for line in Text("1️⃣'.env'正常，2️⃣':8080'异常").wrap(
+            console, 14, overflow=overflow
+        )
+    ] == ["1️⃣'.env'正常，", "2️⃣':8080'异常"]
+    assert [
+        line.plain
+        for line in Text("1️⃣'.env'正常，2️⃣':8080'异常").wrap(
+            console, 16, overflow=overflow
+        )
+    ] == ["1️⃣'.env'正常，2️⃣", "':8080'异常"]
+    assert [
+        line.plain
+        for line in Text("1\u20e3'.env'正常，2\u20e3':8080'异常").wrap(
+            console, 13, overflow=overflow
+        )
+    ] == ["1\u20e3'.env'正常，", "2\u20e3':8080'异常"]
+
+    # Narrow ellipsis overflow keeps quoted tokens and trailing CJK intact without tearing.
+    if overflow == "ellipsis":
+        assert [
+            line.plain
+            for line in Text('检查：".env"配置').wrap(console, 4, overflow="ellipsis")
+        ] == ["检", "查：", '".e…', "配置"]
+        assert [
+            line.plain
+            for line in Text('响应:{"键":".env"}').wrap(console, 6, overflow="ellipsis")
+        ] == ["响应:", '{"键":', '".env…']
+        assert [
+            line.plain
+            for line in Text('监听：":8080"端口').wrap(console, 6, overflow="ellipsis")
+        ] == ["监听：", '":808…', "端口"]
+        assert [
+            line.plain
+            for line in Text('分隔符使用"，"或"；"均可').wrap(
+                console, 3, overflow="ellipsis"
+            )
+        ] == ["分", "隔", "符", "使", "用", '"，', '"或', '"；', '"均', "可"]
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_unpaired_closing_straight_quote_controls_and_fallback_parity(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """Genuine unpaired closing quotes stay attached and chained fallback never overrides parity."""
+    console = _make_console(width=40)
+
+    # Positive controls: genuine unpaired closing quotes remain closing quotes.
+    assert [
+        line.plain for line in Text('中文"。').wrap(console, 5, overflow=overflow)
+    ] == ["中", '文"。']
+    assert [
+        line.plain for line in Text('中文"').wrap(console, 4, overflow=overflow)
+    ] == ["中", '文"']
+    assert [
+        line.plain for line in Text('中文"，"你好"').wrap(console, 8, overflow=overflow)
+    ] == ['中文"，', '"你好"']
+    assert [
+        line.plain for line in Text('中文"，"你好"').wrap(console, 6, overflow=overflow)
+    ] == ["中", '文"，', '"你好"']
+    assert [
+        line.plain for line in Text('中文"，".env"').wrap(console, 8, overflow=overflow)
+    ] == ['中文"，', '".env"']
+    assert [
+        line.plain for line in Text('甲"。 乙"。').wrap(console, 8, overflow=overflow)
+    ] == ['甲"。 ', '乙"。']
+    assert [
+        line.plain for line in Text('甲"。 乙"。').wrap(console, 10, overflow=overflow)
+    ] == ['甲"。 ', '乙"。']
+    assert [
+        line.plain for line in Text('你好"…… 后来').wrap(console, 8, overflow=overflow)
+    ] == ['你好"…… ', "后来"]
+    assert [
+        line.plain for line in Text('你好"…… 后来').wrap(console, 6, overflow=overflow)
+    ] == ["你", '好"…… ', "后来"]
+    assert [
+        line.plain for line in Text('中文""。').wrap(console, 6, overflow=overflow)
+    ] == ["中", '文""。']
+    assert [
+        line.plain for line in Text('中文"""。').wrap(console, 7, overflow=overflow)
+    ] == ["中", '文"""。']
+    assert [
+        line.plain for line in Text('中文"a"，"b"').wrap(console, 10, overflow=overflow)
+    ] == ['中文"a"，', '"b"']
+    assert [
+        line.plain for line in Text('中文"a"，"b"').wrap(console, 8, overflow=overflow)
+    ] == ["中文", '"a"，"b"']
+
+    # Even quote runs cannot open a quote, so they stay closing even with odd trailing quotes.
+    assert [
+        line.plain
+        for line in Text('中文""。"你好 世界"').wrap(console, 6, overflow=overflow)
+    ] == ["中", '文""。', '"你好 ', '世界"']
+    assert [
+        line.plain
+        for line in Text("中文''。'你好 世界'").wrap(console, 6, overflow=overflow)
+    ] == ["中", "文''。", "'你好 ", "世界'"]
+    assert [
+        line.plain
+        for line in Text("中文\"''。'你好").wrap(console, 7, overflow=overflow)
+    ] == ["中", "文\"''。", "'你好"]
+    assert [
+        line.plain
+        for line in Text('节点"北京"""，"""测试').wrap(console, 12, overflow=overflow)
+    ] == ['节点"北', '京"""，"""测', "试"]
+
+    # Chained/mixed consecutive quotes: fallback_closing_end never overrides parity.
+    assert [
+        line.plain for line in Text("中文\"'，'a").wrap(console, 6, overflow=overflow)
+    ] == ['中文"', "'，'a"]
+    assert [
+        line.plain for line in Text('中文"\'"，"').wrap(console, 6, overflow=overflow)
+    ] == ["中文\"'", '"，"']
+    assert [
+        line.plain for line in Text('中文"\'"。').wrap(console, 6, overflow=overflow)
+    ] == ["中文", '"\'"。']
+    assert [
+        line.plain for line in Text("中文\"'。").wrap(console, 6, overflow=overflow)
+    ] == ["中", "文\"'。"]
+
+
+def test_balanced_straight_quotes_containers_complexity_and_unicode_versions() -> None:
+    """Panel, Table, O(N) adversarial runs, and all 21 Unicode versions stay exact and bounded."""
+    # Panel end-to-end rendering preserves exact border width and quote balance.
+    panel_console = _make_console(width=18)
+    panel_console.print(Panel('分隔符使用"，"或"；"均可', box=box.SQUARE))
+    panel_lines = panel_console.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in panel_lines} == {18}
+    assert [line[2:-2].rstrip() for line in panel_lines[1:-1]] == [
+        '分隔符使用"，"',
+        '或"；"均可',
+    ]
+
+    # Table end-to-end rendering preserves exact border width with zero ellipsis.
+    table_console = _make_console(width=16)
+    table = Table(box=box.SQUARE, expand=True)
+    table.add_column("配置")
+    table.add_row('检查：".env"配置')
+    table.add_row('响应:{"键":".env"}')
+    table.add_row('监听：":8080"端口')
+    table_console.print(table)
+    table_lines = table_console.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in table_lines} == {16}
+    body = [line.split("│")[1].strip() for line in table_lines[3:-1]]
+    assert body == [
+        '检查：".env"',
+        "配置",
+        '响应:{"键":',
+        '".env"}',
+        "监听：",
+        '":8080"端口',
+    ]
+    assert "…" not in "".join(body)
+
+    # Adversarial repeated fallback-triggering quote runs stay strictly O(N).
+    adversarial_cases = (
+        "中文" + '"，"' * 2500,
+        "中文" + "'，'" * 2500,
+        "中文" + "\"'" * 2501 + "，",
+    )
+    for sample in adversarial_cases:
+        for fold in (False, True):
+            start = time.perf_counter()
+            breaks = divide_line(sample, 20, fold=fold)
+            elapsed = time.perf_counter() - start
+            _assert_strictly_monotonic(breaks, len(sample))
+            assert "".join(_slice_by_breaks(sample, breaks)) == sample
+            assert (
+                elapsed < 0.5
+            ), f"Non-linear wrap time {elapsed:.3f}s for len={len(sample)}"
+
+    # All 21 Unicode versions stay strictly monotonic, lossless, and width-bounded.
+    version_samples = (
+        '分隔符使用"，"或"；"均可',
+        '检查：".env"配置',
+        '响应:{"键":".env"}',
+        '监听：":8080"端口',
+        '他说："……算了吧"然后走了',
+        '标题："——序言"正文',
+        "测试'.env'和don't",
+        "1️⃣'.env'正常，2️⃣':8080'异常",
+        '中文"，"你好"',
+        '中文""。',
+    )
+    for unicode_version in VERSIONS:
+        for sample in version_samples:
+            for width in (1, 2, 4, 8, 12, 14, 15):
+                for fold in (True, False):
+                    breaks = divide_line(
+                        sample, width, fold=fold, unicode_version=unicode_version
+                    )
+                    _assert_strictly_monotonic(breaks, len(sample))
+                    chunks = _slice_by_breaks(sample, breaks)
+                    assert "".join(chunks) == sample
+                    if fold and width >= 2:
+                        for chunk in chunks:
+                            assert cell_len(chunk.rstrip(), unicode_version) <= width
