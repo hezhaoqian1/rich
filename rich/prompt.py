@@ -266,7 +266,13 @@ class PromptBase(Generic[PromptType]):
             value (str): String entered by user.
             error (InvalidResponse): Exception instance the initiated the error.
         """
-        self.console.print(error, markup=True)
+        markup: bool | None = (
+            True
+            if isinstance(error.message, str)
+            and error.message in _BUILTIN_ERROR_MESSAGES
+            else None
+        )
+        self.console.print(error, markup=markup)
 
     def pre_prompt(self) -> None:
         """Hook to display something before the prompt."""
@@ -364,6 +370,17 @@ class Confirm(PromptBase[bool]):
         if value not in choices:
             raise InvalidResponse(self.validate_error_message)
         return value == choices[0]
+
+
+_BUILTIN_ERROR_MESSAGES: frozenset[str] = frozenset(
+    {
+        PromptBase.validate_error_message,
+        PromptBase.illegal_choice_message,
+        IntPrompt.validate_error_message,
+        FloatPrompt.validate_error_message,
+        Confirm.validate_error_message,
+    }
+)
 
 
 if __name__ == "__main__":  # pragma: no cover

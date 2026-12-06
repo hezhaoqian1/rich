@@ -11,7 +11,14 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.emoji import EmojiVariant
 from rich.errors import MarkupError
-from rich.prompt import Confirm, FloatPrompt, IntPrompt, Prompt, PromptBase
+from rich.prompt import (
+    Confirm,
+    FloatPrompt,
+    IntPrompt,
+    InvalidResponse,
+    Prompt,
+    PromptBase,
+)
 from rich.text import Text
 
 
@@ -829,3 +836,235 @@ def test_prompt_on_validate_error_keeps_styled_markup_when_console_markup_false(
     assert "覆盖 [/etc/hosts]" in output
     assert "[prompt.invalid]" not in output
     assert "\x1b[31mPlease enter Y or N\x1b[0m\n" in output
+
+
+def test_prompt_on_validate_error_custom_invalid_response_respects_markup_false() -> (
+    None
+):
+    class _PathPrompt(Prompt):
+        def process_response(self, value: str) -> str:
+            value = value.strip()
+            if value != "/tmp/ok.txt":
+                raise InvalidResponse(f"路径不存在: [{value}]")
+            return value
+
+    console, buf = _make_console(markup=False)
+    result = _PathPrompt.ask(
+        "请输入文件路径 [/tmp/默认.txt]",
+        console=console,
+        stream=_bounded_stream("/tmp/测试.txt\n/tmp/ok.txt\n"),
+    )
+
+    assert result == "/tmp/ok.txt"
+    expected_prompt = "请输入文件路径 [/tmp/默认.txt]: "
+    assert (
+        buf.getvalue()
+        == f"{expected_prompt}路径不存在: [/tmp/测试.txt]\n{expected_prompt}"
+    )
+
+    class _TextErrorPrompt(Prompt):
+        def process_response(self, value: str) -> str:
+            value = value.strip()
+            if value != "ok":
+                raise InvalidResponse(
+                    Text(f"路径不存在: [{value}]", style="red"),
+                )
+            return value
+
+    styled_buf = io.StringIO()
+    styled_console = Console(
+        file=styled_buf,
+        width=80,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        _environ={},
+    )
+    assert (
+        _TextErrorPrompt.ask(
+            "请输入路径",
+            console=styled_console,
+            stream=_bounded_stream("/tmp/测试.txt\nok\n"),
+        )
+        == "ok"
+    )
+    assert "\x1b[31m路径不存在: [/tmp/测试.txt]\x1b[0m\n" in styled_buf.getvalue()
+
+
+def test_prompt_on_validate_error_custom_class_messages_respect_markup_false() -> None:
+    class _CustomMessagesIntPrompt(PromptBase[int]):
+        response_type = int
+        validate_error_message = "格式错误: [/tmp/示例]"
+        illegal_choice_message = "非法选项: [bold]"
+
+    console, buf = _make_console(markup=False)
+    result = _CustomMessagesIntPrompt.ask(
+        "请选择编号 [1/2]",
+        console=console,
+        choices=["1", "2"],
+        stream=_bounded_stream("bad\n99\n1\n"),
+    )
+
+    assert result == 1
+    expected_prompt = "请选择编号 [1/2] [1/2]: "
+    assert buf.getvalue() == (
+        f"{expected_prompt}格式错误: [/tmp/示例]\n"
+        f"{expected_prompt}非法选项: [bold]\n"
+        f"{expected_prompt}"
+    )
+
+    styled_buf = io.StringIO()
+    styled_console = Console(
+        file=styled_buf,
+        width=80,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        highlight=False,
+        _environ={},
+    )
+    assert (
+        _CustomMessagesIntPrompt.ask(
+            "请选择编号",
+            console=styled_console,
+            choices=["1", "2"],
+            stream=_bounded_stream("bad\n99\n2\n"),
+        )
+        == 2
+    )
+    styled_output = styled_buf.getvalue()
+    assert "格式错误: [/tmp/示例]\n" in styled_output
+    assert "非法选项: [bold]\n" in styled_output
+    styled_lines = styled_output.splitlines()
+    assert any(line.endswith("格式错误: [/tmp/示例]") for line in styled_lines)
+    assert any(line.endswith("非法选项: [bold]") for line in styled_lines)
+
+
+def test_prompt_on_validate_error_all_builtin_messages_styled_when_markup_false() -> (
+    None
+):
+    def _make_styled_markup_false_console() -> tuple[Console, io.StringIO]:
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=80,
+            height=25,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=False,
+            _environ={},
+        )
+        return console, buf
+
+    class _BaseValidatePrompt(PromptBase[int]):
+        response_type = int
+
+    # 1. PromptBase.validate_error_message
+    base_console, base_buf = _make_styled_markup_false_console()
+    assert (
+        _BaseValidatePrompt.ask(
+            "请输入数字 [/tmp/a]",
+            console=base_console,
+            stream=_bounded_stream("bad\n7\n"),
+        )
+        == 7
+    )
+    base_out = base_buf.getvalue()
+    assert "[prompt.invalid]" not in base_out
+    assert "\x1b[31mPlease enter a valid value\x1b[0m\n" in base_out
+
+    # 2. PromptBase.illegal_choice_message
+    choice_console, choice_buf = _make_styled_markup_false_console()
+    assert (
+        Prompt.ask(
+            "请选择环境 [/tmp/a]",
+            console=choice_console,
+            choices=["开发", "生产"],
+            stream=_bounded_stream("未知\n生产\n"),
+        )
+        == "生产"
+    )
+    choice_out = choice_buf.getvalue()
+    assert "[prompt.invalid.choice]" not in choice_out
+    assert "\x1b[31mPlease select one of the available options\x1b[0m\n" in choice_out
+
+    # 3. IntPrompt.validate_error_message
+    int_console, int_buf = _make_styled_markup_false_console()
+    assert (
+        IntPrompt.ask(
+            "请输入整数 [/tmp/a]",
+            console=int_console,
+            stream=_bounded_stream("nope\n42\n"),
+        )
+        == 42
+    )
+    int_out = int_buf.getvalue()
+    assert "[prompt.invalid]" not in int_out
+    assert "\x1b[31mPlease enter a valid integer number\x1b[0m\n" in int_out
+
+    # 4. FloatPrompt.validate_error_message
+    float_console, float_buf = _make_styled_markup_false_console()
+    assert (
+        FloatPrompt.ask(
+            "请输入小数 [/tmp/a]",
+            console=float_console,
+            stream=_bounded_stream("nope\n3.5\n"),
+        )
+        == 3.5
+    )
+    float_out = float_buf.getvalue()
+    assert "[prompt.invalid]" not in float_out
+    assert "\x1b[31mPlease enter a number\x1b[0m\n" in float_out
+
+    # 5. Confirm.validate_error_message
+    confirm_console, confirm_buf = _make_styled_markup_false_console()
+    assert (
+        Confirm.ask(
+            "确认覆盖 [/tmp/a]",
+            console=confirm_console,
+            stream=_bounded_stream("bad\ny\n"),
+        )
+        is True
+    )
+    confirm_out = confirm_buf.getvalue()
+    assert "[prompt.invalid]" not in confirm_out
+    assert "\x1b[31mPlease enter Y or N\x1b[0m\n" in confirm_out
+
+
+def test_prompt_on_validate_error_custom_invalid_response_parses_markup_when_markup_true() -> (
+    None
+):
+    class _MarkupErrorPrompt(Prompt):
+        def process_response(self, value: str) -> str:
+            value = value.strip()
+            if value != "ok":
+                raise InvalidResponse("[red]自定义错误[/red]")
+            return value
+
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=80,
+        height=25,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=True,
+        _environ={},
+    )
+    result = _MarkupErrorPrompt.ask(
+        "请输入内容",
+        console=console,
+        stream=_bounded_stream("bad\nok\n"),
+    )
+
+    assert result == "ok"
+    output = buf.getvalue()
+    assert "[red]" not in output
+    assert "[/red]" not in output
+    assert "\x1b[31m自定义错误\x1b[0m\n" in output
