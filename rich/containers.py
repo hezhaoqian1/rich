@@ -215,6 +215,7 @@ class Lines:
                 tokens: "list[Text]" = []
                 words: "list[Text] | None" = None
                 words_size = 0
+                leading_len = 0
                 if " " in plain:
                     if plain.isascii():
                         leading_len = len(plain) - len(plain.lstrip(" "))
@@ -240,7 +241,6 @@ class Lines:
                         grapheme_spans, total_width = split_graphemes(
                             plain, resolved_version
                         )
-                        leading_len = 0
                         for start, end, _ in grapheme_spans:
                             if plain[start] == " ":
                                 if end - start == 1:
@@ -280,15 +280,22 @@ class Lines:
                             spaces[len(spaces) - index - 1] += 1
                             num_spaces += 1
                             index = (index + 1) % len(spaces)
+                    space_offset = leading_len
                     for index, word in enumerate(words):
                         tokens.append(word)
                         if index < len(spaces):
+                            space_offset += len(word)
                             style = word.get_style_at_offset(console, -1)
                             next_style = words[index + 1].get_style_at_offset(
                                 console, 0
                             )
                             space_style = style if style == next_style else line.style
+                            if style._link and style._link == next_style._link:
+                                space_style = line.get_style_at_offset(
+                                    console, space_offset
+                                )
                             tokens.append(_Text(" " * spaces[index], style=space_style))
+                            space_offset += 1
                 self[line_index] = _Text(
                     justify=line.justify,
                     overflow=line.overflow,

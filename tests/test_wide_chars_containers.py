@@ -943,3 +943,527 @@ def test_justify_single_measure_and_lazy_unicode_version_resolution(
             assert cell_len_calls == len(
                 cjk_lines
             ), f"expected 1 cell_len per line for CJK {justify}, got {cell_len_calls}"
+
+
+def _capture_full_justify_osc8(
+    renderable: Text | str,
+    width: int,
+    *,
+    markup: bool = True,
+) -> tuple[str, list[tuple[str, str, str]]]:
+    """Print renderable with justify='full' and return (plain_text, [(id, url, body)])."""
+    import re
+
+    osc8_re = re.compile(
+        r"\x1b\]8;id=([^;]*);([^\x1b]+)\x1b\\(.*?)\x1b\]8;;\x1b\\", re.DOTALL
+    )
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=width,
+        height=25,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=markup,
+        highlight=False,
+        _environ={},
+    )
+    console.print(renderable, justify="full")
+    matches = [
+        (link_id, url, ansi_re.sub("", body))
+        for link_id, url, body in osc8_re.findall(buf.getvalue())
+    ]
+    return console.export_text(styles=False), matches
+
+
+def test_full_justify_adjacent_distinct_same_url_links_do_not_leak_onto_gap() -> None:
+    """Two distinct same-URL links separated by a space keep the expanded gap unlinked."""
+    url_a = "https://a.com"
+    url_ex = "https://example.com"
+
+    # 1. console.print with markup (ASCII & CJK)
+    for markup, width, first, second, expected_first_line, url in (
+        (
+            f"[link={url_ex}]click[/link] [link={url_ex}]here[/link] more",
+            14,
+            "click",
+            "here",
+            "click     here",
+            url_ex,
+        ),
+        (
+            f"[link={url_a}]中文[/link] [link={url_a}]文档[/link] 更多",
+            12,
+            "中文",
+            "文档",
+            "中文    文档",
+            url_a,
+        ),
+    ):
+        plain, matches = _capture_full_justify_osc8(markup, width)
+        assert plain.splitlines()[0] == expected_first_line
+        assert cell_len(plain.splitlines()[0]) == width
+        assert len(matches) == 2
+        (id1, u1, body1), (id2, u2, body2) = matches
+        assert (u1, body1) == (url, first)
+        assert (u2, body2) == (url, second)
+        assert id1 != "" and id2 != "" and id1 != id2
+
+        # Also inspect rendered segments directly via Console.render
+        con = _make_console(width=width)
+        text = Text.from_markup(markup)
+        opts = con.options.update(width=width, justify="full")
+        first_line_segs = [seg for seg in con.render(text, opts) if seg.text != "\n"][
+            :3
+        ]
+        assert [seg.text for seg in first_line_segs] == [
+            first,
+            " " * (width - cell_len(first) - cell_len(second)),
+            second,
+        ]
+        assert first_line_segs[0].style is not None
+        assert first_line_segs[0].style.link == url
+        assert first_line_segs[1].style is None or first_line_segs[1].style.link is None
+        assert first_line_segs[2].style is not None
+        assert first_line_segs[2].style.link == url
+        assert first_line_segs[0].style._link_id != first_line_segs[2].style._link_id
+
+    # 2. Direct Text.wrap AND console.print across raw markup, raw string spans,
+    #    distinct Style instances, and a reused single Style(link=url) instance
+    shared_ascii = Style(link=url_ex)
+    shared_cjk = Style(link=url_a)
+    variants: list[tuple[Text, int, str, str, str]] = [
+        (
+            Text.from_markup(
+                f"[link={url_ex}]click[/link] [link={url_ex}]here[/link] more"
+            ),
+            14,
+            "click",
+            "here",
+            url_ex,
+        ),
+        (
+            Text(
+                "click here more",
+                spans=[
+                    Span(0, 5, f"link {url_ex}"),
+                    Span(6, 10, f"link {url_ex}"),
+                ],
+            ),
+            14,
+            "click",
+            "here",
+            url_ex,
+        ),
+        (
+            Text(
+                "click here more",
+                spans=[
+                    Span(0, 5, Style(link=url_ex)),
+                    Span(6, 10, Style(link=url_ex)),
+                ],
+            ),
+            14,
+            "click",
+            "here",
+            url_ex,
+        ),
+        (
+            Text(
+                "click here more",
+                spans=[
+                    Span(0, 5, shared_ascii),
+                    Span(6, 10, shared_ascii),
+                ],
+            ),
+            14,
+            "click",
+            "here",
+            url_ex,
+        ),
+        (
+            Text.from_markup(
+                f"[link={url_a}]中文[/link] [link={url_a}]文档[/link] 更多"
+            ),
+            12,
+            "中文",
+            "文档",
+            url_a,
+        ),
+        (
+            Text(
+                "中文 文档 更多",
+                spans=[
+                    Span(0, 2, f"link {url_a}"),
+                    Span(3, 5, f"link {url_a}"),
+                ],
+            ),
+            12,
+            "中文",
+            "文档",
+            url_a,
+        ),
+        (
+            Text(
+                "中文 文档 更多",
+                spans=[
+                    Span(0, 2, Style(link=url_a)),
+                    Span(3, 5, Style(link=url_a)),
+                ],
+            ),
+            12,
+            "中文",
+            "文档",
+            url_a,
+        ),
+        (
+            Text(
+                "中文 文档 更多",
+                spans=[
+                    Span(0, 2, shared_cjk),
+                    Span(3, 5, shared_cjk),
+                ],
+            ),
+            12,
+            "中文",
+            "文档",
+            url_a,
+        ),
+    ]
+    for text, width, first, second, url in variants:
+        con = _make_console(width=width)
+        wrapped = text.wrap(con, width, justify="full")
+        segs = list(wrapped[0].render(con, end=""))
+        assert [seg.text for seg in segs] == [
+            first,
+            " " * (width - cell_len(first) - cell_len(second)),
+            second,
+        ]
+        assert segs[0].style is not None and segs[0].style.link == url
+        assert segs[1].style is None or segs[1].style.link is None
+        assert segs[2].style is not None and segs[2].style.link == url
+
+        _, matches = _capture_full_justify_osc8(text, width, markup=False)
+        assert len(matches) == 2
+        assert [m[2] for m in matches] == [first, second]
+        assert matches[0][0] != "" and matches[1][0] != ""
+        assert matches[0][0] != matches[1][0]
+
+    # 3. Enclosing non-link style (e.g. [on yellow]) is preserved on the unlinked gap
+    yellow_bg = Style.parse("on yellow").bgcolor
+    for markup, width, first, second, url in (
+        (
+            f"[on yellow][link={url_ex}]click[/link] [link={url_ex}]here[/link] more[/on yellow]",
+            14,
+            "click",
+            "here",
+            url_ex,
+        ),
+        (
+            f"[on yellow][link={url_a}]中文[/link] [link={url_a}]文档[/link] 更多[/on yellow]",
+            12,
+            "中文",
+            "文档",
+            url_a,
+        ),
+    ):
+        text = Text.from_markup(markup)
+        con = _make_console(width=width)
+        wrapped = text.wrap(con, width, justify="full")
+        wrapped_segs = list(wrapped[0].render(con, end=""))
+        assert len(wrapped_segs) == 3
+        assert wrapped_segs[1].text.strip() == "" and len(wrapped_segs[1].text) >= 4
+        assert wrapped_segs[1].style is not None
+        assert wrapped_segs[1].style.link is None
+        assert wrapped_segs[1].style.bgcolor == yellow_bg
+
+        opts = con.options.update(width=width, justify="full")
+        rendered_segs = [seg for seg in con.render(text, opts) if seg.text != "\n"][:3]
+        assert rendered_segs[0].style is not None and rendered_segs[0].style.link == url
+        assert rendered_segs[0].style.bgcolor == yellow_bg
+        assert rendered_segs[1].style is not None
+        assert rendered_segs[1].style.link is None
+        assert rendered_segs[1].style.bgcolor == yellow_bg
+        assert rendered_segs[2].style is not None and rendered_segs[2].style.link == url
+        assert rendered_segs[2].style.bgcolor == yellow_bg
+        assert rendered_segs[0].style._link_id != rendered_segs[2].style._link_id
+
+        _, matches = _capture_full_justify_osc8(markup, width)
+        assert len(matches) == 2
+        assert [m[2] for m in matches] == [first, second]
+        assert matches[0][0] != matches[1][0]
+
+
+def test_full_justify_single_wrapped_link_and_inline_bold_keep_link_id() -> None:
+    """Single wrapped links (including inline [b]...[/b]) keep link and single _link_id on expanded gaps."""
+    url_ex = "https://example.com"
+    url_a = "https://a.com"
+
+    # 1. Single wrapped link via console.print AND direct Text.wrap (raw string & pre-resolved Style)
+    pre_ex = Style(link=url_ex)
+    pre_a = Style(link=url_a)
+    single_cases: list[tuple[Text, int, str, str | None]] = [
+        (Text.from_markup(f"[link={url_ex}]click here more[/link]"), 14, url_ex, None),
+        (
+            Text("click here more", spans=[Span(0, 15, f"link {url_ex}")]),
+            14,
+            url_ex,
+            None,
+        ),
+        (
+            Text("click here more", spans=[Span(0, 15, pre_ex)]),
+            14,
+            url_ex,
+            pre_ex._link_id,
+        ),
+        (Text("click here more", style=pre_ex), 14, url_ex, pre_ex._link_id),
+        (Text.from_markup(f"[link={url_a}]中文 文档 更多[/link]"), 12, url_a, None),
+        (
+            Text("中文 文档 更多", spans=[Span(0, 8, f"link {url_a}")]),
+            12,
+            url_a,
+            None,
+        ),
+        (
+            Text("中文 文档 更多", spans=[Span(0, 8, pre_a)]),
+            12,
+            url_a,
+            pre_a._link_id,
+        ),
+        (Text("中文 文档 更多", style=pre_a), 12, url_a, pre_a._link_id),
+    ]
+    for text, width, url, expected_direct_id in single_cases:
+        con = _make_console(width=width)
+        wrapped = text.wrap(con, width, justify="full")
+        segs = list(wrapped[0].render(con, end=""))
+        gap_segs = [seg for seg in segs if seg.text.strip() == "" and "  " in seg.text]
+        assert gap_segs
+        for seg in segs:
+            assert seg.style is not None and seg.style.link == url
+        if expected_direct_id is not None:
+            assert all(
+                isinstance(span.style, Style)
+                and span.style._link_id == expected_direct_id
+                for span in wrapped[0].spans
+            )
+
+        plain, matches = _capture_full_justify_osc8(text, width, markup=False)
+        assert cell_len(plain.splitlines()[0]) == width
+        assert len(matches) >= 2
+        assert all(m[1] == url for m in matches)
+        assert any("  " in m[2] for m in matches)
+        assert matches[0][0] != "" and len({m[0] for m in matches}) == 1
+        assert "".join(m[2] for m in matches) == plain.replace("\n", "")
+
+    # 2. Inline [b]...[/b] inside a single link keeps expanded space unbolded with the SAME _link_id
+    for markup, width, first, second, tail, url in (
+        (
+            f"[link={url_ex}][b]click[/b] here more[/link]",
+            14,
+            "click",
+            "here",
+            "more",
+            url_ex,
+        ),
+        (
+            f"[link={url_a}][b]中文[/b] 文档 更多[/link]",
+            12,
+            "中文",
+            "文档",
+            "更多",
+            url_a,
+        ),
+    ):
+        text = Text.from_markup(markup)
+        con = _make_console(width=width)
+
+        # Direct Text.wrap
+        wrapped = text.wrap(con, width, justify="full")
+        w_segs = list(wrapped[0].render(con, end=""))
+        assert [seg.text for seg in w_segs] == [
+            first,
+            " " * (width - cell_len(first) - cell_len(second)),
+            second,
+        ]
+        assert w_segs[0].style is not None and w_segs[0].style.bold is True
+        assert w_segs[0].style.link == url
+        assert w_segs[1].style is not None and not w_segs[1].style.bold
+        assert w_segs[1].style.link == url
+        assert w_segs[2].style is not None and not w_segs[2].style.bold
+        assert w_segs[2].style.link == url
+
+        # console.render + console.print (single unified _link_id across bold word, unbold gap, next word, next line)
+        opts = con.options.update(width=width, justify="full")
+        r_segs = [seg for seg in con.render(text, opts) if seg.text != "\n"]
+        assert [seg.text for seg in r_segs] == [
+            first,
+            " " * (width - cell_len(first) - cell_len(second)),
+            second,
+            tail,
+        ]
+        assert r_segs[0].style is not None and r_segs[0].style.bold is True
+        assert r_segs[1].style is not None and not r_segs[1].style.bold
+        assert r_segs[2].style is not None and not r_segs[2].style.bold
+        assert r_segs[3].style is not None and not r_segs[3].style.bold
+        assert all(seg.style is not None and seg.style.link == url for seg in r_segs)
+        link_ids = {seg.style._link_id for seg in r_segs if seg.style is not None}
+        assert len(link_ids) == 1 and next(iter(link_ids)) != ""
+
+        _, matches = _capture_full_justify_osc8(markup, width)
+        assert len(matches) >= 3
+        assert all(m[1] == url for m in matches)
+        assert any("  " in m[2] for m in matches)
+        assert len({m[0] for m in matches}) == 1 and matches[0][0] != ""
+
+
+def test_full_justify_different_url_links_and_whitespace_edges() -> None:
+    """Different-URL links stay unlinked across gaps; leading/consecutive spaces and non-link text stay accurate."""
+    url_a = "https://a.com"
+    url_b = "https://b.com"
+
+    # 1. Two distinct different-URL links + space -> gap unlinked
+    for markup, width, first, second in (
+        (
+            f"[link={url_a}]click[/link] [link={url_b}]here[/link] more",
+            14,
+            "click",
+            "here",
+        ),
+        (
+            f"[link={url_a}]中文[/link] [link={url_b}]文档[/link] 更多",
+            12,
+            "中文",
+            "文档",
+        ),
+    ):
+        text = Text.from_markup(markup)
+        con = _make_console(width=width)
+        wrapped = text.wrap(con, width, justify="full")
+        segs = list(wrapped[0].render(con, end=""))
+        assert len(segs) == 3
+        assert segs[0].style is not None and segs[0].style.link == url_a
+        assert segs[1].style is None or segs[1].style.link is None
+        assert segs[2].style is not None and segs[2].style.link == url_b
+
+        _, matches = _capture_full_justify_osc8(markup, width)
+        assert len(matches) == 2
+        assert [(m[1], m[2]) for m in matches] == [(url_a, first), (url_b, second)]
+        assert matches[0][0] != matches[1][0]
+
+    # 2. Leading spaces + distinct same-URL links AND single link (ASCII & CJK)
+    for markup, width, expected_line, first, second in (
+        (
+            f"  [link={url_a}]click[/link] [link={url_a}]here[/link] more",
+            16,
+            "  click     here",
+            "click",
+            "here",
+        ),
+        (
+            f"  [link={url_a}]中文[/link] [link={url_a}]文档[/link] 更多",
+            14,
+            "  中文    文档",
+            "中文",
+            "文档",
+        ),
+    ):
+        plain, matches = _capture_full_justify_osc8(markup, width)
+        assert plain.splitlines()[0] == expected_line
+        assert cell_len(plain.splitlines()[0]) == width
+        assert len(matches) == 2
+        assert [m[2] for m in matches] == [first, second]
+        assert matches[0][0] != matches[1][0]
+
+    for markup, width, expected_line in (
+        (f"  [link={url_a}]click here[/link] more", 16, "  click     here"),
+        (f"  [link={url_a}]中文 文档[/link] 更多", 14, "  中文    文档"),
+    ):
+        plain, matches = _capture_full_justify_osc8(markup, width)
+        assert plain.splitlines()[0] == expected_line
+        assert cell_len(plain.splitlines()[0]) == width
+        assert len(matches) >= 1
+        assert all(m[1] == url_a for m in matches)
+        assert len({m[0] for m in matches}) == 1 and matches[0][0] != ""
+        assert "".join(m[2] for m in matches) == expected_line.lstrip(" ")
+
+    # 3. Leading spaces + combining mark keeps space_offset exact for CJK links
+    plain_d, matches_d = _capture_full_justify_osc8(
+        f"  \u0301 [link={url_a}]中文[/link] [link={url_a}]文档[/link] 更多",
+        15,
+    )
+    assert cell_len(plain_d.splitlines()[0]) == 15
+    assert len(matches_d) == 2
+    assert [m[2] for m in matches_d] == ["中文", "文档"]
+    assert matches_d[0][0] != matches_d[1][0]
+
+    plain_s, matches_s = _capture_full_justify_osc8(
+        f"  \u0301 [link={url_a}]中文 文档[/link] 更多",
+        15,
+    )
+    assert cell_len(plain_s.splitlines()[0]) == 15
+    assert len(matches_s) >= 1
+    assert all(m[1] == url_a for m in matches_s)
+    assert len({m[0] for m in matches_s}) == 1 and matches_s[0][0] != ""
+    assert any("  " in m[2] for m in matches_s)
+    assert "".join(m[2] for m in matches_s).startswith("中文")
+
+    # 4. Consecutive spaces before/between links keep space_offset synchronized
+    for markup, width, expected_bodies in (
+        (
+            f"[link={url_a}]a[/link]  [link={url_a}]b[/link] [link={url_a}]c[/link] more",
+            10,
+            ["a", "b", "c"],
+        ),
+        (
+            f"[link={url_a}]中文[/link]  [link={url_a}]文档[/link] [link={url_a}]测试[/link] 更多",
+            18,
+            ["中文", "文档", "测试"],
+        ),
+    ):
+        plain, matches = _capture_full_justify_osc8(markup, width)
+        assert cell_len(plain.splitlines()[0]) == width
+        assert [m[2] for m in matches] == expected_bodies
+        assert len({m[0] for m in matches}) == 3
+
+    # Consecutive spaces followed by a single multi-word link must still recognize the link's gap
+    for markup, width in (
+        (f"a  [link={url_a}]click here[/link] more", 16),
+        (f"甲  [link={url_a}]中文 文档[/link] 更多", 16),
+    ):
+        plain, matches = _capture_full_justify_osc8(markup, width)
+        assert cell_len(plain.splitlines()[0]) == width
+        assert len(matches) >= 1
+        assert all(m[1] == url_a for m in matches)
+        assert len({m[0] for m in matches}) == 1 and matches[0][0] != ""
+        assert any("  " in m[2] for m in matches)
+
+    # 5. Non-link styled text with leading & consecutive spaces remains unchanged
+    con = _make_console(width=16)
+    non_link_lines = Lines(
+        [
+            Text("  foo  bar", style="bold red"),
+            Text("  中文  文档", style="bold red"),
+            Text("last"),
+        ]
+    )
+    non_link_lines.justify(con, 16, justify="full")
+    assert non_link_lines[0].plain == "  foo        bar"
+    assert non_link_lines[1].plain == "  中文      文档"
+    bold_red = Style.parse("bold red")
+    assert [(seg.text, seg.style) for seg in non_link_lines[0].render(con, end="")] == [
+        ("  ", bold_red),
+        ("foo", bold_red),
+        ("    ", bold_red),
+        ("    ", bold_red),
+        ("bar", bold_red),
+    ]
+    assert [(seg.text, seg.style) for seg in non_link_lines[1].render(con, end="")] == [
+        ("  ", bold_red),
+        ("中文", bold_red),
+        ("   ", bold_red),
+        ("   ", bold_red),
+        ("文档", bold_red),
+    ]
