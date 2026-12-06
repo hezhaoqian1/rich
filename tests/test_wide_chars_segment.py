@@ -3039,3 +3039,270 @@ def test_apply_style_preserves_winning_osc8_link_id() -> None:
     first = next(lazy_iter)
     assert consumed == 1
     assert first.style is not None and first.style._link_id == original_id
+
+
+def _extract_osc8_links(rendered: str) -> list[tuple[str, str, str]]:
+    import re
+
+    return re.findall(
+        r"\x1b\]8;id=([^;]+);([^\x1b]+)\x1b\\(.*?)\x1b\]8;;\x1b\\", rendered
+    )
+
+
+def _render_no_color(markup: str, *, width: int = 40, use_env: bool = False) -> str:
+    buf = io.StringIO()
+    if use_env:
+        console = Console(
+            file=buf,
+            width=width,
+            force_terminal=True,
+            color_system="truecolor",
+            legacy_windows=False,
+            _environ={"NO_COLOR": "1"},
+        )
+    else:
+        console = Console(
+            file=buf,
+            width=width,
+            no_color=True,
+            force_terminal=True,
+            color_system="truecolor",
+            legacy_windows=False,
+            _environ={},
+        )
+    console.print(markup)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("use_env", [False, True])
+@pytest.mark.parametrize(
+    "markup,expected_texts",
+    [
+        (
+            "[link=https://a.com]Doc1[/link] [link=https://a.com]Doc2[/link]",
+            ["Doc1", "Doc2"],
+        ),
+        (
+            "[link=https://a.com]文档一[/link] [link=https://a.com]文档二[/link]",
+            ["文档一", "文档二"],
+        ),
+        (
+            "[bold red link=https://a.com]文档一[/bold red link] "
+            "[bold red link=https://a.com]文档二[/bold red link]",
+            ["\x1b[1m文档一\x1b[0m", "\x1b[1m文档二\x1b[0m"],
+        ),
+    ],
+)
+def test_console_no_color_preserves_distinct_same_url_osc8_link_ids(
+    use_env: bool, markup: str, expected_texts: list[str]
+) -> None:
+    """Console(no_color=True) / NO_COLOR=1 keeps distinct OSC-8 ids for separate same-URL links."""
+    rendered = _render_no_color(markup, use_env=use_env)
+    links = _extract_osc8_links(rendered)
+    assert len(links) == 2
+    assert [url for _, url, _ in links] == ["https://a.com", "https://a.com"]
+    assert [text for _, _, text in links] == expected_texts
+    assert links[0][0] != "" and links[1][0] != ""
+    assert links[0][0] != links[1][0]
+
+
+@pytest.mark.parametrize("use_env", [False, True])
+@pytest.mark.parametrize(
+    "markup,expected_texts",
+    [
+        (
+            "[link=https://a.com][red]点击[/red][blue]查看[/blue][/link]",
+            ["点击", "查看"],
+        ),
+        (
+            "[link=https://a.com][bold red]点击[/bold red][italic blue]查看[/italic blue][/link]",
+            ["\x1b[1m点击\x1b[0m", "\x1b[3m查看\x1b[0m"],
+        ),
+        (
+            "[link=https://a.com][green]Click[/green] [yellow]Here[/yellow][/link]",
+            ["Click", " ", "Here"],
+        ),
+    ],
+)
+def test_console_no_color_preserves_shared_osc8_link_id_on_multicolor_link(
+    use_env: bool, markup: str, expected_texts: list[str]
+) -> None:
+    """Console(no_color=True) / NO_COLOR=1 keeps a single shared OSC-8 id on a multi-colored link."""
+    rendered = _render_no_color(markup, use_env=use_env)
+    links = _extract_osc8_links(rendered)
+    assert len(links) == len(expected_texts)
+    assert [url for _, url, _ in links] == ["https://a.com"] * len(expected_texts)
+    assert [text for _, _, text in links] == expected_texts
+    link_ids = {link_id for link_id, _, _ in links}
+    assert len(link_ids) == 1
+    assert next(iter(link_ids)) != ""
+
+
+@pytest.mark.parametrize("use_env", [False, True])
+def test_console_no_color_wrapped_multiline_link_preserves_shared_osc8_link_id(
+    use_env: bool,
+) -> None:
+    """Console(no_color=True) keeps a single shared OSC-8 id across wrapped lines of one link."""
+    # Plain wrapped CJK link
+    plain_rendered = _render_no_color(
+        "[link=https://a.com]中文长链接文本自动换行展示[/link]",
+        width=10,
+        use_env=use_env,
+    )
+    assert plain_rendered.count("\n") >= 2
+    plain_links = _extract_osc8_links(plain_rendered)
+    assert len(plain_links) >= 2
+    assert all(url == "https://a.com" for _, url, _ in plain_links)
+    assert "".join(text for _, _, text in plain_links) == "中文长链接文本自动换行展示"
+    plain_ids = {link_id for link_id, _, _ in plain_links}
+    assert len(plain_ids) == 1 and next(iter(plain_ids)) != ""
+
+    # Multi-colored wrapped CJK link
+    colored_rendered = _render_no_color(
+        "[link=https://a.com][red]中文长链接[/red][blue]自动换行展示[/blue][/link]",
+        width=10,
+        use_env=use_env,
+    )
+    assert colored_rendered.count("\n") >= 2
+    colored_links = _extract_osc8_links(colored_rendered)
+    assert len(colored_links) >= 2
+    assert all(url == "https://a.com" for _, url, _ in colored_links)
+    assert "".join(text for _, _, text in colored_links) == "中文长链接自动换行展示"
+    colored_ids = {link_id for link_id, _, _ in colored_links}
+    assert len(colored_ids) == 1 and next(iter(colored_ids)) != ""
+
+    # Wrapped link followed by a separate same-URL link keeps distinct ids per link
+    two_rendered = _render_no_color(
+        "[link=https://a.com][red]中文长链接[/red][blue]继续[/blue][/link]\n"
+        "[link=https://a.com]文档二[/link]",
+        width=10,
+        use_env=use_env,
+    )
+    two_links = _extract_osc8_links(two_rendered)
+    assert len(two_links) >= 3
+    first_ids = {link_id for link_id, _, text in two_links if text != "文档二"}
+    second_ids = {link_id for link_id, _, text in two_links if text == "文档二"}
+    assert len(first_ids) == 1
+    assert len(second_ids) == 1
+    assert first_ids != second_ids
+
+
+def test_segment_remove_color_preserves_osc8_link_id_without_mutating_styles() -> None:
+    """Segment.remove_color preserves _link_id without colliding or mutating cached Style objects."""
+    # Distinct same-URL Style objects keep distinct _link_ids
+    style1 = Style(color="red", bold=True, link="https://a.com")
+    style2 = Style(color="red", bold=True, link="https://a.com")
+    assert style1 == style2
+    assert style1._link_id != style2._link_id
+
+    distinct_out = list(
+        Segment.remove_color([Segment("文档一", style1), Segment("文档二", style2)])
+    )
+    out1, out2 = distinct_out
+    assert out1.style is not None and out2.style is not None
+    assert out1.style.color is None and out2.style.color is None
+    assert out1.style.bold is True and out2.style.bold is True
+    assert out1.style.link == "https://a.com" and out2.style.link == "https://a.com"
+    assert out1.style._link_id == style1._link_id
+    assert out2.style._link_id == style2._link_id
+    assert out1.style._link_id != out2.style._link_id
+    assert style1.color is not None and style2.color is not None
+
+    # Differently colored styles sharing one _link_id preserve their shared _link_id
+    console = Console(
+        file=io.StringIO(),
+        width=40,
+        force_terminal=True,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+    )
+    rich_text = Text.from_markup(
+        "[link=https://a.com][bold red]点击[/bold red][italic blue]查看[/italic blue][/link]"
+    )
+    raw_segs = [
+        seg for seg in console.render(rich_text) if seg.text in ("点击", "查看")
+    ]
+    assert len(raw_segs) == 2
+    assert raw_segs[0].style is not None and raw_segs[1].style is not None
+    shared_id = raw_segs[0].style._link_id
+    assert shared_id != "" and raw_segs[1].style._link_id == shared_id
+
+    colorless_shared = list(Segment.remove_color(raw_segs))
+    assert (
+        colorless_shared[0].style is not None and colorless_shared[1].style is not None
+    )
+    assert colorless_shared[0].style.color is None
+    assert colorless_shared[1].style.color is None
+    assert colorless_shared[0].style.bold is True
+    assert colorless_shared[1].style.italic is True
+    assert colorless_shared[0].style._link_id == shared_id
+    assert colorless_shared[1].style._link_id == shared_id
+
+    # Reused cached Style.parse() instance and style.without_color are never mutated
+    parsed = Style.parse("bold red link https://a.com")
+    parsed_id = parsed._link_id
+    before_without = parsed.without_color
+    before_without_id = before_without._link_id
+    assert parsed_id != "" and before_without_id != parsed_id
+
+    reused_out = list(
+        Segment.remove_color([Segment("a", parsed), Segment("b", parsed)])
+    )
+    assert reused_out[0].style is not None and reused_out[1].style is not None
+    assert reused_out[0].style is not parsed
+    assert reused_out[0].style is reused_out[1].style
+    assert reused_out[0].style.color is None and reused_out[0].style.bold is True
+    assert reused_out[0].style._link_id == parsed_id
+    # Original cached Style and prior/subsequent style.without_color remain untouched
+    assert Style.parse("bold red link https://a.com") is parsed
+    assert parsed.color is not None and parsed._link_id == parsed_id
+    assert before_without._link_id == before_without_id
+    after_without = parsed.without_color
+    assert after_without is not reused_out[0].style
+    assert after_without._link_id not in ("", parsed_id, before_without_id)
+
+    # Unlinked, null, None, meta-only, link+meta, control, and lazy generator behavior
+    unlinked = Style(color="green", underline=True)
+    meta_only = Style(color="yellow", meta={"k": "v"})
+    link_meta = Style(color="cyan", link="https://b.com", meta={"k": "v"})
+    ctrl: list[ControlCode] = [(ControlType.HOME,)]
+    mixed_out = list(
+        Segment.remove_color(
+            [
+                Segment("u1", unlinked),
+                Segment("u2", unlinked),
+                Segment("n", None),
+                Segment("null", Style.null()),
+                Segment("m", meta_only),
+                Segment("lm", link_meta),
+                Segment("", style1, ctrl),
+            ]
+        )
+    )
+    assert mixed_out[0].style is not None and mixed_out[0].style is mixed_out[1].style
+    assert mixed_out[0].style.color is None and mixed_out[0].style.underline is True
+    assert mixed_out[0].style._link_id == ""
+    assert mixed_out[2] == Segment("n", None)
+    assert mixed_out[3] == Segment("null", None)
+    assert mixed_out[4].style is not None and mixed_out[4].style._link_id == ""
+    assert mixed_out[5].style is not None
+    assert mixed_out[5].style.color is None
+    assert mixed_out[5].style.link == "https://b.com"
+    assert mixed_out[5].style._link_id == link_meta._link_id
+    assert mixed_out[6].control == ctrl
+    assert mixed_out[6].style is not None
+    assert mixed_out[6].style._link_id == style1._link_id
+
+    consumed = 0
+
+    def _gen() -> Iterable[Segment]:
+        nonlocal consumed
+        for label in ("a", "b"):
+            consumed += 1
+            yield Segment(label, style1)
+
+    lazy_iter = iter(Segment.remove_color(_gen()))
+    first = next(lazy_iter)
+    assert consumed == 1
+    assert first.style is not None and first.style._link_id == style1._link_id

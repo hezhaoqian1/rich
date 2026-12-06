@@ -860,10 +860,16 @@ class Segment(NamedTuple):
         Yields:
             Segment: Segments with colorless style.
         """
-        cache: dict[Style, Style] = {}
+        cache: dict[Style | tuple[Style, str], Style] = {}
         for text, style, control in segments:
             if style:
-                if (colorless_style := cache.get(style)) is None:
+                if style._link:
+                    key = (style, style._link_id)
+                    if (colorless_style := cache.get(key)) is None:
+                        colorless_style = style.without_color
+                        colorless_style._link_id = style._link_id
+                        cache[key] = colorless_style
+                elif (colorless_style := cache.get(style)) is None:
                     colorless_style = cache[style] = style.without_color
                 yield cls(text, colorless_style, control)
             else:
