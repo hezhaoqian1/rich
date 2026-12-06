@@ -754,7 +754,7 @@ class Syntax(JupyterMixin):
         _Segment = Segment
         new_line = _Segment("\n")
 
-        line_pointer = "> " if options.legacy_windows else "❱ "
+        line_pointer = "> " if (options.legacy_windows or options.ascii_only) else "❱ "
 
         (
             background_style,

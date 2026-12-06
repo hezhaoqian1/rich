@@ -692,7 +692,9 @@ class Traceback:
                     yield Constrain(
                         Panel(
                             self._render_syntax_error(
-                                stack.syntax_error, tab_size=console.tab_size
+                                stack.syntax_error,
+                                tab_size=console.tab_size,
+                                ascii_only=options.ascii_only,
                             ),
                             style=background_style,
                             border_style="traceback.border.syntax_error",
@@ -747,7 +749,10 @@ class Traceback:
 
     @group()
     def _render_syntax_error(
-        self, syntax_error: _SyntaxError, tab_size: int = 8
+        self,
+        syntax_error: _SyntaxError,
+        tab_size: int = 8,
+        ascii_only: bool = False,
     ) -> RenderResult:
         highlighter = ReprHighlighter()
         path_highlighter = PathHighlighter()
@@ -770,8 +775,9 @@ class Traceback:
             if "\t" in prefix:
                 prefix = _expand_tabs(prefix, tab_size)
         cell_offset = cell_len(prefix)
+        caret = "^" if ascii_only else "▲"
         syntax_error_text += Text.from_markup(
-            "\n" + " " * cell_offset + "[traceback.offset]▲[/]",
+            f"\n{' ' * cell_offset}[traceback.offset]{caret}[/]",
             style="pygments.text",
         )
         yield syntax_error_text

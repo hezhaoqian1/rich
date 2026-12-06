@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import io
+import linecache
+import sys
+from pathlib import Path
 from typing import Sequence
 
 import pytest
@@ -21,6 +24,7 @@ from rich.segment import Segment
 from rich.syntax import PygmentsSyntaxTheme, Syntax
 from rich.table import Table
 from rich.text import _PROTECTED_GRAPHEME_RE
+from rich.traceback import Traceback
 
 SINGLE_LINE_CJK_CODE = 'msg = "简体中文测试代码片段用于验证表格内语法高亮折行效果 🚀"'
 MULTI_LINE_CJK_CODE = (
@@ -1721,3 +1725,248 @@ def test_syntax_protected_graphemes_all_unicode_versions(
         lines = plain.splitlines()
         border_width = cell_len(lines[0], unicode_version)
         assert all(cell_len(line, unicode_version) == border_width for line in lines)
+
+
+@pytest.mark.parametrize(
+    "encoding,code",
+    [
+        ("gbk", "变量 = '你好'"),
+        ("cp936", "变量 = '你好'"),
+        ("big5", "x = '你好'"),
+        ("shift_jis", "x = 'hello'"),
+        ("cp949", "x = 'hello'"),
+        ("cp1252", "x = 'hello'"),
+        ("ascii", "x = 'hello'"),
+    ],
+    ids=["gbk", "cp936", "big5", "shift_jis", "cp949", "cp1252", "ascii"],
+)
+def test_syntax_highlight_pointer_ascii_only_non_utf_encodings(
+    encoding: str, code: str
+) -> None:
+    """Syntax highlight_lines falls back to '> ' on non-UTF streams with ascii_only=True."""
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding)
+    console = Console(
+        file=stream,
+        width=60,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    assert console.options.ascii_only is True
+
+    syntax = Syntax(
+        code,
+        "python",
+        theme="monokai",
+        line_numbers=True,
+        highlight_lines={1},
+        indent_guides=True,
+    )
+    console.print(syntax)
+    stream.flush()
+    output = raw.getvalue().decode(encoding)
+    assert "> 1 " in output
+    assert code in output
+    assert "\u2771" not in output
+
+    segments = list(console.render(syntax))
+    pointer_segments = [seg for seg in segments if seg.text == "> "]
+    assert len(pointer_segments) == 1
+    assert pointer_segments[0].style is not None
+    assert pointer_segments[0].style.color == Color.parse("red")
+    assert pointer_segments[0].style.bgcolor == Color.parse("#272822")
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "cp65001"])
+def test_syntax_highlight_pointer_utf8_keeps_unicode_chevron(encoding: str) -> None:
+    """UTF-8 and cp65001 streams continue emitting the Unicode '❱ ' highlight pointer."""
+    raw: io.BytesIO | None = None
+    stream: io.TextIOBase
+    if encoding == "cp65001" and sys.platform != "win32":
+
+        class _CP65001StringIO(io.StringIO):
+            @property
+            def encoding(self) -> str:
+                return "cp65001"
+
+        stream = _CP65001StringIO()
+    else:
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding=encoding)
+    console = Console(
+        file=stream,
+        width=60,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    assert console.options.ascii_only is False
+
+    console.print(
+        Syntax("变量 = '你好'", "python", line_numbers=True, highlight_lines={1})
+    )
+    stream.flush()
+    if raw is not None:
+        output = raw.getvalue().decode("utf-8")
+    else:
+        assert isinstance(stream, io.StringIO)
+        output = stream.getvalue()
+    assert "\u2771 1 " in output
+    assert "变量 = '你好'" in output
+
+
+@pytest.mark.parametrize(
+    "encoding,source,expected_snippet",
+    [
+        ("gbk", "变量 = '你好'\n结果 = 1 / 0\n", "变量 = '你好'"),
+        ("cp936", "变量 = '你好'\n结果 = 1 / 0\n", "变量 = '你好'"),
+        ("cp1252", "value = 'hello'\nresult = 1 / 0\n", "value = 'hello'"),
+        ("ascii", "value = 'hello'\nresult = 1 / 0\n", "value = 'hello'"),
+    ],
+    ids=["gbk", "cp936", "cp1252", "ascii"],
+)
+def test_traceback_renders_on_gbk_and_non_utf_streams_without_unicode_encode_error(
+    tmp_path: Path,
+    encoding: str,
+    source: str,
+    expected_snippet: str,
+) -> None:
+    """Traceback rendering uses ASCII '> ' pointer on GBK/cp936/cp1252/ascii streams."""
+    script_path = tmp_path / f"crash_{encoding}.py"
+    script_path.write_text(source, encoding="utf-8")
+    path_str = str(script_path)
+    linecache.cache.pop(path_str, None)
+
+    try:
+        code_obj = compile(source, path_str, "exec")
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding=encoding)
+        console = Console(
+            file=stream,
+            width=70,
+            legacy_windows=False,
+            color_system=None,
+            _environ={},
+        )
+        assert console.options.ascii_only is True
+
+        raw_print_exc = io.BytesIO()
+        stream_print_exc = io.TextIOWrapper(raw_print_exc, encoding=encoding)
+        console_print_exc = Console(
+            file=stream_print_exc,
+            width=70,
+            legacy_windows=False,
+            color_system=None,
+            _environ={},
+        )
+
+        try:
+            exec(code_obj, {})
+        except ZeroDivisionError as exc:
+            exc_tb = exc.__traceback__
+            assert exc_tb is not None
+            inner_tb = exc_tb.tb_next if exc_tb.tb_next is not None else exc_tb
+            rich_tb = Traceback.from_exception(type(exc), exc, inner_tb, width=70)
+            console.print(rich_tb)
+            console_print_exc.print_exception(extra_lines=0)
+        else:
+            pytest.fail("Expected ZeroDivisionError")
+
+        stream.flush()
+        output = raw.getvalue().decode(encoding)
+        assert "> 2 " in output
+        assert expected_snippet in output
+        assert "ZeroDivisionError" in output
+        assert "\u2771" not in output
+
+        stream_print_exc.flush()
+        print_exc_output = raw_print_exc.getvalue().decode(encoding)
+        assert "> 2 " in print_exc_output
+        assert "ZeroDivisionError" in print_exc_output
+        assert "\u2771" not in print_exc_output
+
+        # UTF-8 Traceback still emits the Unicode '❱ ' highlight pointer
+        utf8_raw = io.BytesIO()
+        utf8_stream = io.TextIOWrapper(utf8_raw, encoding="utf-8")
+        utf8_console = Console(
+            file=utf8_stream,
+            width=70,
+            legacy_windows=False,
+            color_system=None,
+            _environ={},
+        )
+        utf8_console.print(rich_tb)
+        utf8_stream.flush()
+        utf8_output = utf8_raw.getvalue().decode("utf-8")
+        assert "\u2771 2 " in utf8_output
+    finally:
+        linecache.cache.pop(path_str, None)
+
+
+@pytest.mark.parametrize(
+    "encoding,source,target_substring",
+    [
+        ("gbk", 'print("你好"，1)', "，"),
+        ("cp936", 'print("你好"，1)', "，"),
+        ("cp1252", "x = (1 + 2", None),
+        ("ascii", "x = (1 + 2", None),
+    ],
+    ids=["gbk", "cp936", "cp1252", "ascii"],
+)
+def test_traceback_syntax_error_caret_ascii_only_and_utf8(
+    encoding: str,
+    source: str,
+    target_substring: str | None,
+) -> None:
+    """SyntaxError traceback emits ASCII '^' caret on ascii_only streams and '▲' on UTF-8."""
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding)
+    console = Console(
+        file=stream,
+        width=70,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    assert console.options.ascii_only is True
+
+    try:
+        compile(source, "<string>", "exec")
+    except SyntaxError as exc:
+        rich_tb = Traceback.from_exception(type(exc), exc, exc.__traceback__, width=70)
+        console.print_exception(extra_lines=0)
+    else:
+        pytest.fail("Expected SyntaxError")
+
+    stream.flush()
+    output = raw.getvalue().decode(encoding)
+    assert "SyntaxError" in output
+    assert "^" in output
+    assert "\u25b2" not in output
+    assert "\u2771" not in output
+
+    if target_substring is not None:
+        lines = output.splitlines()
+        caret_idx = next(i for i, line in enumerate(lines) if "^" in line)
+        code_inner = lines[caret_idx - 1][2:-2].rstrip(" ")
+        caret_inner = lines[caret_idx][2:-2].rstrip(" ")
+        assert caret_inner.index("^") == cell_len(
+            code_inner[: code_inner.index(target_substring)]
+        )
+
+    # UTF-8 SyntaxError traceback continues emitting Unicode '▲' caret
+    utf8_raw = io.BytesIO()
+    utf8_stream = io.TextIOWrapper(utf8_raw, encoding="utf-8")
+    utf8_console = Console(
+        file=utf8_stream,
+        width=70,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    utf8_console.print(rich_tb)
+    utf8_stream.flush()
+    utf8_output = utf8_raw.getvalue().decode("utf-8")
+    assert "\u25b2" in utf8_output
+    assert "SyntaxError" in utf8_output
