@@ -1076,7 +1076,7 @@ def divide_line(
                     continue
             if oversized and fold:
                 # Fold the word across multiple lines.
-                folded_word = chop_cells(stripped_word, width, version)
+                folded_word = _chop_keeping_cjk_pairs(stripped_word, width, version)
                 for last, line in loop_last(folded_word):
                     if start:
                         append(start)

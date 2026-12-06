@@ -4105,3 +4105,217 @@ def test_divide_line_ascii_fast_path_bypasses_regex_and_version_resolution(
     for non_printable in ("a\tb", "a\x1bb", "a\x7fb", "a\nb"):
         with pytest.raises(AssertionError, match="re_word.finditer"):
             divide_line(non_printable, 2, fold=True)
+
+
+def test_divide_line_fold_keeps_cjk_pairs_on_non_cjk_tokens() -> None:
+    """Folding non-CJK tokens keeps exact 2-char ——/…… pairs intact without changing runs or width=1."""
+    console = _make_console(width=40)
+
+    # Exact regression cases without adjacent CJK ideographs in the folded token.
+    for text, width, expected in (
+        ("2020——2026", 5, ["2020", "——202", "6"]),
+        ("2020——2026", 6, ["2020——", "2026"]),
+        ("2020……2026", 5, ["2020", "……202", "6"]),
+        ("Python——Rust", 7, ["Python", "——Rust"]),
+        ("Python……Rust", 7, ["Python", "……Rust"]),
+        ("结果： loading……", 8, ["结果： ", "loading", "……"]),
+        ("结果： loading——", 8, ["结果： ", "loading", "——"]),
+        ("abc—— d", 4, ["abc", "—— d"]),
+        ("ab—— c", 3, ["ab", "—— ", "c"]),
+        ("a——……b", 2, ["a", "——", "……", "b"]),
+        ("a——……b", 4, ["a——", "……b"]),
+    ):
+        breaks = divide_line(text, width, fold=True)
+        _assert_strictly_monotonic(breaks, len(text))
+        assert _slice_by_breaks(text, breaks) == expected
+        # Both unstyled (can_fold_skip fast path) and styled Text.wrap match and fit within width.
+        unstyled_lines = [
+            line.plain for line in Text(text).wrap(console, width, overflow="fold")
+        ]
+        styled_lines = [
+            line.plain
+            for line in Text(text, style=Style(bold=True)).wrap(
+                console, width, overflow="fold"
+            )
+        ]
+        assert unstyled_lines == expected
+        assert styled_lines == expected
+        assert all(cell_len(line.rstrip()) <= width for line in unstyled_lines)
+
+    # Panel default folding keeps "Python——Rust" and "Python……Rust" pairs unbroken.
+    for content, expected_second in (
+        ("Python——Rust", "│ ——Rust  │"),
+        ("Python……Rust", "│ ……Rust  │"),
+    ):
+        panel_console = _make_console(width=11)
+        panel_console.print(Panel(content))
+        rendered = panel_console.export_text(styles=False).splitlines()
+        assert rendered == [
+            "╭─────────╮",
+            "│ Python  │",
+            expected_second,
+            "╰─────────╯",
+        ]
+        assert {cell_len(line) for line in rendered} == {11}
+
+    # Emoji + —— / …… (tested under Unicode 17.0.0 where emoji are double-width).
+    for emoji_text, width, expected in (
+        ("🚀——🔥", 3, ["🚀", "——", "🔥"]),
+        ("🚀……🔥", 3, ["🚀", "……", "🔥"]),
+        ("🚀a——🔥", 4, ["🚀a", "——🔥"]),
+        ("🚀a……🔥", 4, ["🚀a", "……🔥"]),
+        ("👨‍👩‍👧‍👦a——b", 4, ["👨‍👩‍👧‍👦a", "——b"]),
+        ("🇺🇸a……b", 4, ["🇺🇸a", "……b"]),
+    ):
+        breaks = divide_line(emoji_text, width, fold=True, unicode_version="17.0.0")
+        _assert_strictly_monotonic(breaks, len(emoji_text))
+        assert _slice_by_breaks(emoji_text, breaks) == expected
+
+    # Triple and quadruple runs are NOT exact 2-char pairs; they chop identically to chop_cells.
+    for run_text, width, expected in (
+        ("2020———2026", 5, ["2020—", "——202", "6"]),
+        ("2020————2026", 5, ["2020—", "———20", "26"]),
+        ("loading………", 8, ["loading…", "……"]),
+        ("loading…………", 8, ["loading…", "………"]),
+    ):
+        breaks = divide_line(run_text, width, fold=True)
+        _assert_strictly_monotonic(breaks, len(run_text))
+        assert _slice_by_breaks(run_text, breaks) == expected
+        assert expected == chop_cells(run_text, width)
+
+    # fold=False never folds oversized non-CJK tokens.
+    assert divide_line("2020——2026", 5, fold=False) == []
+    assert divide_line("结果： loading……", 8, fold=False) == [4]
+
+    # width=0, width=1, and width=2 boundary cases.
+    assert divide_line("2020——2026", 0, fold=True) == []
+    for sample in ("a——b", "a……b", "2020——2026", "🚀——🔥"):
+        breaks_w1 = divide_line(sample, 1, fold=True)
+        _assert_strictly_monotonic(breaks_w1, len(sample))
+        assert _slice_by_breaks(sample, breaks_w1) == chop_cells(sample, 1)
+    assert [line.plain for line in Text("a——b").wrap(console, 1, overflow="fold")] == [
+        "a",
+        "—",
+        "—",
+        "b",
+    ]
+    for sample, expected in (
+        ("a——b", ["a", "——", "b"]),
+        ("a……b", ["a", "……", "b"]),
+        ("2020——2026", ["20", "20", "——", "20", "26"]),
+        ("  ——", ["  ", "——"]),
+        ("   ——", ["  ", " ", "——"]),
+        ("\u200b——a", ["\u200b——", "a"]),
+        ("a\u200b——", ["a\u200b", "——"]),
+    ):
+        breaks_w2 = divide_line(sample, 2, fold=True)
+        _assert_strictly_monotonic(breaks_w2, len(sample))
+        assert _slice_by_breaks(sample, breaks_w2) == expected
+    assert [line.plain for line in Text("a——b").wrap(console, 2, overflow="fold")] == [
+        "a",
+        "——",
+        "b",
+    ]
+
+
+def test_divide_line_fold_cjk_pairs_all_unicode_versions_and_can_fold_skip() -> None:
+    """Across all 21 Unicode versions, pair folding keeps exact pairs intact and upholds can_fold_skip."""
+    assert len(VERSIONS) == 21
+    assert set(VERSIONS) >= {"4.1.0", "17.0.0"}
+
+    exact_pair_samples = (
+        "2020——2026",
+        "Python——Rust",
+        "loading……",
+        "结果： loading……",
+        "🚀——🔥",
+        "🚀……🔥",
+        "🚀a——🔥",
+        "👨‍👩‍👧‍👦a——b",
+        "🇺🇸a……b",
+        "a——……b",
+        "\u200b——a",
+        "a\u200b——",
+        "  ——",
+    )
+    all_samples = (
+        *exact_pair_samples,
+        "2020———2026",
+        "2020————2026",
+        "loading………",
+        "loading…………",
+        "a——\u0301b",
+        "a—\u200d——b",
+    )
+    pair_midpoints = {
+        sample: {
+            match.start() + 1
+            for match in re.finditer(r"(?<!—)——(?!—)|(?<!…)……(?!…)", sample)
+        }
+        for sample in exact_pair_samples
+    }
+
+    for unicode_version in VERSIONS:
+        assert _slice_by_breaks(
+            "2020——2026",
+            divide_line("2020——2026", 5, fold=True, unicode_version=unicode_version),
+        ) == ["2020", "——202", "6"]
+        assert _slice_by_breaks(
+            "Python——Rust",
+            divide_line("Python——Rust", 7, fold=True, unicode_version=unicode_version),
+        ) == ["Python", "——Rust"]
+        assert _slice_by_breaks(
+            "结果： loading……",
+            divide_line(
+                "结果： loading……", 8, fold=True, unicode_version=unicode_version
+            ),
+        ) == ["结果： ", "loading", "……"]
+        assert _slice_by_breaks(
+            "2020———2026",
+            divide_line("2020———2026", 5, fold=True, unicode_version=unicode_version),
+        ) == ["2020—", "——202", "6"]
+        assert _slice_by_breaks(
+            "2020————2026",
+            divide_line("2020————2026", 5, fold=True, unicode_version=unicode_version),
+        ) == ["2020—", "———20", "26"]
+        assert _slice_by_breaks(
+            "loading………",
+            divide_line("loading………", 8, fold=True, unicode_version=unicode_version),
+        ) == ["loading…", "……"]
+
+        for sample in all_samples:
+            assert rich_wrap._chop_keeping_cjk_pairs(
+                sample, 1, unicode_version
+            ) == chop_cells(sample, 1, unicode_version)
+            for width in (2, 3, 4, 5, 6, 7, 8, 9):
+                chunks = rich_wrap._chop_keeping_cjk_pairs(
+                    sample, width, unicode_version
+                )
+                assert all(chunks)
+                assert "".join(chunks) == sample
+                assert all(
+                    cell_len(chunk, unicode_version) <= width for chunk in chunks
+                )
+
+                breaks = divide_line(
+                    sample, width, fold=True, unicode_version=unicode_version
+                )
+                _assert_strictly_monotonic(breaks, len(sample))
+                parts = _slice_by_breaks(sample, breaks)
+                assert "".join(parts) == sample
+                assert all(
+                    cell_len(part.rstrip(), unicode_version) <= width for part in parts
+                )
+                if sample in pair_midpoints:
+                    assert pair_midpoints[sample].isdisjoint(breaks), (
+                        f"Split pair in {sample!r} at width={width} "
+                        f"version={unicode_version}: breaks={breaks!r}"
+                    )
+
+    # Verify Text.wrap fast path (can_fold_skip) and styled path both satisfy cell_len <= width.
+    console = _make_console(width=40)
+    for sample in all_samples:
+        for width in (2, 3, 4, 5, 7, 8):
+            for text_obj in (Text(sample), Text(sample, style=Style(italic=True))):
+                wrapped = text_obj.wrap(console, width, overflow="fold")
+                assert all(cell_len(line.plain.rstrip()) <= width for line in wrapped)
