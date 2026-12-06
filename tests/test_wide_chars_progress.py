@@ -2753,3 +2753,761 @@ def test_progress_bar_zero_width_chinese_label_live_and_table_grid_no_overflow()
         )
     ]
     assert all(cell_len(line) <= width for line in stacked_lines)
+
+
+def _render_truecolor_text(text: Text) -> str:
+    """Render a Text renderable to a truecolor ANSI string."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=80,
+        force_terminal=True,
+        color_system="truecolor",
+        legacy_windows=False,
+        _environ={},
+    )
+    console.print(text, end="")
+    return buf.getvalue()
+
+
+def test_task_progress_column_markup_false_no_tag_leak() -> None:
+    """TaskProgressColumn(markup=False) styles output via style= without leaking [progress.percentage]."""
+    from rich.progress import Task, TaskID
+
+    task = Task(TaskID(1), "任务", 100, 50, _get_time=lambda: 0.0)
+    unknown_task = Task(TaskID(2), "未知", None, 0, _get_time=lambda: 0.0)
+
+    default_col = TaskProgressColumn()
+    no_markup_col = TaskProgressColumn(markup=False)
+    assert default_col.markup is True
+    assert no_markup_col.markup is False
+
+    default_text = default_col.render(task)
+    no_markup_text = no_markup_col.render(task)
+    assert no_markup_text.plain == " 50%"
+    assert "[progress.percentage]" not in no_markup_text.plain
+    assert no_markup_text.style == "progress.percentage"
+    assert _render_truecolor_text(no_markup_text) == "\x1b[35m 50%\x1b[0m"
+    assert _render_truecolor_text(default_text) == "\x1b[35m 50%\x1b[0m"
+
+    # text_format_no_percentage with closing-tag-like CJK text must not raise or leak.
+    unknown_col = TaskProgressColumn(markup=False, text_format_no_percentage="[/未知]")
+    unknown_text = unknown_col.render(unknown_task)
+    assert unknown_text.plain == "[/未知]"
+    assert unknown_text.style == "progress.percentage"
+
+    # Explicit style= is no longer shadowed by an embedded [progress.percentage] markup tag.
+    assert (
+        _render_truecolor_text(TaskProgressColumn(style="cyan").render(task))
+        == "\x1b[36m 50%\x1b[0m"
+    )
+    assert (
+        _render_truecolor_text(
+            TaskProgressColumn(markup=False, style="cyan").render(task)
+        )
+        == "\x1b[36m 50%\x1b[0m"
+    )
+    assert (
+        _render_truecolor_text(
+            TaskProgressColumn(
+                text_format="[green]{task.percentage:>3.0f}%[/green]"
+            ).render(task)
+        )
+        == "\x1b[32m 50%\x1b[0m"
+    )
+    assert (
+        TaskProgressColumn(text_format="[{task.percentage:>3.0f}%]", markup=False)
+        .render(task)
+        .plain
+        == "[ 50%]"
+    )
+
+
+def test_progress_console_markup_and_emoji_false_with_cjk_paths() -> None:
+    """Progress honors Console(markup=False, emoji=False, emoji_variant=...) without leaking [progress.*]."""
+    from rich.theme import Theme
+
+    description = "[/tmp/报告.csv] :rocket:"
+
+    # Console(markup=False) keeps brackets literal, still expands emoji (default emoji=True).
+    buf_no_markup = io.StringIO()
+    console_no_markup = Console(
+        file=buf_no_markup,
+        width=80,
+        color_system=None,
+        force_terminal=False,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+    )
+    progress_no_markup = Progress(
+        console=console_no_markup, get_time=lambda: 0.0, auto_refresh=False
+    )
+    progress_no_markup.add_task(description, total=100, completed=50)
+    console_no_markup.print(progress_no_markup.get_renderable())
+    out_no_markup = buf_no_markup.getvalue()
+    assert "[/tmp/报告.csv] 🚀" in out_no_markup
+    assert "50%" in out_no_markup
+    assert "[progress.description]" not in out_no_markup
+    assert "[progress.percentage]" not in out_no_markup
+
+    # Console(markup=False, emoji=False) keeps both brackets and emoji shortcodes literal.
+    buf_plain = io.StringIO()
+    console_plain = Console(
+        file=buf_plain,
+        width=80,
+        color_system=None,
+        force_terminal=False,
+        legacy_windows=False,
+        markup=False,
+        emoji=False,
+        _environ={},
+    )
+    progress_plain = Progress(
+        SpinnerColumn("dots", finished_text=Text("[/完成] :rocket:")),
+        *Progress.get_default_columns(),
+        console=console_plain,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    tid = progress_plain.add_task(description, total=100, completed=50)
+    console_plain.print(progress_plain.get_renderable())
+    progress_plain.update(tid, completed=100)
+    console_plain.print(progress_plain.get_renderable())
+    lines = buf_plain.getvalue().splitlines()
+    assert len(lines) == 2
+    assert description in lines[0]
+    assert "50%" in lines[0]
+    assert lines[1].startswith("[/完成] :rocket:")
+    assert description in lines[1]
+    assert "100%" in lines[1]
+    assert "[progress." not in buf_plain.getvalue()
+
+    # Console(markup=True, emoji=False) parses markup but leaves emoji shortcode literal.
+    buf_no_emoji = io.StringIO()
+    console_no_emoji = Console(
+        file=buf_no_emoji,
+        width=80,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        markup=True,
+        emoji=False,
+        _environ={},
+    )
+    progress_no_emoji = Progress(
+        console=console_no_emoji, get_time=lambda: 0.0, auto_refresh=False
+    )
+    progress_no_emoji.add_task("[bold]报告[/bold] :rocket:", total=100, completed=50)
+    console_no_emoji.print(progress_no_emoji.get_renderable())
+    out_no_emoji = buf_no_emoji.getvalue()
+    assert "\x1b[1m报告\x1b[0m :rocket:" in out_no_emoji
+    assert "🚀" not in out_no_emoji
+
+    # Console(emoji_variant="text") propagates emoji variant.
+    buf_variant = io.StringIO()
+    console_variant = Console(
+        file=buf_variant,
+        width=80,
+        color_system=None,
+        force_terminal=False,
+        legacy_windows=False,
+        emoji_variant="text",
+        _environ={},
+    )
+    progress_variant = Progress(
+        TextColumn("{task.description}"),
+        console=console_variant,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    progress_variant.add_task(":rocket:", total=100, completed=50)
+    console_variant.print(progress_variant.get_renderable())
+    assert "\U0001f680\ufe0e" in buf_variant.getvalue()
+
+    # Custom theme styles apply to both default TextColumn and TaskProgressColumn under markup=False.
+    buf_themed = io.StringIO()
+    console_themed = Console(
+        file=buf_themed,
+        width=80,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        emoji=False,
+        theme=Theme(
+            {"progress.description": "bold blue", "progress.percentage": "green"}
+        ),
+        _environ={},
+    )
+    progress_themed = Progress(
+        console=console_themed, get_time=lambda: 0.0, auto_refresh=False
+    )
+    progress_themed.add_task("[/tmp/报告.csv]", total=100, completed=50)
+    console_themed.print(progress_themed.get_renderable())
+    out_themed = buf_themed.getvalue()
+    assert "\x1b[1;34m[/tmp/报告.csv]\x1b[0m" in out_themed
+    assert "\x1b[32m 50%\x1b[0m" in out_themed
+    assert "[progress." not in out_themed
+
+    # TaskProgressColumn with indeterminate text_format_no_percentage also inherits Console flags.
+    buf_indet = io.StringIO()
+    console_indet = Console(
+        file=buf_indet,
+        width=80,
+        color_system=None,
+        force_terminal=False,
+        legacy_windows=False,
+        markup=False,
+        emoji=False,
+        _environ={},
+    )
+    progress_indet = Progress(
+        TaskProgressColumn(text_format_no_percentage="[/未知] :hourglass:"),
+        console=console_indet,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    progress_indet.add_task("t", total=None)
+    console_indet.print(progress_indet.get_renderable())
+    assert buf_indet.getvalue().strip() == "[/未知] :hourglass:"
+
+
+def test_progress_explicit_text_column_markup_reuse_max_refresh_and_subclass() -> None:
+    """Explicit markup= overrides Console, shared columns stay isolated, max_refresh and subclasses work."""
+    from rich.progress import Task, TaskID
+
+    # Explicit markup=True overrides Console(markup=False) while honoring emoji=False.
+    buf_explicit_true = io.StringIO()
+    c_no_markup = Console(
+        file=buf_explicit_true,
+        width=80,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        emoji=False,
+        _environ={},
+    )
+    p_explicit_true = Progress(
+        TextColumn("[bold]{task.description}[/bold]", markup=True),
+        console=c_no_markup,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    p_explicit_true.add_task("报告 :rocket:", total=100)
+    c_no_markup.print(p_explicit_true.get_renderable())
+    assert buf_explicit_true.getvalue() == "\x1b[1m报告 :rocket:\x1b[0m\n"
+
+    # Explicit markup=False overrides Console(markup=True, emoji=True) and leaves emoji literal.
+    buf_explicit_false = io.StringIO()
+    c_markup = Console(
+        file=buf_explicit_false,
+        width=80,
+        color_system=None,
+        force_terminal=False,
+        legacy_windows=False,
+        markup=True,
+        emoji=True,
+        _environ={},
+    )
+    p_explicit_false = Progress(
+        TextColumn("{task.description}", markup=False),
+        console=c_markup,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    p_explicit_false.add_task("[/tmp/报告.csv] :rocket:", total=100)
+    c_markup.print(p_explicit_false.get_renderable())
+    assert buf_explicit_false.getvalue() == "[/tmp/报告.csv] :rocket:\n"
+
+    # Shared default TextColumn has no cross-talk between consoles or standalone render().
+    shared = TextColumn("{task.description}")
+    assert shared.markup is True
+    buf_a, buf_b = io.StringIO(), io.StringIO()
+    ca = Console(
+        file=buf_a,
+        width=80,
+        color_system=None,
+        force_terminal=False,
+        legacy_windows=False,
+        markup=False,
+        emoji=False,
+        _environ={},
+    )
+    cb = Console(
+        file=buf_b,
+        width=80,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        markup=True,
+        emoji=False,
+        _environ={},
+    )
+    pa = Progress(shared, console=ca, get_time=lambda: 0.0, auto_refresh=False)
+    pb = Progress(shared, console=cb, get_time=lambda: 0.0, auto_refresh=False)
+    pa.add_task("[/tmp/报告.csv]", total=100)
+    pb.add_task("[bold]报告[/bold]", total=100)
+    ca.print(pa.get_renderable())
+    cb.print(pb.get_renderable())
+    assert buf_a.getvalue() == "[/tmp/报告.csv]\n"
+    assert buf_b.getvalue() == "\x1b[1m报告\x1b[0m\n"
+    assert shared.markup is True
+    standalone = shared.render(
+        Task(TaskID(1), "[bold]独立[/bold]", 100, 0, _get_time=lambda: 0.0)
+    )
+    assert standalone.plain == "独立"
+
+    # Post-init mutation col.markup = False disables markup even on Console(markup=True).
+    shared.markup = False
+    buf_mut = io.StringIO()
+    c_mut = Console(
+        file=buf_mut,
+        width=80,
+        color_system=None,
+        force_terminal=False,
+        legacy_windows=False,
+        markup=True,
+        _environ={},
+    )
+    p_mut = Progress(shared, console=c_mut, get_time=lambda: 0.0, auto_refresh=False)
+    p_mut.add_task("[/tmp/报告.csv]", total=100)
+    c_mut.print(p_mut.get_renderable())
+    assert buf_mut.getvalue() == "[/tmp/报告.csv]\n"
+
+    # max_refresh cache is honored under Console(markup=False).
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    throttled = TextColumn("{task.description}")
+    throttled.max_refresh = 3.0
+    buf_th = io.StringIO()
+    c_th = Console(
+        file=buf_th,
+        width=80,
+        color_system=None,
+        force_terminal=False,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+    )
+    p_th = Progress(throttled, console=c_th, get_time=clock, auto_refresh=False)
+    tid = p_th.add_task("[/第0帧]", total=100)
+    c_th.print(p_th.get_renderable())
+    now = 1.0
+    p_th.update(tid, description="[/第1帧]")
+    c_th.print(p_th.get_renderable())
+    now = 4.0
+    p_th.update(tid, description="[/第4帧]")
+    c_th.print(p_th.get_renderable())
+    assert buf_th.getvalue().splitlines() == ["[/第0帧]", "[/第0帧]", "[/第4帧]"]
+
+    # Custom TextColumn subclass overriding render() keeps its override invoked.
+    class CustomTextColumn(TextColumn):
+        def render(self, task: Task) -> Text:
+            return Text(f"custom:{task.description}")
+
+    buf_sub = io.StringIO()
+    c_sub = Console(
+        file=buf_sub,
+        width=80,
+        color_system=None,
+        force_terminal=False,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+    )
+    p_sub = Progress(
+        CustomTextColumn("{task.description}"),
+        console=c_sub,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    p_sub.add_task("[/tmp/报告.csv]", total=100)
+    c_sub.print(p_sub.get_renderable())
+    assert buf_sub.getvalue() == "custom:[/tmp/报告.csv]\n"
+
+
+def test_track_wrap_file_and_open_honor_console_markup_and_emoji_false(
+    tmp_path: object,
+) -> None:
+    """track(), wrap_file(), and rich.progress.open() honor Console(markup=False, emoji=False)."""
+    from pathlib import Path
+
+    import rich.progress as rp
+
+    description = "[/tmp/报告.csv] :rocket:"
+
+    def make_console() -> tuple[io.StringIO, Console]:
+        buf = io.StringIO()
+        return buf, Console(
+            file=buf,
+            width=100,
+            color_system=None,
+            force_terminal=False,
+            legacy_windows=False,
+            markup=False,
+            emoji=False,
+            _environ={},
+        )
+
+    buf_track, c_track = make_console()
+    assert list(
+        rp.track(
+            [1, 2],
+            description=description,
+            console=c_track,
+            auto_refresh=False,
+            get_time=lambda: 0.0,
+        )
+    ) == [1, 2]
+    assert description in buf_track.getvalue()
+    assert "[progress." not in buf_track.getvalue()
+
+    buf_wrap, c_wrap = make_console()
+    with rp.wrap_file(
+        io.BytesIO(b"hello"),
+        total=5,
+        description=description,
+        console=c_wrap,
+        auto_refresh=False,
+        get_time=lambda: 0.0,
+    ) as reader:
+        assert reader.read() == b"hello"
+    assert description in buf_wrap.getvalue()
+    assert "[progress." not in buf_wrap.getvalue()
+
+    assert isinstance(tmp_path, Path)
+    sample = tmp_path / "报告.csv"
+    sample.write_text("列1,列2\n1,2\n", encoding="utf-8")
+    buf_open, c_open = make_console()
+    with rp.open(
+        sample,
+        "r",
+        encoding="utf-8",
+        description=description,
+        console=c_open,
+        auto_refresh=False,
+        get_time=lambda: 0.0,
+    ) as text_reader:
+        assert "列1,列2" in text_reader.read()
+    assert description in buf_open.getvalue()
+    assert "[progress." not in buf_open.getvalue()
+
+
+def test_text_and_task_progress_column_post_init_markup_mutation() -> None:
+    """Post-init col.markup = True / False / None works consistently across TextColumn, TaskProgressColumn, and subclasses."""
+    from rich.progress import Task, TaskID
+
+    def make_console(
+        *, markup: bool, emoji: bool, color: bool = False
+    ) -> tuple[io.StringIO, Console]:
+        buf = io.StringIO()
+        return buf, Console(
+            file=buf,
+            width=80,
+            color_system="truecolor" if color else None,
+            force_terminal=color,
+            legacy_windows=False,
+            markup=markup,
+            emoji=emoji,
+            _environ={},
+        )
+
+    # 1. Default TextColumn -> post-init col.markup = True overrides Console(markup=False) while honoring emoji=False.
+    col = TextColumn("[bold]{task.description}[/bold]")
+    assert col.markup is True
+    col.markup = True
+    assert col.markup is True
+    buf1, c1 = make_console(markup=False, emoji=False, color=True)
+    p1 = Progress(col, console=c1, get_time=lambda: 0.0, auto_refresh=False)
+    p1.add_task("报告 :rocket:", total=100)
+    c1.print(p1.get_renderable())
+    assert buf1.getvalue() == "\x1b[1m报告 :rocket:\x1b[0m\n"
+
+    # 2. Resetting col.markup = None reverts to inheriting Console(markup=False, emoji=False).
+    col.markup = None
+    assert col.markup is True
+    buf2, c2 = make_console(markup=False, emoji=False, color=False)
+    p2 = Progress(col, console=c2, get_time=lambda: 0.0, auto_refresh=False)
+    p2.add_task("[/path/中文] :rocket:", total=100)
+    c2.print(p2.get_renderable())
+    assert buf2.getvalue() == "[bold][/path/中文] :rocket:[/bold]\n"
+
+    # 3. TextColumn(..., markup=False) -> post-init col.markup = None inherits Console and defaults True standalone.
+    col_inherit = TextColumn("{task.description}", markup=False)
+    assert col_inherit.markup is False
+    col_inherit.markup = None
+    assert col_inherit.markup is True
+
+    buf3a, c3a = make_console(markup=True, emoji=False, color=True)
+    p3a = Progress(col_inherit, console=c3a, get_time=lambda: 0.0, auto_refresh=False)
+    p3a.add_task("[bold]报告[/bold] :rocket:", total=100)
+    c3a.print(p3a.get_renderable())
+    assert buf3a.getvalue() == "\x1b[1m报告\x1b[0m :rocket:\n"
+
+    buf3b, c3b = make_console(markup=False, emoji=True, color=False)
+    p3b = Progress(col_inherit, console=c3b, get_time=lambda: 0.0, auto_refresh=False)
+    p3b.add_task("[/path/中文] :rocket:", total=100)
+    c3b.print(p3b.get_renderable())
+    assert buf3b.getvalue() == "[/path/中文] 🚀\n"
+
+    standalone_task = Task(
+        TaskID(7), "[bold]独立[/bold] :rocket:", 100, 0, _get_time=lambda: 0.0
+    )
+    standalone_text = col_inherit.render(standalone_task)
+    assert standalone_text.plain == "独立 🚀"
+
+    # 4. Mutating default column on Progress(console=Console(markup=False)) enables markup.
+    buf4, c4 = make_console(markup=False, emoji=False, color=True)
+    p4 = Progress(console=c4, get_time=lambda: 0.0, auto_refresh=False)
+    first_col = p4.columns[0]
+    assert isinstance(first_col, TextColumn)
+    first_col.markup = True
+    p4.add_task("[bold]默认列报告[/bold]", total=100, completed=50)
+    c4.print(p4.get_renderable())
+    assert "\x1b[1m默认列报告\x1b[0m" in buf4.getvalue()
+
+    # 5. Subclass setting self.markup = True in __init__ overrides Console(markup=False).
+    class AlwaysMarkupTextColumn(TextColumn):
+        def __init__(self, text_format: str) -> None:
+            super().__init__(text_format)
+            self.markup = True
+
+    buf5, c5 = make_console(markup=False, emoji=False, color=True)
+    p5 = Progress(
+        AlwaysMarkupTextColumn("[bold]{task.description}[/bold]"),
+        console=c5,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    p5.add_task("子类报告", total=100)
+    c5.print(p5.get_renderable())
+    assert buf5.getvalue() == "\x1b[1m子类报告\x1b[0m\n"
+
+    # 6. TaskProgressColumn post-init markup = True / False / None.
+    tpc = TaskProgressColumn(text_format_no_percentage="[bold]未知[/bold] :rocket:")
+    tpc.markup = True
+    buf6a, c6a = make_console(markup=False, emoji=False, color=True)
+    p6a = Progress(tpc, console=c6a, get_time=lambda: 0.0, auto_refresh=False)
+    p6a.add_task("t", total=None)
+    c6a.print(p6a.get_renderable())
+    assert buf6a.getvalue() == "\x1b[1;35m未知\x1b[0m\x1b[35m :rocket:\x1b[0m\n"
+
+    tpc.markup = False
+    buf6b, c6b = make_console(markup=True, emoji=True, color=False)
+    p6b = Progress(tpc, console=c6b, get_time=lambda: 0.0, auto_refresh=False)
+    p6b.add_task("t", total=None)
+    c6b.print(p6b.get_renderable())
+    assert buf6b.getvalue() == "[bold]未知[/bold] :rocket:\n"
+
+    tpc.markup = None
+    buf6c, c6c = make_console(markup=False, emoji=True, color=False)
+    p6c = Progress(tpc, console=c6c, get_time=lambda: 0.0, auto_refresh=False)
+    p6c.add_task("t", total=None)
+    c6c.print(p6c.get_renderable())
+    assert buf6c.getvalue() == "[bold]未知[/bold] 🚀\n"
+
+
+def test_max_refresh_cache_no_crosstalk_across_console_modes_standalone_and_markup() -> (
+    None
+):
+    """max_refresh cache isolates differing Console modes, standalone col(task), and col.markup mutations."""
+    from rich.emoji import EmojiVariant
+    from rich.errors import MarkupError
+    from rich.progress import Task, TaskID
+
+    def make_console(
+        *,
+        markup: bool = True,
+        emoji: bool = True,
+        emoji_variant: EmojiVariant | None = None,
+        color: bool = False,
+    ) -> tuple[io.StringIO, Console]:
+        buf = io.StringIO()
+        return buf, Console(
+            file=buf,
+            width=80,
+            color_system="truecolor" if color else None,
+            force_terminal=color,
+            legacy_windows=False,
+            markup=markup,
+            emoji=emoji,
+            emoji_variant=emoji_variant,
+            _environ={},
+        )
+
+    # 1. Shared TextColumn(max_refresh=3.0) across Console(markup=False, emoji=False) and Console(markup=True, emoji=True) in both orders.
+    shared = TextColumn("{task.description}")
+    shared.max_refresh = 3.0
+    buf_plain, c_plain = make_console(markup=False, emoji=False)
+    buf_rich, c_rich = make_console(markup=True, emoji=True, color=True)
+    p_plain = Progress(
+        shared, console=c_plain, get_time=lambda: 0.0, auto_refresh=False
+    )
+    p_rich = Progress(shared, console=c_rich, get_time=lambda: 0.0, auto_refresh=False)
+    p_plain.add_task("[bold]报告[/bold] :rocket:", total=100)  # TaskID(0), completed=0
+    p_rich.add_task("[bold]报告[/bold] :rocket:", total=100)  # TaskID(0), completed=0
+
+    # Plain first -> Rich second must NOT reuse unparsed literal Text.
+    c_plain.print(p_plain.get_renderable())
+    c_rich.print(p_rich.get_renderable())
+    assert buf_plain.getvalue() == "[bold]报告[/bold] :rocket:\n"
+    assert buf_rich.getvalue() == "\x1b[1m报告\x1b[0m 🚀\n"
+
+    # Rich already cached -> Plain next must NOT reuse parsed bold/emoji Text.
+    buf_plain.seek(0)
+    buf_plain.truncate(0)
+    c_plain.print(p_plain.get_renderable())
+    assert buf_plain.getvalue() == "[bold]报告[/bold] :rocket:\n"
+
+    # 2. Differing emoji / emoji_variant modes on shared max_refresh TextColumn.
+    var_col = TextColumn("{task.description}")
+    var_col.max_refresh = 3.0
+    buf_v_none, c_v_none = make_console(markup=False, emoji=True, emoji_variant=None)
+    buf_v_text, c_v_text = make_console(markup=False, emoji=True, emoji_variant="text")
+    buf_v_emoji, c_v_emoji = make_console(
+        markup=False, emoji=True, emoji_variant="emoji"
+    )
+    buf_v_off, c_v_off = make_console(markup=False, emoji=False, emoji_variant="text")
+    for c_item, b_item, expected in [
+        (c_v_none, buf_v_none, "[/path/中文] \U0001f680\n"),
+        (c_v_text, buf_v_text, "[/path/中文] \U0001f680\ufe0e\n"),
+        (c_v_emoji, buf_v_emoji, "[/path/中文] \U0001f680\ufe0f\n"),
+        (c_v_off, buf_v_off, "[/path/中文] :rocket:\n"),
+    ]:
+        prog = Progress(
+            var_col, console=c_item, get_time=lambda: 0.0, auto_refresh=False
+        )
+        prog.add_task("[/path/中文] :rocket:", total=100)
+        c_item.print(prog.get_renderable())
+        assert b_item.getvalue() == expected
+
+    # 3. Same Task rendered via Progress(Console(markup=False, emoji=False)) and standalone col(task) in both directions.
+    solo_col = TextColumn("{task.description}")
+    solo_col.max_refresh = 3.0
+    task = Task(
+        TaskID(0), "[bold]中文任务[/bold] :rocket:", 100, 0, _get_time=lambda: 0.0
+    )
+    buf_s, c_s = make_console(markup=False, emoji=False)
+    p_s = Progress(solo_col, console=c_s, get_time=lambda: 0.0, auto_refresh=False)
+
+    c_s.print(p_s.make_tasks_table([task]))
+    assert buf_s.getvalue() == "[bold]中文任务[/bold] :rocket:\n"
+    standalone_after_progress = solo_col(task)
+    assert isinstance(standalone_after_progress, Text)
+    assert standalone_after_progress.plain == "中文任务 🚀"
+
+    # Reverse: standalone already cached -> Progress(markup=False, emoji=False) must NOT reuse parsed Text.
+    buf_s.seek(0)
+    buf_s.truncate(0)
+    c_s.print(p_s.make_tasks_table([task]))
+    assert buf_s.getvalue() == "[bold]中文任务[/bold] :rocket:\n"
+
+    # 4. Single Progress with max_refresh mutating col.markup while completed == 0 and t < max_refresh.
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    mut_col = TextColumn("[bold]{task.description}[/bold]")
+    mut_col.max_refresh = 3.0
+    buf_m, c_m = make_console(markup=False, emoji=True, color=True)
+    p_m = Progress(mut_col, console=c_m, get_time=clock, auto_refresh=False)
+    tid = p_m.add_task("报告 :rocket:", total=100)
+
+    # t=0.0, markup=None on Console(markup=False, emoji=True) -> literal brackets, expanded emoji.
+    c_m.print(p_m.get_renderable())
+    # t=0.5, same mode -> cache hit despite description update.
+    now = 0.5
+    p_m.update(tid, description="新报告 :rocket:")
+    c_m.print(p_m.get_renderable())
+    # t=1.0, col.markup = True -> invalidates cache, parses markup + expands emoji with updated description.
+    now = 1.0
+    mut_col.markup = True
+    c_m.print(p_m.get_renderable())
+    # t=1.5, col.markup = False -> invalidates cache, literal brackets + literal emoji.
+    now = 1.5
+    mut_col.markup = False
+    c_m.print(p_m.get_renderable())
+    # t=2.0, col.markup = None -> invalidates cache, literal brackets + expanded emoji.
+    now = 2.0
+    mut_col.markup = None
+    c_m.print(p_m.get_renderable())
+
+    assert buf_m.getvalue().splitlines() == [
+        "[bold]报告 🚀[/bold]",
+        "[bold]报告 🚀[/bold]",
+        "\x1b[1m新报告 🚀\x1b[0m",
+        "[bold]新报告 :rocket:[/bold]",
+        "[bold]新报告 🚀[/bold]",
+    ]
+
+    # 5. Standalone col(task) with max_refresh invalidates on col.markup mutation and still caches when unchanged.
+    s_now = 0.0
+    s_col = TextColumn("{task.description}")
+    s_col.max_refresh = 3.0
+    s_task = Task(
+        TaskID(3), "[bold]第0帧[/bold] :rocket:", 100, 0, _get_time=lambda: s_now
+    )
+    r0 = s_col(s_task)
+    assert isinstance(r0, Text) and r0.plain == "第0帧 🚀"
+    s_now = 1.0
+    s_task.description = "[bold]第1帧[/bold] :rocket:"
+    r1 = s_col(s_task)
+    assert isinstance(r1, Text) and r1.plain == "第0帧 🚀"  # cache hit
+    s_col.markup = False
+    r2 = s_col(s_task)
+    assert isinstance(r2, Text) and r2.plain == "[bold]第1帧[/bold] :rocket:"
+    s_col.markup = None
+    r3 = s_col(s_task)
+    assert isinstance(r3, Text) and r3.plain == "第1帧 🚀"
+
+    # 6. Shared TaskProgressColumn with max_refresh across differing Console modes.
+    tpc = TaskProgressColumn(text_format_no_percentage="[bold]未知[/bold] :rocket:")
+    tpc.max_refresh = 3.0
+    buf_tp_plain, c_tp_plain = make_console(markup=False, emoji=False)
+    buf_tp_rich, c_tp_rich = make_console(markup=True, emoji=True, color=True)
+    p_tp_plain = Progress(
+        tpc, console=c_tp_plain, get_time=lambda: 0.0, auto_refresh=False
+    )
+    p_tp_rich = Progress(
+        tpc, console=c_tp_rich, get_time=lambda: 0.0, auto_refresh=False
+    )
+    p_tp_plain.add_task("t", total=None)
+    p_tp_rich.add_task("t", total=None)
+    c_tp_plain.print(p_tp_plain.get_renderable())
+    c_tp_rich.print(p_tp_rich.get_renderable())
+    assert buf_tp_plain.getvalue() == "[bold]未知[/bold] :rocket:\n"
+    assert buf_tp_rich.getvalue() == "\x1b[1;35m未知\x1b[0m\x1b[35m 🚀\x1b[0m\n"
+
+    # 7. Cache hygiene: _render_mode_cache stores only primitive tuples, matches _renderable_cache keys,
+    #    clears when _renderable_cache is cleared, and stays clean if render raises MarkupError.
+    assert set(shared._render_mode_cache.keys()) == set(shared._renderable_cache.keys())
+    assert all(
+        not isinstance(val, Console)
+        for mode_tuple in shared._render_mode_cache.values()
+        for val in mode_tuple
+    )
+    err_col = TextColumn("{task.description}")
+    err_col.max_refresh = 3.0
+    buf_ok, c_ok = make_console(markup=False, emoji=False)
+    buf_err, c_err = make_console(markup=True, emoji=False)
+    p_ok = Progress(err_col, console=c_ok, get_time=lambda: 0.0, auto_refresh=False)
+    p_err = Progress(err_col, console=c_err, get_time=lambda: 0.0, auto_refresh=False)
+    p_ok.add_task("[/非法标签]", total=100)
+    p_err.add_task("[/非法标签]", total=100)
+    c_ok.print(p_ok.get_renderable())
+    assert buf_ok.getvalue() == "[/非法标签]\n"
+    with pytest.raises(MarkupError):
+        p_err.get_renderable()
+    assert TaskID(0) not in err_col._renderable_cache
+    assert TaskID(0) not in err_col._render_mode_cache
+    err_col._renderable_cache.clear()
+    c_ok.print(p_ok.get_renderable())
+    assert set(err_col._render_mode_cache.keys()) == set(
+        err_col._renderable_cache.keys()
+    )

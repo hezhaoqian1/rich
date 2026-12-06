@@ -49,6 +49,7 @@ from .console import (
     RenderResult,
 )
 from .control import strip_control_codes
+from .emoji import EmojiVariant
 from .highlighter import Highlighter
 from .jupyter import JupyterMixin
 from .live import Live
@@ -153,7 +154,9 @@ def track(
     """
 
     columns: list["ProgressColumn"] = (
-        [TextColumn("[progress.description]{task.description}")] if description else []
+        [TextColumn("{task.description}", style="progress.description")]
+        if description
+        else []
     )
     columns.extend(
         (
@@ -348,7 +351,9 @@ def wrap_file(
     """
 
     columns: list["ProgressColumn"] = (
-        [TextColumn("[progress.description]{task.description}")] if description else []
+        [TextColumn("{task.description}", style="progress.description")]
+        if description
+        else []
     )
     columns.extend(
         (
@@ -475,7 +480,9 @@ def open(
     """
 
     columns: list["ProgressColumn"] = (
-        [TextColumn("[progress.description]{task.description}")] if description else []
+        [TextColumn("{task.description}", style="progress.description")]
+        if description
+        else []
     )
     columns.extend(
         (
@@ -526,15 +533,9 @@ class ProgressColumn(ABC):
         """Get a table column, used to build tasks table."""
         return self._table_column or Column()
 
-    def __call__(self, task: "Task") -> RenderableType:
-        """Called by the Progress object to return a renderable for the given task.
-
-        Args:
-            task (Task): An object containing information regarding the task.
-
-        Returns:
-            RenderableType: Anything renderable (including str).
-        """
+    def _call_with_render(
+        self, task: "Task", render: Callable[["Task"], RenderableType]
+    ) -> RenderableType:
         current_time = task.get_time()
         if self.max_refresh is not None and not task.completed:
             try:
@@ -545,9 +546,20 @@ class ProgressColumn(ABC):
                 if timestamp + self.max_refresh > current_time:
                     return renderable
 
-        renderable = self.render(task)
+        renderable = render(task)
         self._renderable_cache[task.id] = (current_time, renderable)
         return renderable
+
+    def __call__(self, task: "Task") -> RenderableType:
+        """Called by the Progress object to return a renderable for the given task.
+
+        Args:
+            task (Task): An object containing information regarding the task.
+
+        Returns:
+            RenderableType: Anything renderable (including str).
+        """
+        return self._call_with_render(task, self.render)
 
     @abstractmethod
     def render(self, task: "Task") -> RenderableType:
@@ -930,34 +942,103 @@ class SpinnerColumn(ProgressColumn):
         return text
 
 
+_TextRenderMode = tuple[bool, bool, EmojiVariant | None]
+
+
 class TextColumn(ProgressColumn):
     """A column containing text."""
+
+    _markup: bool | None = None
 
     def __init__(
         self,
         text_format: str,
         style: StyleType = "none",
         justify: JustifyMethod = "left",
-        markup: bool = True,
+        markup: bool | None = None,
         highlighter: Highlighter | None = None,
         table_column: Column | None = None,
     ) -> None:
         self.text_format = text_format
         self.justify: JustifyMethod = justify
         self.style = style
-        self.markup = markup
+        self._markup = markup
         self.highlighter = highlighter
+        self._render_mode_cache: dict[TaskID, _TextRenderMode] = {}
         super().__init__(table_column=table_column or Column(no_wrap=True))
 
-    def render(self, task: "Task") -> Text:
-        _text = self.text_format.format(task=task)
-        if self.markup:
-            text = Text.from_markup(_text, style=self.style, justify=self.justify)
-        else:
+    @property
+    def markup(self) -> bool:
+        return True if self._markup is None else self._markup
+
+    @markup.setter
+    def markup(self, value: bool | None) -> None:
+        self._markup = value
+
+    def _get_render_mode(self, console: Console | None = None) -> _TextRenderMode:
+        if not self.markup:
+            return (False, False, None)
+        if console is None:
+            return (True, True, None)
+        markup_enabled = bool(console._markup) if self._markup is None else True
+        emoji_enabled = bool(console._emoji)
+        emoji_variant = console._emoji_variant if emoji_enabled else None
+        return (markup_enabled, emoji_enabled, emoji_variant)
+
+    def _call_with_mode(
+        self,
+        task: "Task",
+        render: Callable[["Task"], RenderableType],
+        mode: _TextRenderMode,
+    ) -> RenderableType:
+        if not self._renderable_cache and self._render_mode_cache:
+            self._render_mode_cache.clear()
+        if self._render_mode_cache.get(task.id) != mode:
+            self._renderable_cache.pop(task.id, None)
+            self._render_mode_cache.pop(task.id, None)
+        renderable = super()._call_with_render(task, render)
+        self._render_mode_cache[task.id] = mode
+        return renderable
+
+    def _call_with_render(
+        self, task: "Task", render: Callable[["Task"], RenderableType]
+    ) -> RenderableType:
+        return self._call_with_mode(task, render, self._get_render_mode(None))
+
+    def _call_with_console(self, task: "Task", console: Console) -> RenderableType:
+        return self._call_with_mode(
+            task,
+            lambda current_task: self._render_with_console(current_task, console),
+            self._get_render_mode(console),
+        )
+
+    def _format_text(
+        self, text_format: str, task: "Task", console: Console | None = None
+    ) -> Text:
+        _text = text_format.format(task=task)
+        if not self.markup:
             text = Text(_text, style=self.style, justify=self.justify)
+        elif console is not None:
+            text = console.render_str(
+                _text,
+                style=self.style,
+                justify=self.justify,
+                markup=self._markup,
+                highlight=False,
+            )
+        else:
+            text = Text.from_markup(_text, style=self.style, justify=self.justify)
         if self.highlighter:
             self.highlighter.highlight(text)
         return text
+
+    def _render_with_console(
+        self, task: "Task", console: Console | None = None
+    ) -> Text:
+        return self._format_text(self.text_format, task, console)
+
+    def render(self, task: "Task") -> Text:
+        return self._render_with_console(task)
 
 
 class BarColumn(ProgressColumn):
@@ -1018,11 +1099,11 @@ class TaskProgressColumn(TextColumn):
     """Show task progress as a percentage.
 
     Args:
-        text_format (str, optional): Format for percentage display. Defaults to "[progress.percentage]{task.percentage:>3.0f}%".
+        text_format (str, optional): Format for percentage display. Defaults to "{task.percentage:>3.0f}%".
         text_format_no_percentage (str, optional): Format if percentage is unknown. Defaults to "".
-        style (StyleType, optional): Style of output. Defaults to "none".
+        style (StyleType, optional): Style of output. Defaults to "progress.percentage".
         justify (JustifyMethod, optional): Text justification. Defaults to "left".
-        markup (bool, optional): Enable markup. Defaults to True.
+        markup (bool | None, optional): Enable markup, or ``None`` to inherit from Console (True when rendered standalone). Defaults to None.
         highlighter (Highlighter | None, optional): Highlighter to apply to output. Defaults to None.
         table_column (Column | None, optional): Table Column to use. Defaults to None.
         show_speed (bool, optional): Show speed if total is unknown. Defaults to False.
@@ -1030,11 +1111,11 @@ class TaskProgressColumn(TextColumn):
 
     def __init__(
         self,
-        text_format: str = "[progress.percentage]{task.percentage:>3.0f}%",
+        text_format: str = "{task.percentage:>3.0f}%",
         text_format_no_percentage: str = "",
-        style: StyleType = "none",
+        style: StyleType = "progress.percentage",
         justify: JustifyMethod = "left",
-        markup: bool = True,
+        markup: bool | None = None,
         highlighter: Highlighter | None = None,
         table_column: Column | None = None,
         show_speed: bool = False,
@@ -1070,20 +1151,15 @@ class TaskProgressColumn(TextColumn):
         data_speed = speed / unit
         return Text(f"{data_speed:.1f}{suffix} it/s", style="progress.percentage")
 
-    def render(self, task: "Task") -> Text:
+    def _render_with_console(
+        self, task: "Task", console: Console | None = None
+    ) -> Text:
         if task.total is None and self.show_speed:
             return self.render_speed(task.finished_speed or task.speed)
         text_format = (
             self.text_format_no_percentage if task.total is None else self.text_format
         )
-        _text = text_format.format(task=task)
-        if self.markup:
-            text = Text.from_markup(_text, style=self.style, justify=self.justify)
-        else:
-            text = Text(_text, style=self.style, justify=self.justify)
-        if self.highlighter:
-            self.highlighter.highlight(text)
-        return text
+        return self._format_text(text_format, task, console)
 
 
 class TimeRemainingColumn(ProgressColumn):
@@ -1452,7 +1528,7 @@ class Progress(JupyterMixin):
         time column.
         """
         return (
-            TextColumn("[progress.description]{task.description}"),
+            TextColumn("{task.description}", style="progress.description"),
             BarColumn(),
             TaskProgressColumn(),
             TimeRemainingColumn(),
@@ -1876,6 +1952,19 @@ class Progress(JupyterMixin):
         table = self.make_tasks_table(self.tasks)
         yield table
 
+    def _render_column(
+        self, column: str | ProgressColumn, task: Task
+    ) -> RenderableType:
+        if isinstance(column, str):
+            return column.format(task=task)
+        if (
+            isinstance(column, TextColumn)
+            and type(column).__call__ is ProgressColumn.__call__
+            and type(column).render is TextColumn.render
+        ):
+            return column._call_with_console(task, self.console)
+        return column(task)
+
     def make_tasks_table(self, tasks: Iterable[Task]) -> Table:
         """Get a table to render the Progress display.
 
@@ -1910,14 +1999,7 @@ class Progress(JupyterMixin):
         for task in tasks:
             if task.visible:
                 table.add_row(
-                    *(
-                        (
-                            column.format(task=task)
-                            if isinstance(column, str)
-                            else column(task)
-                        )
-                        for column in self.columns
-                    )
+                    *(self._render_column(column, task) for column in self.columns)
                 )
         return table
 
