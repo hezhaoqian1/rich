@@ -605,14 +605,13 @@ class RenderableColumn(ProgressColumn):
 
 _COMPACT_SPINNER_MAX_WIDTH = 4
 _SpinnerFramesCacheKey = str | list[str] | tuple[str, ...]
-_SpinnerTextCacheKey = tuple[str, int | None]
-_SpinnerFinishedCacheKey = tuple[bool, str, int | None]
+_SpinnerTextCacheKey = tuple[bool, str, int | None]
 _SpinnerCompactCache = tuple[
     tuple[
         str,
         _TextRenderMode,
         _SpinnerTextCacheKey | None,
-        _SpinnerFinishedCacheKey,
+        _SpinnerTextCacheKey,
         _SpinnerFramesCacheKey,
     ],
     bool,
@@ -945,7 +944,7 @@ class SpinnerColumn(ProgressColumn):
         raw_finished = self._finished_markup
         finished_text: RenderableType | None = None
         if raw_finished is not None:
-            finished_key: _SpinnerFinishedCacheKey = (True, raw_finished, None)
+            finished_key: _SpinnerTextCacheKey = (True, raw_finished, None)
         else:
             finished_text = self._finished_text
             finished_info = _extract_plain_and_tab_size(finished_text)
@@ -953,12 +952,26 @@ class SpinnerColumn(ProgressColumn):
                 return False
             finished_key = (False, finished_info[0], finished_info[1])
 
-        spinner_text = self.spinner.text
+        deferred_spinner: Spinner | None = None
+        spinner_text: RenderableType = ""
         text_key: _SpinnerTextCacheKey | None = None
-        if spinner_text:
-            text_key = _extract_plain_and_tab_size(spinner_text)
-            if text_key is None:
+        spinner: object = self.spinner
+        if isinstance(spinner, Spinner) and type(spinner).text is Spinner.text:
+            raw_spinner_text = spinner._text_markup
+            if raw_spinner_text is not None:
+                if raw_spinner_text:
+                    text_key = (True, raw_spinner_text, None)
+                    deferred_spinner = spinner
+            else:
+                spinner_text = spinner._text
+        else:
+            spinner_text = self.spinner.text
+
+        if text_key is None and spinner_text:
+            text_info = _extract_plain_and_tab_size(spinner_text)
+            if text_info is None:
                 return False
+            text_key = (False, text_info[0], text_info[1])
 
         mode = self._get_render_mode(console)
         ascii_frames = self._get_ascii_frames() if mode[3] else None
@@ -981,6 +994,8 @@ class SpinnerColumn(ProgressColumn):
 
         if finished_text is None:
             finished_text = self._resolve_finished_text(console)
+        if deferred_spinner is not None:
+            spinner_text = deferred_spinner._resolve_text(console, None)
 
         result = _compute_compact_wide(
             frames, spinner_text, finished_text, unicode_version
@@ -1048,10 +1063,25 @@ class SpinnerColumn(ProgressColumn):
     ) -> RenderableType:
         if task.finished:
             return self._resolve_finished_text(console)
-        if ascii_only:
-            frames = self._get_ascii_frames()
-            if frames is not None and frames is not self.spinner.frames:
-                return self.spinner._render(task.get_time(), frames)
+        spinner: object = self.spinner
+        if (
+            isinstance(spinner, Spinner)
+            and type(spinner).render is Spinner.render
+            and "render" not in spinner.__dict__
+        ):
+            frames = self._get_ascii_frames() if ascii_only else None
+            if (frames is not None and frames is not spinner.frames) or (
+                console is not None and spinner._text_markup
+            ):
+                return spinner._render(
+                    task.get_time(),
+                    spinner.frames if frames is None else frames,
+                    (
+                        spinner._resolve_text(console, None)
+                        if console is not None
+                        else None
+                    ),
+                )
         return self.spinner.render(task.get_time())
 
     def render(self, task: "Task") -> RenderableType:

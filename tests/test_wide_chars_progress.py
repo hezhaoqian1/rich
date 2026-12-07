@@ -5204,3 +5204,356 @@ def test_spinner_column_finished_text_shared_max_refresh_property_setter_and_hyg
     p_exp_plain.make_tasks_table([zero_done])
     assert set(err_explicit._render_mode_cache.keys()) == {TaskID(0)}
     assert set(err_explicit._renderable_cache.keys()) == {TaskID(0)}
+
+
+def test_spinner_column_spinner_text_deferred_markup_under_markup_false() -> None:
+    """Spinner.update(text=...) respects Console(markup=False) in both default and explicit table_column paths without mutating _text_markup."""
+    from rich.errors import MarkupError
+    from rich.progress import Task, TaskID
+
+    def make_console(*, markup: bool) -> tuple[io.StringIO, Console]:
+        buf = io.StringIO()
+        return (
+            buf,
+            Console(
+                file=buf,
+                width=80,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                markup=markup,
+                _environ={},
+            ),
+        )
+
+    raw_text = "正在同步 [/data/中文]"
+    active_task = Task(TaskID(0), "任务", total=100, completed=0, _get_time=lambda: 0.0)
+
+    # 1. Default table_column: Progress.__init__ and render both succeed under markup=False.
+    default_col = SpinnerColumn("dots")
+    default_col.spinner.update(text=raw_text)
+    buf_def, c_def = make_console(markup=False)
+    p_def = Progress(
+        default_col,
+        TextColumn("{task.description}"),
+        console=c_def,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    p_def.add_task("任务", total=100)
+    c_def.print(p_def.get_renderable())
+    assert buf_def.getvalue() == f"⠋ {raw_text} 任务\n"
+    assert default_col.spinner._text_markup == raw_text
+
+    # 2. Explicit table_column=Column(): render also respects Console(markup=False).
+    explicit_col = SpinnerColumn("dots", table_column=Column())
+    explicit_col.spinner.update(text=raw_text)
+    buf_exp, c_exp = make_console(markup=False)
+    p_exp = Progress(
+        explicit_col,
+        TextColumn("{task.description}"),
+        console=c_exp,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    p_exp.add_task("任务", total=100)
+    c_exp.print(p_exp.get_renderable())
+    assert buf_exp.getvalue() == f"⠋ {raw_text} 任务\n"
+    assert explicit_col.spinner._text_markup == raw_text
+
+    # 3. markup=True / standalone paths still raise MarkupError without clearing _text_markup,
+    #    and subsequent markup=False rendering still succeeds.
+    _, c_rich = make_console(markup=True)
+    with pytest.raises(MarkupError):
+        Progress(default_col, console=c_rich, get_time=lambda: 0.0, auto_refresh=False)
+    with pytest.raises(MarkupError):
+        default_col.get_table_column()
+    with pytest.raises(MarkupError):
+        default_col.render(active_task)
+    with pytest.raises(MarkupError):
+        default_col(active_task)
+    assert default_col.spinner._text_markup == raw_text
+
+    buf_again, c_again = make_console(markup=False)
+    p_again = Progress(
+        default_col, console=c_again, get_time=lambda: 0.0, auto_refresh=False
+    )
+    c_again.print(p_again.make_tasks_table([active_task]))
+    assert buf_again.getvalue() == f"⠋ {raw_text}\n"
+    assert default_col.spinner._text_markup == raw_text
+
+
+@pytest.mark.parametrize("encoding", ["gbk", "cp936", "ascii"])
+@pytest.mark.parametrize("explicit_column", [False, True])
+@pytest.mark.parametrize(
+    "spinner_text,markup,expected",
+    [
+        (":rocket:", False, "- :rocket:"),
+        (":rocket:", True, "- :rocket:"),
+        ("[/sync] :rocket:", False, "- [/sync] :rocket:"),
+    ],
+)
+def test_spinner_column_spinner_text_emoji_false_on_strict_non_utf8_encodings(
+    encoding: str,
+    explicit_column: bool,
+    spinner_text: str,
+    markup: bool,
+    expected: str,
+) -> None:
+    """Spinner.update(text=':rocket:') renders ASCII frame + literal text under emoji=False on strict gbk/cp936/ascii."""
+    raw = io.BytesIO()
+    wrapper = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+    console = Console(
+        file=wrapper,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        markup=markup,
+        emoji=False,
+        _environ={},
+    )
+    col = SpinnerColumn("dots", table_column=Column() if explicit_column else None)
+    col.spinner.update(text=spinner_text)
+    progress = Progress(
+        col,
+        TextColumn("{task.description}"),
+        console=console,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    progress.add_task("task", total=100)
+    console.print(progress.get_renderable())
+    wrapper.flush()
+    assert raw.getvalue().decode(encoding).rstrip("\r\n") == f"{expected} task"
+    assert col.spinner._text_markup == spinner_text
+
+
+def test_spinner_column_spinner_text_compact_no_wrap_variant_and_raw_setter_invalidation() -> (
+    None
+):
+    """Spinner.update(text=...) preserves _text_markup, honors markup/emoji/emoji_variant in no_wrap and render, and raw setter invalidates cache."""
+    from rich.progress import Task, TaskID
+
+    def make_console(
+        *,
+        markup: bool = True,
+        emoji: bool = True,
+        emoji_variant: Literal["emoji", "text"] | None = None,
+        color: bool = False,
+    ) -> tuple[io.StringIO, Console]:
+        buf = io.StringIO()
+        return (
+            buf,
+            Console(
+                file=buf,
+                width=80,
+                force_terminal=color,
+                color_system="standard" if color else None,
+                legacy_windows=False,
+                markup=markup,
+                emoji=emoji,
+                emoji_variant=emoji_variant,
+                _environ={},
+            ),
+        )
+
+    active_task = Task(TaskID(0), "任务", total=100, completed=0, _get_time=lambda: 0.0)
+
+    # 1. "[green]✅[/green]" -> no_wrap=False under markup=False (19 cells), True under markup=True (4 cells), _text_markup intact.
+    col = SpinnerColumn("dots")
+    col.spinner.update(text="[green]✅[/green]")
+    buf_plain, c_plain = make_console(markup=False, color=True)
+    buf_rich, c_rich = make_console(markup=True, color=True)
+
+    p_plain = Progress(col, console=c_plain, get_time=lambda: 0.0, auto_refresh=False)
+    p_rich = Progress(col, console=c_rich, get_time=lambda: 0.0, auto_refresh=False)
+
+    t_plain = p_plain.make_tasks_table([active_task])
+    assert type(t_plain) is Table
+    assert t_plain.columns[0].no_wrap is False
+    assert col.spinner._text_markup == "[green]✅[/green]"
+    c_plain.print(t_plain)
+    assert buf_plain.getvalue() == "\x1b[32m⠋\x1b[0m [green]✅[/green]\n"
+
+    t_rich = p_rich.make_tasks_table([active_task])
+    assert isinstance(t_rich, _ProgressTable)
+    assert t_rich.columns[0].no_wrap is True
+    assert col.spinner._text_markup == "[green]✅[/green]"
+    c_rich.print(t_rich)
+    assert buf_rich.getvalue() == "\x1b[32m⠋\x1b[0m \x1b[32m✅\x1b[0m\n"
+
+    # Switching back to markup=False still sees deferred markup intact.
+    assert p_plain.make_tasks_table([]).columns[0].no_wrap is False
+    assert col.spinner._text_markup == "[green]✅[/green]"
+
+    # 2. emoji_variant="text" vs "emoji" on ":warning:" reflected in both no_wrap and rendered output.
+    warn_col = SpinnerColumn("dots")
+    warn_col.spinner.update(text=":warning:")
+    buf_vt, c_vt = make_console(emoji=True, emoji_variant="text")
+    buf_ve, c_ve = make_console(emoji=True, emoji_variant="emoji")
+    p_vt = Progress(warn_col, console=c_vt, get_time=lambda: 0.0, auto_refresh=False)
+    p_ve = Progress(warn_col, console=c_ve, get_time=lambda: 0.0, auto_refresh=False)
+
+    t_vt = p_vt.make_tasks_table([active_task])
+    assert t_vt.columns[0].no_wrap is False
+    c_vt.print(t_vt)
+    assert buf_vt.getvalue() == "⠋ \u26a0\ufe0e\n"
+
+    t_ve = p_ve.make_tasks_table([active_task])
+    assert t_ve.columns[0].no_wrap is True
+    c_ve.print(t_ve)
+    assert buf_ve.getvalue() == "⠋ \u26a0\ufe0f\n"
+
+    assert p_vt.make_tasks_table([]).columns[0].no_wrap is False
+    assert warn_col.spinner._text_markup == ":warning:"
+
+    # 3. Raw spinner.text setter on identical string invalidates _compact_wide_cache cleanly.
+    raw_col = SpinnerColumn("dots")
+    raw_col.spinner.update(text="[green]✅[/green]")
+    _, c_rich_plain = make_console(markup=True)
+    p_raw = Progress(
+        raw_col, console=c_rich_plain, get_time=lambda: 0.0, auto_refresh=False
+    )
+    assert p_raw.make_tasks_table([]).columns[0].no_wrap is True
+    assert raw_col.get_table_column().no_wrap is True
+
+    raw_col.spinner.text = "[green]✅[/green]"
+    assert raw_col.spinner._text_markup is None
+    assert p_raw.make_tasks_table([]).columns[0].no_wrap is False
+    assert raw_col.get_table_column().no_wrap is False
+    buf_raw, c_raw_out = make_console(markup=True)
+    p_raw_out = Progress(
+        raw_col, console=c_raw_out, get_time=lambda: 0.0, auto_refresh=False
+    )
+    c_raw_out.print(p_raw_out.make_tasks_table([active_task]))
+    assert buf_raw.getvalue() == "⠋ [green]✅[/green]\n"
+
+
+def test_spinner_column_spinner_text_shared_max_refresh_no_options_and_markup_error_hygiene() -> (
+    None
+):
+    """Shared SpinnerColumn with spinner.update(text=...) isolates modes under max_refresh, avoids console.options and Console cache refs, and rolls back cleanly on MarkupError."""
+    from rich.errors import MarkupError
+    from rich.progress import Task, TaskID
+
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    class _NoOptionsConsole(Console):
+        def __init__(
+            self,
+            *,
+            markup: bool = True,
+            emoji: bool = True,
+            emoji_variant: Literal["emoji", "text"] | None = None,
+        ) -> None:
+            self.options_calls = 0
+            super().__init__(
+                file=io.StringIO(),
+                width=80,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                markup=markup,
+                emoji=emoji,
+                emoji_variant=emoji_variant,
+                _environ={},
+            )
+
+        @property
+        def options(self) -> ConsoleOptions:
+            self.options_calls += 1
+            raise AssertionError("console.options must not be accessed per task")
+
+    active_task = Task(TaskID(0), "同步", total=100, completed=0, _get_time=clock)
+    c_plain = _NoOptionsConsole(markup=False, emoji=True)
+    c_rich = _NoOptionsConsole(markup=True, emoji=True)
+
+    # 1. Shared SpinnerColumn with max_refresh=60.0 switching between markup=False and markup=True.
+    shared = SpinnerColumn("dots")
+    shared.max_refresh = 60.0
+    shared.spinner.update(text="[green]完成[/green]")
+    p_plain = Progress(shared, console=c_plain, get_time=clock, auto_refresh=False)
+    p_rich = Progress(shared, console=c_rich, get_time=clock, auto_refresh=False)
+
+    assert p_plain.make_tasks_table([]).columns[0].no_wrap is False
+    assert p_rich.make_tasks_table([]).columns[0].no_wrap is False  # 1+1+4=6 > 4
+
+    r_plain_1 = shared._call_with_console(active_task, c_plain)
+    now = 1.0
+    r_plain_2 = shared._call_with_console(active_task, c_plain)
+    assert r_plain_1 is r_plain_2
+    assert isinstance(r_plain_1, Text) and r_plain_1.plain == "⠋ [green]完成[/green]"
+
+    r_rich = shared._call_with_console(active_task, c_rich)
+    assert isinstance(r_rich, Text) and r_rich.plain == "⠹ 完成"
+    assert any(span.style == "green" for span in r_rich.spans)
+
+    r_plain_3 = shared._call_with_console(active_task, c_plain)
+    assert isinstance(r_plain_3, Text) and r_plain_3.plain == "⠹ [green]完成[/green]"
+    assert shared.spinner._text_markup == "[green]完成[/green]"
+
+    # Zero Console or Text refs in _compact_wide_cache and _render_mode_cache; zero console.options calls.
+    assert shared._compact_wide_cache is not None
+    cached_key, _ = shared._compact_wide_cache
+    assert cached_key[2] == (True, "[green]完成[/green]", None)
+    assert all(not isinstance(item, (Console, Text)) for item in cached_key)
+    assert all(
+        not isinstance(item, (Console, Text))
+        for mode_tuple in shared._render_mode_cache.values()
+        for item in mode_tuple
+    )
+    assert c_plain.options_calls == 0
+    assert c_rich.options_calls == 0
+
+    # 2. MarkupError rollback hygiene for both default and explicit table_column paths.
+    err_default = SpinnerColumn("dots")
+    err_default.max_refresh = 60.0
+    err_default.spinner.update(text="[/完成]")
+    c_toggle = _NoOptionsConsole(markup=False, emoji=False)
+    p_def_toggle = Progress(
+        err_default, console=c_toggle, get_time=clock, auto_refresh=False
+    )
+    p_def_toggle.make_tasks_table([active_task])
+    assert set(err_default._render_mode_cache.keys()) == {TaskID(0)}
+    c_toggle._markup = True
+    with pytest.raises(MarkupError):
+        p_def_toggle.make_tasks_table([active_task])
+    assert set(err_default._render_mode_cache.keys()) == set(
+        err_default._renderable_cache.keys()
+    )
+    c_toggle._markup = False
+    p_def_toggle.make_tasks_table([active_task])
+    assert err_default.spinner._text_markup == "[/完成]"
+    assert c_toggle.options_calls == 0
+
+    err_explicit = SpinnerColumn("dots", table_column=Column())
+    err_explicit.max_refresh = 60.0
+    err_explicit.spinner.update(text="[/完成]")
+    p_exp_plain = Progress(
+        err_explicit, console=c_plain, get_time=clock, auto_refresh=False
+    )
+    p_exp_rich = Progress(
+        err_explicit, console=c_rich, get_time=clock, auto_refresh=False
+    )
+    p_exp_plain.make_tasks_table([active_task])
+    assert TaskID(0) in err_explicit._renderable_cache
+    assert TaskID(0) in err_explicit._render_mode_cache
+    with pytest.raises(MarkupError):
+        p_exp_rich.make_tasks_table([active_task])
+    assert TaskID(0) not in err_explicit._renderable_cache
+    assert TaskID(0) not in err_explicit._render_mode_cache
+    assert err_explicit.spinner._text_markup == "[/完成]"
+
+    # Standalone call raising MarkupError also evicts stale mode/renderable cache entries.
+    p_exp_plain.make_tasks_table([active_task])
+    with pytest.raises(MarkupError):
+        err_explicit(active_task)
+    assert TaskID(0) not in err_explicit._renderable_cache
+    assert TaskID(0) not in err_explicit._render_mode_cache
+    assert err_explicit.spinner._text_markup == "[/完成]"
+    assert c_plain.options_calls == 0
+    assert c_rich.options_calls == 0
