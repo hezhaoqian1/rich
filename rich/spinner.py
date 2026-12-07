@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
 from ._spinners import SPINNERS
@@ -9,6 +10,8 @@ from .text import Text
 if TYPE_CHECKING:
     from .console import Console, ConsoleOptions, RenderableType, RenderResult
     from .style import StyleType
+
+_ASCII_FRAMES: tuple[str, ...] = tuple(cast(list[str], SPINNERS["line"]["frames"]))
 
 
 class Spinner:
@@ -48,20 +51,36 @@ class Spinner:
         self.frame_no_offset: float = 0.0
         self._update_speed: float | None = None
 
+    def _get_frames(self, ascii_only: bool) -> Sequence[str]:
+        if ascii_only:
+            frames = self.frames
+            if (
+                not frames.isascii()
+                if isinstance(frames, str)
+                else not all(frame.isascii() for frame in frames)
+            ):
+                return _ASCII_FRAMES
+        return self.frames
+
     def __rich_console__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> "RenderResult":
-        yield self.render(console.get_time())
+        frames = self._get_frames(options.ascii_only)
+        if frames is self.frames:
+            yield self.render(console.get_time())
+        else:
+            yield self._render(console.get_time(), frames)
 
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
     ) -> Measurement:
-        if not self.frames:
+        frames = self._get_frames(options.ascii_only)
+        if not frames:
             frame_text = ""
-        elif isinstance(self.frames, str) and _is_single_cell_widths(self.frames):
-            frame_text = self.frames[0]
+        elif isinstance(frames, str) and _is_single_cell_widths(frames):
+            frame_text = frames[0]
         else:
-            frame_text = max(self.frames, key=cell_len)
+            frame_text = max(frames, key=cell_len)
         return Measurement.get(console, options, self._compose_frame(frame_text))
 
     def _compose_frame(self, frame_text: str) -> "RenderableType":
@@ -76,6 +95,23 @@ class Spinner:
             table.add_row(frame, self.text)
             return table
 
+    def _render(self, time: float, frames: Sequence[str]) -> "RenderableType":
+        if self.start_time is None:
+            self.start_time = time
+
+        frame_no = ((time - self.start_time) * self.speed) / (
+            self.interval / 1000.0
+        ) + self.frame_no_offset
+        frame_text = frames[int(frame_no) % len(frames)]
+
+        if self._update_speed is not None:
+            self.frame_no_offset = frame_no
+            self.start_time = time
+            self.speed = self._update_speed
+            self._update_speed = None
+
+        return self._compose_frame(frame_text)
+
     def render(self, time: float) -> "RenderableType":
         """Render the spinner for a given time.
 
@@ -85,21 +121,7 @@ class Spinner:
         Returns:
             RenderableType: A renderable containing animation frame.
         """
-        if self.start_time is None:
-            self.start_time = time
-
-        frame_no = ((time - self.start_time) * self.speed) / (
-            self.interval / 1000.0
-        ) + self.frame_no_offset
-        frame_text = self.frames[int(frame_no) % len(self.frames)]
-
-        if self._update_speed is not None:
-            self.frame_no_offset = frame_no
-            self.start_time = time
-            self.speed = self._update_speed
-            self._update_speed = None
-
-        return self._compose_frame(frame_text)
+        return self._render(time, self.frames)
 
     def update(
         self,

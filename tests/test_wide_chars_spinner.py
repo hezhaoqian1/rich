@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import io
+from collections.abc import Callable
 from typing import Literal
 
 import pytest
 
+from rich import box
 from rich._spinners import SPINNERS
 from rich._unicode_data._versions import VERSIONS
 from rich.align import Align
@@ -1035,3 +1037,332 @@ def test_status_empty_string_text_passthrough_and_default_markup() -> None:
     assert len(markup_status.renderable.text.spans) == 1
     console_default.print(markup_status)
     assert buf_default.getvalue() == "⠋ \x1b[1m同步 123\x1b[0m 🚀\n"
+
+
+def _make_encoded_console(
+    encoding: str,
+    *,
+    width: int = 60,
+    color_system: (
+        Literal["auto", "standard", "256", "truecolor", "windows"] | None
+    ) = None,
+    legacy_windows: bool = False,
+    get_time: Callable[[], float] | None = None,
+) -> tuple[Console, io.BytesIO, io.TextIOWrapper]:
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding, newline="\n")
+    console = Console(
+        file=stream,
+        width=width,
+        color_system=color_system,
+        force_terminal=True,
+        legacy_windows=legacy_windows,
+        _environ={},
+        get_time=get_time if get_time is not None else (lambda: 0.0),
+    )
+    return console, raw, stream
+
+
+def _read_encoded(raw: io.BytesIO, stream: io.TextIOWrapper, encoding: str) -> str:
+    stream.flush()
+    text = raw.getvalue().decode(encoding)
+    raw.seek(0)
+    raw.truncate(0)
+    return text
+
+
+@pytest.mark.parametrize(
+    "encoding,label",
+    [
+        ("gbk", "正在加载..."),
+        ("cp936", "正在同步中文数据..."),
+        ("cp1252", "Loading café..."),
+        ("ascii", "Loading..."),
+    ],
+)
+def test_spinner_ascii_only_streams_render_line_frames_without_encode_error(
+    encoding: str,
+    label: str,
+) -> None:
+    """Default 'dots' Spinner falls back to ASCII 'line' frames on GBK/cp936/cp1252/ascii."""
+    current_time = 0.0
+    console, raw, stream = _make_encoded_console(
+        encoding, width=60, get_time=lambda: current_time
+    )
+    assert console.options.ascii_only is True
+
+    spinner = Spinner("dots", label)
+    original_frames = spinner.frames
+
+    # Measurement matches 1-cell ASCII fallback width without mutating start_time.
+    measurement = Measurement.get(console, console.options, spinner)
+    expected_max = 1 + 1 + cell_len(label)
+    assert measurement.maximum == expected_max
+    assert spinner.start_time is None
+
+    # Cycles through SPINNERS["line"]["frames"] ("-", "\\", "|", "/") at spinner.interval.
+    expected_frames = ("-", "\\", "|", "/", "-")
+    for idx, expected_frame in enumerate(expected_frames):
+        current_time = idx * (spinner.interval / 1000.0)
+        console.print(spinner)
+        rendered = _read_encoded(raw, stream, encoding)
+        assert rendered == f"{expected_frame} {label}\n"
+        assert cell_len(rendered.rstrip("\n")) == expected_max
+
+    # self.frames is never mutated and direct render(time) preserves Unicode frames.
+    assert spinner.frames == original_frames
+    direct = spinner.render(0.0)
+    assert isinstance(direct, Text)
+    assert direct.plain == f"⠋ {label}"
+
+
+def test_status_ascii_only_gbk_chinese_and_spinner_swaps() -> None:
+    """Status with Chinese text renders cleanly on GBK across default, emoji, and ASCII spinners."""
+    current_time = 0.0
+    console, raw, stream = _make_encoded_console(
+        "gbk", width=60, get_time=lambda: current_time
+    )
+    assert console.options.ascii_only is True
+
+    status = Status("正在加载...", console=console)
+    for idx, expected_frame in enumerate(("-", "\\", "|", "/")):
+        current_time = idx * (status.renderable.interval / 1000.0)
+        console.print(status)
+        assert _read_encoded(raw, stream, "gbk") == f"{expected_frame} 正在加载...\n"
+
+    # In-place status text update keeps ASCII fallback without recreating spinner.
+    prev_spinner = status.renderable
+    status.update(status="正在处理中文...")
+    assert status.renderable is prev_spinner
+    console.print(status)
+    assert _read_encoded(raw, stream, "gbk") == "/ 正在处理中文...\n"
+
+    # Swapping to an emoji spinner falls back cleanly to ASCII line frames & 1-cell measurement.
+    status.update(status="正在同步中文...", spinner="earth")
+    earth_m = Measurement.get(console, console.options, status.renderable)
+    assert earth_m.maximum == 1 + 1 + cell_len("正在同步中文...")
+    assert status.renderable.start_time is None
+
+    current_time = 0.0
+    console.print(status)
+    assert _read_encoded(raw, stream, "gbk") == "- 正在同步中文...\n"
+    current_time = status.renderable.interval / 1000.0
+    console.print(status)
+    assert _read_encoded(raw, stream, "gbk") == "\\ 正在同步中文...\n"
+
+    # Swapping to an already-ASCII spinner keeps its own frames and width.
+    status.update(spinner="bouncingBar")
+    bar_m = Measurement.get(console, console.options, status.renderable)
+    assert bar_m.maximum == cell_len("[    ]") + 1 + cell_len("正在同步中文...")
+    current_time = 0.0
+    console.print(status)
+    assert _read_encoded(raw, stream, "gbk") == "[    ] 正在同步中文...\n"
+
+
+def test_spinner_ascii_only_all_builtin_spinners_and_panel_fit_parity() -> None:
+    """Every built-in spinner renders cleanly on GBK; ASCII spinners stay intact and Panel.fit matches."""
+    console, raw, stream = _make_encoded_console("gbk", width=80)
+    assert console.options.ascii_only is True
+
+    for name in SPINNERS:
+        spinner = Spinner(name, text="任务")
+        is_ascii = (
+            spinner.frames.isascii()
+            if isinstance(spinner.frames, str)
+            else all(frame.isascii() for frame in spinner.frames)
+        )
+        expected_frame = spinner.frames[0] if is_ascii else "-"
+        expected_width = (
+            max(cell_len(frame) for frame in spinner.frames) if is_ascii else 1
+        )
+        expected_total = expected_width + 1 + cell_len("任务")
+
+        measurement = Measurement.get(console, console.options, spinner)
+        assert measurement.maximum == expected_total
+        assert spinner.start_time is None
+
+        console.print(spinner)
+        rendered = _read_encoded(raw, stream, "gbk")
+        assert rendered == f"{expected_frame} 任务\n"
+
+    # Panel.fit on wide emoji spinner ("earth" / "weather") matches 1-cell fallback width tightly.
+    # Use a local ASCII Box so upstream tests/test_table.py mutating global box.ASCII cannot interfere.
+    local_ascii_box = box.Box(
+        "+--+\n| ||\n|-+|\n| ||\n|-+|\n|-+|\n| ||\n+--+\n",
+        ascii=True,
+    )
+    for wide_name in ("earth", "weather", "material"):
+        wide_spinner = Spinner(wide_name, text="正在加载...")
+        expected_inner = 1 + 1 + cell_len("正在加载...")
+        assert (
+            Measurement.get(console, console.options, wide_spinner).maximum
+            == expected_inner
+        )
+        console.print(Panel.fit(wide_spinner, box=local_ascii_box))
+        lines = _read_encoded(raw, stream, "gbk").splitlines()
+        assert len(lines) == 3
+        assert lines[1] == "| - 正在加载... |"
+        assert all(cell_len(line) == expected_inner + 4 for line in lines)
+
+    # Already-ASCII spinners preserve their full frames inside Panel.fit on GBK.
+    for ascii_name, expected_first in (
+        ("line", "-"),
+        ("bouncingBar", "[    ]"),
+        ("simpleDots", ".  "),
+    ):
+        ascii_spinner = Spinner(ascii_name, text="正在加载...")
+        expected_inner = cell_len(expected_first) + 1 + cell_len("正在加载...")
+        assert (
+            Measurement.get(console, console.options, ascii_spinner).maximum
+            == expected_inner
+        )
+        console.print(Panel.fit(ascii_spinner, box=local_ascii_box))
+        lines = _read_encoded(raw, stream, "gbk").splitlines()
+        assert len(lines) == 3
+        assert lines[1] == f"| {expected_first} 正在加载... |"
+        assert all(cell_len(line) == expected_inner + 4 for line in lines)
+
+
+def test_spinner_ascii_only_timing_speed_style_custom_frames_and_renderable() -> None:
+    """Speed updates, styles, custom mutated frames, empty frames, and renderable text work under ascii_only."""
+    current_time = 0.0
+    console, raw, stream = _make_encoded_console(
+        "gbk",
+        width=60,
+        color_system="truecolor",
+        get_time=lambda: current_time,
+    )
+
+    # 1. Style, speed updates, and freeze continuity across ASCII fallback frames.
+    spinner = Spinner("dots", text="正在加载...", style="green", speed=1.0)
+    console.print(spinner)
+    assert _read_encoded(raw, stream, "gbk") == "\x1b[32m-\x1b[0m 正在加载...\n"
+    assert spinner.start_time == 0.0
+
+    spinner.update(speed=2.0)
+    assert Measurement.get(console, console.options, spinner).maximum == 13
+    assert spinner._update_speed == 2.0
+
+    # +80ms at old speed=1.0 -> frame 1 ("\\"), applies speed=2.0.
+    current_time = 0.08
+    console.print(spinner)
+    assert _read_encoded(raw, stream, "gbk") == "\x1b[32m\\\x1b[0m 正在加载...\n"
+    assert spinner.speed == 2.0
+    assert spinner.frame_no_offset == pytest.approx(1.0)
+    assert spinner.start_time == 0.08
+    assert spinner._update_speed is None
+
+    # At 2x speed (40ms/frame): +30ms stays frame 1 ("\\"), +50ms reaches frame 2 ("|").
+    current_time = 0.11
+    console.print(spinner)
+    assert _read_encoded(raw, stream, "gbk") == "\x1b[32m\\\x1b[0m 正在加载...\n"
+    current_time = 0.13
+    console.print(spinner)
+    assert _read_encoded(raw, stream, "gbk") == "\x1b[32m|\x1b[0m 正在加载...\n"
+
+    # Freeze via speed=0.0 at +90ms -> frame 3 ("/"), stays frozen at t=5.0.
+    spinner.update(speed=0.0)
+    current_time = 0.17
+    console.print(spinner)
+    assert _read_encoded(raw, stream, "gbk") == "\x1b[32m/\x1b[0m 正在加载...\n"
+    current_time = 5.0
+    console.print(spinner)
+    assert _read_encoded(raw, stream, "gbk") == "\x1b[32m/\x1b[0m 正在加载...\n"
+
+    # Update text and style without breaking ASCII fallback.
+    spinner.update(text="完成", style="bold")
+    console.print(spinner)
+    assert _read_encoded(raw, stream, "gbk") == "\x1b[1m/\x1b[0m 完成\n"
+
+    # 2. Dynamic self.frames mutation (custom ASCII vs non-ASCII vs empty).
+    plain_console, plain_raw, plain_stream = _make_encoded_console("gbk", width=60)
+    custom = Spinner("dots", text="状态")
+    custom.frames = ["*", "+"]
+    assert Measurement.get(plain_console, plain_console.options, custom).maximum == 6
+    plain_console.print(custom)
+    assert _read_encoded(plain_raw, plain_stream, "gbk") == "* 状态\n"
+
+    custom.frames = ["*", "中"]
+    assert Measurement.get(plain_console, plain_console.options, custom).maximum == 6
+    plain_console.print(custom)
+    assert _read_encoded(plain_raw, plain_stream, "gbk") == "- 状态\n"
+
+    empty_cases: tuple[list[str] | str, ...] = ([], "")
+    for empty_frames in empty_cases:
+        empty_sp = Spinner("dots", text="中文")
+        empty_sp.frames = empty_frames
+        assert Measurement.get(
+            plain_console, plain_console.options, empty_sp
+        ) == Measurement(4, 5)
+
+    # 3. Non-Text RenderableType text (Panel) renders cleanly on GBK with matching measurement.
+    panel_spinner = Spinner("earth", text=Panel.fit("中文面板"))
+    panel_m = Measurement.get(plain_console, plain_console.options, panel_spinner)
+    plain_console.print(panel_spinner)
+    panel_lines = _read_encoded(plain_raw, plain_stream, "gbk").splitlines()
+    assert any("中文面板" in line for line in panel_lines)
+    assert any(line.startswith("- ") for line in panel_lines)
+    assert max(cell_len(line) for line in panel_lines) == panel_m.maximum
+
+
+def test_spinner_utf8_and_legacy_windows_utf8_preserve_unicode_frames() -> None:
+    """UTF-8 (including cp65001 and legacy_windows=True) keeps Unicode frames; explicit options override works."""
+    # 1. UTF-8 with legacy_windows=True must NOT fall back (matches test_spinner.py).
+    buf_legacy = io.StringIO()
+    legacy_utf8_console = Console(
+        file=buf_legacy,
+        width=60,
+        color_system=None,
+        force_terminal=True,
+        legacy_windows=True,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    assert legacy_utf8_console.options.ascii_only is False
+    dots_spinner = Spinner("dots", "正在加载...")
+    legacy_utf8_console.print(dots_spinner)
+    assert buf_legacy.getvalue() == "⠋ 正在加载...\n"
+
+    # 2. cp65001 stream has ascii_only=False and keeps emoji spinner frames & width
+    # (use a StringIO subclass so the test also passes on Linux/macOS lacking the cp65001 codec).
+    class _CP65001StringIO(io.StringIO):
+        @property
+        def encoding(self) -> str:
+            return "cp65001"
+
+    cp_buf = _CP65001StringIO()
+    cp65001_console = Console(
+        file=cp_buf,
+        width=60,
+        color_system=None,
+        force_terminal=True,
+        legacy_windows=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    assert cp65001_console.options.ascii_only is False
+    earth_spinner = Spinner("earth", "正在加载...")
+    assert Measurement.get(
+        cp65001_console, cp65001_console.options, earth_spinner
+    ).maximum == 3 + 1 + cell_len("正在加载...")
+    cp65001_console.print(earth_spinner)
+    assert cp_buf.getvalue() == "🌍  正在加载...\n"
+
+    # 3. Explicit ConsoleOptions(encoding="gbk") triggers ASCII fallback on a UTF-8 console.
+    gbk_options = legacy_utf8_console.options.copy()
+    gbk_options.encoding = "gbk"
+    assert gbk_options.ascii_only is True
+    assert Measurement.get(
+        legacy_utf8_console, gbk_options, earth_spinner
+    ).maximum == 1 + 1 + cell_len("正在加载...")
+    segments = list(legacy_utf8_console.render(earth_spinner, gbk_options))
+    rendered_text = "".join(seg.text for seg in segments)
+    assert rendered_text == "- 正在加载...\n"
+
+    # 4. GBK with legacy_windows=True still has ascii_only=True and falls back to ASCII.
+    legacy_gbk_console, lg_raw, lg_stream = _make_encoded_console(
+        "gbk", width=60, legacy_windows=True
+    )
+    assert legacy_gbk_console.options.ascii_only is True
+    legacy_gbk_console.print(Spinner("dots", "正在加载..."))
+    assert _read_encoded(lg_raw, lg_stream, "gbk") == "- 正在加载...\n"
