@@ -1903,3 +1903,275 @@ def test_table_expand_ratio_honors_right_hand_min_width_with_cjk() -> None:
     assert all(cell_len(line) == 34 for line in cascade_lines)
     _assert_no_dangling_marks(cascade_lines)
     assert any("北京节点" in line and "12-06 23:00!" in line for line in cascade_lines)
+
+
+def _build_sample_tree_layout(root_name: str = "root") -> Layout:
+    layout = Layout(name=root_name)
+    layout.split(
+        Layout("foo", size=2),
+        Layout("hidden", name="hid", visible=False),
+        Layout("bar", name="bar"),
+    )
+    layout["bar"].split_row(Layout(), Layout())
+    return layout
+
+
+@pytest.mark.parametrize("encoding", ["gbk", "cp936", "cp1252", "ascii"])
+def test_layout_tree_ascii_only_encodings_no_crash(encoding: str) -> None:
+    """Layout.tree falls back from '⬌'/'⬍' to '-'/'|' on non-UTF encodings without UnicodeEncodeError."""
+    root_name = "主面板[/a/b]" if encoding in ("gbk", "cp936") else "root[/a/b]"
+    layout = _build_sample_tree_layout(root_name)
+    tree = layout.tree
+
+    buf = io.BytesIO()
+    wrapper = io.TextIOWrapper(buf, encoding=encoding, newline="\n")
+    console = Console(file=wrapper, width=60, color_system=None, _environ={})
+    console.print(tree)
+    wrapper.flush()
+    rendered = buf.getvalue().decode(encoding)
+
+    expected = (
+        f"| Layout(name={root_name!r})\n"
+        "+-- | Layout(size=2)\n"
+        "+-- | Layout(name='hid')\n"
+        "`-- - Layout(name='bar')\n"
+        "    +-- | Layout()\n"
+        "    `-- | Layout()\n"
+    )
+    assert rendered == expected
+    assert "⬌" not in rendered and "⬍" not in rendered
+    assert "[layout.tree." not in rendered
+
+    lines = rendered.splitlines()
+    measured = tree.__rich_measure__(console, console.options)
+    assert measured.maximum == max(cell_len(line) for line in lines)
+
+
+def test_layout_tree_markup_false_no_tag_leak_and_preserves_ansi_styles() -> None:
+    """Layout.tree parses icon markup under markup=False and preserves theme ANSI styles."""
+    from rich.theme import Theme
+
+    layout = _build_sample_tree_layout("主面板[/a/b]")
+
+    def _capture_utf8(
+        *,
+        console_markup: bool,
+        call_markup: bool | None = None,
+        theme: Theme | None = None,
+    ) -> tuple[str, Measurement]:
+        stream = io.StringIO()
+        console = Console(
+            file=stream,
+            width=60,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=console_markup,
+            theme=theme,
+            _environ={},
+        )
+        tree = layout.tree
+        measured = tree.__rich_measure__(console, console.options)
+        console.print(tree, markup=call_markup)
+        return stream.getvalue(), measured
+
+    baseline_ansi, baseline_measure = _capture_utf8(console_markup=True)
+    console_false_ansi, console_false_measure = _capture_utf8(console_markup=False)
+    call_false_ansi, _ = _capture_utf8(console_markup=True, call_markup=False)
+
+    assert console_false_ansi == baseline_ansi
+    assert call_false_ansi == baseline_ansi
+    assert console_false_measure == baseline_measure
+    assert "[layout.tree." not in console_false_ansi
+    assert "\x1b[34m⬍\x1b[0m" in baseline_ansi
+    assert "\x1b[31m⬌\x1b[0m" in baseline_ansi
+
+    # Plain UTF-8 preserves '⬌'/'⬍' and literal CJK/bracket layout name
+    plain_stream = io.StringIO()
+    plain_console = Console(
+        file=plain_stream, width=60, color_system=None, markup=False, _environ={}
+    )
+    plain_console.print(layout.tree)
+    plain_out = plain_stream.getvalue()
+    assert "⬍ Layout(name='主面板[/a/b]')" in plain_out
+    assert "└── ⬌ Layout(name='bar')" in plain_out
+    assert "[layout.tree." not in plain_out
+
+    # Custom theme styles survive on both UTF-8 and GBK (with markup=False)
+    custom_theme = Theme(
+        {"layout.tree.row": "bold yellow", "layout.tree.column": "italic cyan"}
+    )
+    themed_utf8, _ = _capture_utf8(console_markup=False, theme=custom_theme)
+    assert "\x1b[3;36m⬍\x1b[0m" in themed_utf8
+    assert "\x1b[1;33m⬌\x1b[0m" in themed_utf8
+
+    gbk_buf = io.BytesIO()
+    gbk_wrapper = io.TextIOWrapper(gbk_buf, encoding="gbk")
+    gbk_console = Console(
+        file=gbk_wrapper,
+        width=60,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        theme=custom_theme,
+        _environ={},
+    )
+    gbk_console.print(layout.tree)
+    gbk_wrapper.flush()
+    themed_gbk = gbk_buf.getvalue().decode("gbk")
+    assert "\x1b[3;36m|\x1b[0m" in themed_gbk
+    assert "\x1b[1;33m-\x1b[0m" in themed_gbk
+    assert "[layout.tree." not in themed_gbk
+
+
+def test_layout_tree_reusable_across_ascii_and_utf8_consoles() -> None:
+    """Rendering the same Layout.tree to GBK then UTF-8 then GBK preserves each target's glyphs."""
+    tree = _build_sample_tree_layout("主面板").tree
+
+    def _render_gbk() -> str:
+        buf = io.BytesIO()
+        wrapper = io.TextIOWrapper(buf, encoding="gbk")
+        Console(file=wrapper, width=60, color_system=None, _environ={}).print(tree)
+        wrapper.flush()
+        return buf.getvalue().decode("gbk")
+
+    def _render_utf8() -> str:
+        stream = io.StringIO()
+        Console(file=stream, width=60, color_system=None, _environ={}).print(tree)
+        return stream.getvalue()
+
+    first_gbk = _render_gbk()
+    utf8_out = _render_utf8()
+    second_gbk = _render_gbk()
+
+    assert first_gbk == second_gbk
+    assert "| Layout(name='主面板')" in first_gbk
+    assert "`-- - Layout(name='bar')" in first_gbk
+    assert "⬍ Layout(name='主面板')" in utf8_out
+    assert "└── ⬌ Layout(name='bar')" in utf8_out
+
+
+def test_layout_tree_custom_splitter_backwards_compatible() -> None:
+    """Built-in and custom Splitter.get_tree_icon() contracts remain backwards-compatible."""
+    from rich.layout import ColumnSplitter, RowSplitter
+
+    assert RowSplitter().get_tree_icon() == "[layout.tree.row]⬌"
+    assert ColumnSplitter().get_tree_icon() == "[layout.tree.column]⬍"
+
+    class _StarSplitter(RowSplitter):
+        def get_tree_icon(self) -> str:
+            return "[bold green]*[/bold green]"
+
+    class _DualArrowSplitter(Splitter):
+        name = "row"
+
+        def get_tree_icon(self) -> str:
+            return "[bold red]⬌[/bold red][italic blue]⬍[/italic blue]"
+
+        def divide(
+            self, children: Sequence[Layout], region: Region
+        ) -> Iterable[tuple[Layout, Region]]:
+            return RowSplitter().divide(children, region)
+
+    class _NumericSplitter(RowSplitter):
+        def get_tree_icon(self) -> str:
+            return "1"
+
+    class _EmojiSplitter(RowSplitter):
+        def get_tree_icon(self) -> str:
+            return "[green]:rocket:[/green]"
+
+    # Custom markup icon works under markup=False and GBK
+    star_layout = Layout(name="主面板")
+    star_layout.split(Layout(name="a"), splitter=_StarSplitter())
+    star_buf = io.BytesIO()
+    star_wrapper = io.TextIOWrapper(star_buf, encoding="gbk")
+    Console(
+        file=star_wrapper,
+        width=60,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        _environ={},
+    ).print(star_layout.tree)
+    star_wrapper.flush()
+    star_out = star_buf.getvalue().decode("gbk")
+    assert "\x1b[1;32m*\x1b[0m " in star_out
+    assert "[bold green]" not in star_out
+
+    # Multi-span custom icon preserves distinct span styles after ASCII replacement
+    dual_layout = Layout(name="dual")
+    dual_layout.split(Layout(name="a"), splitter=_DualArrowSplitter())
+    dual_utf8 = io.StringIO()
+    Console(
+        file=dual_utf8,
+        width=60,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        _environ={},
+    ).print(dual_layout.tree)
+    assert "\x1b[1;31m⬌\x1b[0m\x1b[3;34m⬍\x1b[0m " in dual_utf8.getvalue()
+
+    dual_buf = io.BytesIO()
+    dual_wrapper = io.TextIOWrapper(dual_buf, encoding="gbk")
+    dual_gbk_console = Console(
+        file=dual_wrapper,
+        width=60,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=False,
+        _environ={},
+    )
+    dual_tree = dual_layout.tree
+    dual_gbk_console.print(dual_tree)
+    dual_wrapper.flush()
+    assert "\x1b[1;31m-\x1b[0m\x1b[3;34m|\x1b[0m " in dual_buf.getvalue().decode("gbk")
+    assert dual_tree.__rich_measure__(
+        dual_gbk_console, dual_gbk_console.options
+    ) == Measurement(22, 22)
+
+    # Plain numeric icon stays un-highlighted (matching Table.grid default)
+    num_layout = Layout(name="num")
+    num_layout.split(Layout(name="a"), splitter=_NumericSplitter())
+    num_stream = io.StringIO()
+    Console(
+        file=num_stream,
+        width=60,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        _environ={},
+    ).print(num_layout.tree)
+    assert num_stream.getvalue().startswith("1 \x1b[")
+
+    # Emoji shortcode icon honors Console(emoji=False) on GBK and emoji=True on UTF-8
+    emoji_layout = Layout(name="em")
+    emoji_layout.split(Layout(name="a"), splitter=_EmojiSplitter())
+    em_gbk_buf = io.BytesIO()
+    em_gbk_wrapper = io.TextIOWrapper(em_gbk_buf, encoding="gbk")
+    Console(
+        file=em_gbk_wrapper,
+        width=60,
+        color_system=None,
+        emoji=False,
+        markup=False,
+        _environ={},
+    ).print(emoji_layout.tree)
+    em_gbk_wrapper.flush()
+    assert em_gbk_buf.getvalue().decode("gbk").startswith(":rocket: Layout(name='em')")
+
+    em_utf8 = io.StringIO()
+    Console(
+        file=em_utf8,
+        width=60,
+        color_system=None,
+        emoji=True,
+        markup=False,
+        _environ={},
+    ).print(emoji_layout.tree)
+    assert em_utf8.getvalue().startswith("🚀 Layout(name='em')")

@@ -8,12 +8,14 @@ from ._ratio import ratio_resolve
 from .align import Align
 from .console import Console, ConsoleOptions, RenderableType, RenderResult
 from .highlighter import ReprHighlighter
+from .measure import Measurement
 from .panel import Panel
 from .pretty import Pretty
 from .region import Region
 from .repr import Result, rich_repr
 from .segment import Segment
 from .style import StyleType
+from .text import Text
 
 if TYPE_CHECKING:
     from rich.tree import Tree
@@ -78,6 +80,37 @@ class _Placeholder:
             border_style="blue",
             height=height,
         )
+
+
+_ASCII_TREE_ICONS = str.maketrans({"⬌": "-", "⬍": "|"})
+
+
+class _TreeIcon:
+    """An internal renderable for a Layout.tree splitter icon."""
+
+    __slots__ = ("_icon",)
+
+    def __init__(self, icon: str) -> None:
+        self._icon = icon
+
+    def _resolve(self, console: Console, options: ConsoleOptions) -> Text:
+        text = console.render_str(self._icon, markup=True, highlight=False)
+        if options.ascii_only:
+            plain = text.plain
+            ascii_plain = plain.translate(_ASCII_TREE_ICONS)
+            if ascii_plain != plain:
+                text.plain = ascii_plain
+        return text
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        yield self._resolve(console, options)
+
+    def __rich_measure__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Measurement:
+        return self._resolve(console, options).__rich_measure__(console, options)
 
 
 class Splitter(ABC):
@@ -232,7 +265,7 @@ class Layout:
         from rich.tree import Tree
 
         def summary(layout: "Layout") -> Table:
-            icon = layout.splitter.get_tree_icon()
+            icon = _TreeIcon(layout.splitter.get_tree_icon())
 
             table = Table.grid(padding=(0, 1, 0, 0))
 
