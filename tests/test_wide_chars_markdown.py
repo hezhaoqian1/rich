@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import io
 import re
+import sys
 
 import pytest
 
@@ -1932,6 +1933,18 @@ def test_markdown_ascii_only_measure_matches_render_and_panel_fit() -> None:
     )
 
 
+class _CP65001StringIO(io.StringIO):
+    """Cross-platform StringIO advertising encoding='cp65001' for non-Windows runners."""
+
+    @property
+    def encoding(self) -> str:
+        return "cp65001"
+
+    @encoding.setter
+    def encoding(self, value: str) -> None:
+        del value
+
+
 @pytest.mark.parametrize("encoding", ["utf-8", "cp65001"])
 def test_markdown_utf8_preserves_unicode_glyphs_unchanged(encoding: str) -> None:
     """UTF-8 and cp65001 streams (options.ascii_only=False) must keep Unicode glyphs intact."""
@@ -1941,9 +1954,36 @@ def test_markdown_utf8_preserves_unicode_glyphs_unchanged(encoding: str) -> None
         "![图片](https://example.com/a.png)\n\n"
         "| 列 |\n|---|\n| ![徽章](ok.svg) |\n"
     )
-    rendered = _render_encoded(Markdown(markup), encoding=encoding, width=40)
+    if encoding == "cp65001" and sys.platform != "win32":
+        buf = _CP65001StringIO()
+        console = Console(
+            file=buf,
+            width=40,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        assert console.options.ascii_only is False
+        console.print(Markdown(markup))
+        rendered = buf.getvalue()
+    else:
+        rendered = _render_encoded(Markdown(markup), encoding=encoding, width=40)
     assert " • 列表项" in rendered
     assert "▌ 引用段落" in rendered
     assert "🌆 图片" in rendered
     assert "🌆 徽章" in rendered
     assert "[image]" not in rendered
+
+    if encoding == "cp65001":
+        # Exercise the cross-platform stream wrapper on Windows as well.
+        portable_buf = _CP65001StringIO()
+        portable_console = Console(
+            file=portable_buf,
+            width=40,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        assert portable_console.options.ascii_only is False
+        portable_console.print(Markdown(markup))
+        assert portable_buf.getvalue() == rendered
