@@ -2495,22 +2495,27 @@ class Console:
                     render_scope(locals_map, title=Text.from_markup("[i]locals"))
                 )
 
-            renderables = [
-                self._log_render(
-                    self,
-                    renderables,
-                    log_time=self.get_datetime(),
-                    path=path,
-                    line_no=line_no,
-                    link_path=link_path,
-                )
-            ]
+            log_renderable = self._log_render(
+                self,
+                renderables,
+                log_time=self.get_datetime(),
+                path=path,
+                line_no=line_no,
+                link_path=link_path,
+            )
+            if isinstance(self._log_render, LogRender):
+                message_highlight = self._highlight if highlight is None else highlight
+                for column in log_renderable.columns:
+                    if column.style == "log.message":
+                        column.highlight = message_highlight
+                        break
+            renderables = [log_renderable]
             for hook in render_hooks:
                 renderables = hook.process_renderables(renderables)
             new_segments: list[Segment] = []
             extend = new_segments.extend
             render = self.render
-            render_options = self.options
+            render_options = self.options.update(markup=markup, highlight=highlight)
             for renderable in renderables:
                 extend(render(renderable, render_options))
             buffer_extend = self._buffer.extend

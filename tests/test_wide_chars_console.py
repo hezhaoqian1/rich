@@ -18,6 +18,7 @@ from rich._unicode_data._versions import VERSIONS
 from rich._windows import WindowsConsoleFeatures
 from rich.cells import cell_len, split_graphemes
 from rich.color import Color, ColorParseError, ColorTriplet, ColorType
+from rich.columns import Columns
 from rich.console import (
     Console,
     ConsoleDimensions,
@@ -33,13 +34,17 @@ from rich.console import (
 from rich.control import Control
 from rich.errors import MissingStyle, StyleSyntaxError
 from rich.highlighter import Highlighter, NullHighlighter
+from rich.measure import Measurement
+from rich.padding import Padding
 from rich.panel import Panel
+from rich.rule import Rule
 from rich.segment import ControlCode, ControlType, Segment, Segments
 from rich.style import Style, StyleType
 from rich.table import Table
 from rich.terminal_theme import DEFAULT_TERMINAL_THEME, MONOKAI
 from rich.text import Span, Text
 from rich.theme import Theme
+from rich.tree import Tree
 
 
 def _make_console(
@@ -4862,3 +4867,341 @@ def test_console_input_text_prompt_untouched_regardless_of_markup_and_emoji(
     assert buf.getvalue() == f"\x1b[3m{raw_prompt}\x1b[0m"
     assert prompt.plain == raw_prompt
     assert prompt.spans == []
+
+
+def test_console_log_markup_false_preserves_literal_brackets_in_child_renderables() -> (
+    None
+):
+    """Per-call Console.log(..., markup=False) disables markup in nested renderables without leaking log.* tags."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=100,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=True,
+        highlight=True,
+        log_time=True,
+        log_path=True,
+        log_time_format="[TIME]",
+        _environ={},
+    )
+    table = Table(
+        "表头 [/tmp/中文]",
+        title="标题 [/tmp/中文]",
+        caption="说明 [/tmp/中文]",
+    )
+    table.add_row("单元格 [/tmp/中文]")
+    panel = Panel(
+        "内容 [/tmp/中文]",
+        title="面板标题 [/tmp/中文]",
+        subtitle="副标题 [/tmp/中文]",
+    )
+    rule = Rule("分隔 [/tmp/中文]")
+    columns = Columns(["甲 [/tmp/中文]", "乙 [/var/log/测试]"])
+    tree = Tree("根节点 [/data/中文] 123", highlight=True)
+    tree.add("子节点 [/var/log/中文.log] 456", highlight=False)
+
+    console.log(table, markup=False)
+    console.log(panel, markup=False)
+    console.log(rule, markup=False)
+    console.log(columns, markup=False)
+    console.log(tree, markup=False)
+
+    plain = console.export_text(clear=False, styles=False)
+    styled = buf.getvalue()
+
+    for expected in (
+        "表头 [/tmp/中文]",
+        "标题 [/tmp/中文]",
+        "说明 [/tmp/中文]",
+        "单元格 [/tmp/中文]",
+        "内容 [/tmp/中文]",
+        "面板标题 [/tmp/中文]",
+        "副标题 [/tmp/中文]",
+        "分隔 [/tmp/中文]",
+        "甲 [/tmp/中文]",
+        "乙 [/var/log/测试]",
+        "根节点 [/data/中文] 123",
+        "子节点 [/var/log/中文.log] 456",
+    ):
+        assert expected in plain
+
+    # Tree per-node highlight stays intact under markup=False.
+    assert "\x1b[1;36m123\x1b[0m" in styled
+    assert "\x1b[1;36m456\x1b[0m" not in styled
+
+    # LogRender timestamp style & OSC-8 file:// path link remain intact without leaking raw tags.
+    assert "\x1b[2;36m[TIME]\x1b[0m" in styled
+    assert "\x1b]8;" in styled
+    assert "file://" in styled
+    assert "[log.time]" not in plain
+    assert "[log.path]" not in plain
+    assert "[log.message]" not in plain
+
+
+def test_console_log_markup_true_override_parses_markup_on_markup_false_console() -> (
+    None
+):
+    """Per-call Console.log(..., markup=True) parses markup in nested renderables when Console(markup=False)."""
+
+    def _log_one(renderable: ConsoleRenderable) -> tuple[str, str]:
+        buf = io.StringIO()
+        con = Console(
+            file=buf,
+            width=80,
+            record=True,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=False,
+            highlight=False,
+            log_time=False,
+            log_path=False,
+            _environ={},
+        )
+        con.log(renderable, markup=True)
+        return con.export_text(styles=False), buf.getvalue()
+
+    table = Table("[bold]表头[/]", title="[bold]标题[/]")
+    table.add_row("[bold]单元格[/]")
+    cases: list[tuple[ConsoleRenderable, tuple[str, ...]]] = [
+        (table, ("表头", "标题", "单元格")),
+        (
+            Panel("[bold]内容[/]", title="[bold]标题[/]", subtitle="[bold]副标题[/]"),
+            ("内容", "标题", "副标题"),
+        ),
+        (Rule("[bold]中文[/]"), ("中文",)),
+        (Columns(["[bold]甲[/]"]), ("甲",)),
+    ]
+    for renderable, labels in cases:
+        plain, styled = _log_one(renderable)
+        assert "[bold]" not in plain
+        assert "[/]" not in plain
+        for label in labels:
+            assert label in plain
+        assert "\x1b[1m" in styled or "\x1b[1;" in styled
+
+
+def test_console_log_locals_panel_title_italic_under_per_call_markup_false() -> None:
+    """Per-call Console.log(..., log_locals=True, markup=False) keeps italic 'locals' title and literal brackets."""
+
+    def _make_log_console() -> tuple[Console, io.StringIO]:
+        stream = io.StringIO()
+        return (
+            Console(
+                file=stream,
+                width=80,
+                record=True,
+                force_terminal=True,
+                legacy_windows=False,
+                color_system="truecolor",
+                markup=True,
+                log_time_format="[TIME]",
+                log_path=False,
+                _environ={},
+            ),
+            stream,
+        )
+
+    def _log_with_override(console: Console) -> None:
+        item = "中文变量"
+        assert item
+        console.log("中文 [/tmp/中文]", log_locals=True, markup=False)
+
+    def _log_table_with_override(console: Console) -> None:
+        table = Table("表头 [/tmp/中文]")
+        table.add_row("值 [/tmp/中文]")
+        console.log(table, log_locals=True, markup=False)
+
+    def _log_reference(console: Console) -> None:
+        item = "中文变量"
+        assert item
+        console.log("中文", log_locals=True)
+
+    con_override, stream_override = _make_log_console()
+    con_table, stream_table = _make_log_console()
+    con_ref, stream_ref = _make_log_console()
+
+    _log_with_override(con_override)
+    _log_table_with_override(con_table)
+    _log_reference(con_ref)
+
+    plain = con_override.export_text(styles=False)
+    assert "中文 [/tmp/中文]" in plain
+    assert " locals " in plain
+    assert "[i]locals" not in plain
+
+    top_override = next(
+        line for line in stream_override.getvalue().splitlines() if "╭" in line
+    )
+    top_ref = next(line for line in stream_ref.getvalue().splitlines() if "╭" in line)
+    assert "[i]locals" not in top_override
+    assert "\x1b[34m \x1b[0m\x1b[3;34mlocals\x1b[0m\x1b[34m \x1b[0m" in top_override
+    assert top_override == top_ref
+
+    table_plain = con_table.export_text(styles=False)
+    assert "表头 [/tmp/中文]" in table_plain
+    assert "值 [/tmp/中文]" in table_plain
+    assert "[i]locals" not in table_plain
+    table_top = next(
+        line for line in stream_table.getvalue().splitlines() if "╭" in line
+    )
+    assert "\x1b[34m \x1b[0m\x1b[3;34mlocals\x1b[0m\x1b[34m \x1b[0m" in table_top
+
+
+@pytest.mark.parametrize("console_highlight", [True, False])
+@pytest.mark.parametrize("call_highlight", [None, True, False])
+@pytest.mark.parametrize(
+    "factory",
+    [
+        pytest.param(lambda: Rule("状态 100"), id="rule"),
+        pytest.param(lambda: Columns(["状态 100"]), id="columns"),
+        pytest.param(lambda: Padding("状态 100", 0), id="padding"),
+    ],
+)
+def test_console_log_highlight_propagation_matches_print(
+    console_highlight: bool,
+    call_highlight: bool | None,
+    factory: Callable[[], ConsoleRenderable],
+) -> None:
+    """Console.log forwards highlight override and console default into LogRender message renderables like print."""
+    log_buf = io.StringIO()
+    log_console = Console(
+        file=log_buf,
+        width=60,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=console_highlight,
+        log_time=False,
+        log_path=False,
+        _environ={},
+    )
+    print_buf = io.StringIO()
+    print_console = Console(
+        file=print_buf,
+        width=60,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=console_highlight,
+        _environ={},
+    )
+
+    log_console.log(factory(), highlight=call_highlight)
+    print_console.print(factory(), highlight=call_highlight)
+
+    expected_hl = console_highlight if call_highlight is None else call_highlight
+    assert ("\x1b[1;36m100\x1b[0m" in print_buf.getvalue()) is expected_hl
+    assert ("\x1b[1;36m100\x1b[0m" in log_buf.getvalue()) is expected_hl
+
+
+def test_console_log_highlight_respects_own_highlight_containers() -> None:
+    """Containers with explicit highlight attributes (Tree, Panel, Table) keep their own highlight setting in log."""
+    for call_highlight in (None, False, True):
+        buf = io.StringIO()
+        con = Console(
+            file=buf,
+            width=60,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            highlight=True,
+            log_time=False,
+            log_path=False,
+            _environ={},
+        )
+        tree_on = Tree("root 100", highlight=True)
+        tree_off = Tree("muted 200", highlight=False)
+        panel_default = Panel("panel 300")
+        table_default = Table("col")
+        table_default.add_row("cell 400")
+
+        con.log(
+            tree_on,
+            tree_off,
+            panel_default,
+            table_default,
+            highlight=call_highlight,
+        )
+        styled = buf.getvalue()
+        assert "\x1b[1;36m100\x1b[0m" in styled
+        assert "\x1b[1;36m200\x1b[0m" not in styled
+        assert "\x1b[1;36m300\x1b[0m" not in styled
+        assert "\x1b[1;36m400\x1b[0m" not in styled
+
+
+def test_console_log_forwards_options_to_probe_render_hook_and_subclass() -> None:
+    """Console.log forwards markup/highlight to child probes, RenderHook outputs, and Console subclasses."""
+
+    class _OptionProbe:
+        def __init__(self) -> None:
+            self.measure_opts: list[tuple[bool | None, bool | None]] = []
+            self.render_opts: list[tuple[bool | None, bool | None]] = []
+
+        def __rich_measure__(
+            self, console: Console, options: ConsoleOptions
+        ) -> Measurement:
+            self.measure_opts.append((options.markup, options.highlight))
+            return Measurement(4, 4)
+
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            self.render_opts.append((options.markup, options.highlight))
+            yield Segment("test")
+
+    class _AppendProbeHook(RenderHook):
+        def __init__(self, probe: _OptionProbe) -> None:
+            self.probe = probe
+
+        def process_renderables(
+            self, renderables: list[ConsoleRenderable]
+        ) -> list[ConsoleRenderable]:
+            return [*renderables, self.probe]
+
+    for markup_opt, highlight_opt in ((False, True), (True, False), (None, None)):
+        child_probe = _OptionProbe()
+        hook_probe = _OptionProbe()
+        con = Console(
+            file=io.StringIO(),
+            width=60,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            highlight=False,
+            log_time=False,
+            log_path=False,
+            _environ={},
+        )
+        con.push_render_hook(_AppendProbeHook(hook_probe))
+        con.log(child_probe, markup=markup_opt, highlight=highlight_opt)
+
+        assert hook_probe.render_opts == [(markup_opt, highlight_opt)]
+        assert child_probe.measure_opts == [(markup_opt, highlight_opt)]
+        expected_child_hl = False if highlight_opt is None else highlight_opt
+        assert child_probe.render_opts == [(markup_opt, expected_child_hl)]
+
+    class _SubConsole(Console):
+        pass
+
+    sub_buf = io.StringIO()
+    sub = _SubConsole(
+        file=sub_buf,
+        width=60,
+        record=True,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=True,
+        highlight=False,
+        log_time=False,
+        log_path=False,
+        _environ={},
+    )
+    sub.log(Rule("中文 [/tmp/中文] 100"), markup=False, highlight=True)
+    assert "中文 [/tmp/中文] 100" in sub.export_text(styles=False)
+    assert "\x1b[1;36m100\x1b[0m" in sub_buf.getvalue()
