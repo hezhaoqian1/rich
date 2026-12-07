@@ -4319,3 +4319,216 @@ def test_divide_line_fold_cjk_pairs_all_unicode_versions_and_can_fold_skip() -> 
             for text_obj in (Text(sample), Text(sample, style=Style(italic=True))):
                 wrapped = text_obj.wrap(console, width, overflow="fold")
                 assert all(cell_len(line.plain.rstrip()) <= width for line in wrapped)
+
+
+@pytest.mark.parametrize("overflow", ["fold", "ellipsis"])
+def test_clreq_fullwidth_full_stop_and_middle_dot_kinsoku(
+    overflow: Literal["fold", "ellipsis"],
+) -> None:
+    """CLREQ kinsoku forbids line-start U+FF0E (．) and U+2027 (‧)."""
+    console = _make_console(width=40)
+
+    # Fullwidth full stop (U+FF0E) in pure-CJK fast path (_DOUBLE_CELL_RE).
+    assert [
+        line.plain
+        for line in Text("中文测试．后续").wrap(console, 8, overflow=overflow)
+    ] == ["中文测", "试．后续"]
+    assert [
+        line.plain
+        for line in Text("圆周率３．１４").wrap(console, 8, overflow=overflow)
+    ] == ["圆周率", "３．１４"]
+    assert [
+        line.plain for line in Text("第一．准备").wrap(console, 4, overflow=overflow)
+    ] == ["第", "一．", "准备"]
+    # Non-oversized spaced word fast path (_DOUBLE_CELL_NON_HANGUL_RE).
+    assert [
+        line.plain
+        for line in Text("abcde 测试．后").wrap(console, 10, overflow=overflow)
+    ] == ["abcde 测", "试．后"]
+
+    # Traditional Chinese middle dot (U+2027) matches U+00B7 (·) and U+30FB (・).
+    assert [
+        line.plain for line in Text("史蒂夫‧喬布斯").wrap(console, 6, overflow=overflow)
+    ] == ["史蒂", "夫‧喬", "布斯"]
+    assert [
+        line.plain for line in Text("史蒂夫·喬布斯").wrap(console, 6, overflow=overflow)
+    ] == ["史蒂", "夫·喬", "布斯"]
+    assert [
+        line.plain
+        for line in Text("史蒂夫・喬布斯").wrap(console, 6, overflow=overflow)
+    ] == ["史蒂", "夫・喬", "布斯"]
+    assert [
+        line.plain
+        for line in Text("模組‧OrderService重啟").wrap(console, 14, overflow=overflow)
+    ] == ["模組‧", "OrderService重", "啟"]
+
+    # Straight-quote pairing (matched and unmatched fallback closing lookahead).
+    assert [
+        line.plain
+        for line in Text('中文"你好"．后续').wrap(console, 10, overflow=overflow)
+    ] == ['中文"你', '好"．后续']
+    assert [
+        line.plain
+        for line in Text('中文"你好"‧后续').wrap(console, 10, overflow=overflow)
+    ] == ['中文"你', '好"‧后续']
+    assert [
+        line.plain
+        for line in Text('中文你好"．后续').wrap(console, 9, overflow=overflow)
+    ] == ["中文你", '好"．后续']
+    assert [
+        line.plain
+        for line in Text('中文你好"‧后续').wrap(console, 9, overflow=overflow)
+    ] == ["中文你", '好"‧后续']
+
+    # Bracket pairing (unit fits vs. relaxed/folded oversized unit).
+    assert [
+        line.plain
+        for line in Text("中文（abcdef）‧后续").wrap(console, 14, overflow=overflow)
+    ] == ["中文", "（abcdef）‧后", "续"]
+    assert [
+        line.plain
+        for line in Text("中文（abcdef）．后续").wrap(console, 14, overflow=overflow)
+    ] == ["中文", "（abcdef）．后", "续"]
+    assert [
+        line.plain
+        for line in Text("（abcdef）‧后续").wrap(console, 11, overflow=overflow)
+    ] == ["（abcdef）‧", "后续"]
+    assert [
+        line.plain
+        for line in Text("（abcdef）‧后续").wrap(console, 10, overflow=overflow)
+    ] == ["（abcdef）", "‧后续"]
+
+
+def test_clreq_fullwidth_full_stop_and_middle_dot_table_and_panel() -> None:
+    """Narrow Panel and Table cells never start a wrapped line with ． or ‧."""
+    panel_stop = _make_console(width=12)
+    panel_stop.print(Panel("中文测试．后续", box=box.SQUARE))
+    stop_lines = panel_stop.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in stop_lines} == {12}
+    assert [line[2:-2].rstrip() for line in stop_lines[1:-1]] == [
+        "中文测",
+        "试．后续",
+    ]
+
+    panel_dot = _make_console(width=10)
+    panel_dot.print(Panel("史蒂夫‧喬布斯", box=box.SQUARE))
+    dot_lines = panel_dot.export_text(styles=False).splitlines()
+    assert {cell_len(line) for line in dot_lines} == {10}
+    assert [line[2:-2].rstrip() for line in dot_lines[1:-1]] == [
+        "史蒂",
+        "夫‧喬",
+        "布斯",
+    ]
+
+    table_console = _make_console(width=23)
+    table = Table(box=box.SQUARE, padding=(0, 1))
+    table.add_column("中文", width=8)
+    table.add_column("姓名", width=6)
+    table.add_row("中文测试．后续", "史蒂夫‧喬布斯")
+    table.add_row("圆周率３．１４", "史蒂夫‧喬布斯")
+    table_console.print(table)
+    table_lines = table_console.export_text(styles=False).splitlines()
+    assert len({cell_len(line) for line in table_lines}) == 1
+    data_rows = [line for line in table_lines if line.startswith("│")][1:]
+    col_a = [row.split("│")[1].strip() for row in data_rows]
+    col_b = [row.split("│")[2].strip() for row in data_rows]
+    assert col_a == ["中文测", "试．后续", "", "圆周率", "３．１４", ""]
+    assert col_b == ["史蒂", "夫‧喬", "布斯", "史蒂", "夫‧喬", "布斯"]
+    assert all(not cell.startswith(("．", "‧")) for cell in (*col_a, *col_b))
+
+
+def test_clreq_fullwidth_full_stop_and_middle_dot_edges_versions_and_ascii() -> None:
+    """Narrow widths, leading/consecutive marks, all 21 Unicode versions, and ASCII stay sound."""
+    assert len(VERSIONS) == 21
+    assert {"4.1.0", "17.0.0"} <= set(VERSIONS)
+
+    samples = (
+        "中文测试．后续",
+        "圆周率３．１４",
+        "第一．准备",
+        "史蒂夫‧喬布斯",
+        "．后续",
+        "‧後續",
+        "中文．．后续",
+        "中文‧‧後續",
+        "．．．",
+        "‧‧‧",
+        '中文"你好"．后续',
+        "（abcdef）‧后续",
+    )
+    for fold in (True, False):
+        for sample in samples:
+            for width in (1, 2, 3, 4):
+                breaks = divide_line(sample, width, fold=fold)
+                _assert_strictly_monotonic(breaks, len(sample))
+                parts = _slice_by_breaks(sample, breaks)
+                assert all(parts)
+                assert "".join(parts) == sample
+                if fold and width >= 2:
+                    assert all(cell_len(part.rstrip()) <= width for part in parts)
+
+        for unicode_version in VERSIONS:
+            assert _slice_by_breaks(
+                "中文测试．后续",
+                divide_line(
+                    "中文测试．后续", 8, fold=fold, unicode_version=unicode_version
+                ),
+            ) == ["中文测", "试．后续"]
+            assert _slice_by_breaks(
+                "圆周率３．１４",
+                divide_line(
+                    "圆周率３．１４", 8, fold=fold, unicode_version=unicode_version
+                ),
+            ) == ["圆周率", "３．１４"]
+            assert _slice_by_breaks(
+                "第一．准备",
+                divide_line(
+                    "第一．准备", 4, fold=fold, unicode_version=unicode_version
+                ),
+            ) == ["第", "一．", "准备"]
+            assert _slice_by_breaks(
+                "史蒂夫‧喬布斯",
+                divide_line(
+                    "史蒂夫‧喬布斯", 6, fold=fold, unicode_version=unicode_version
+                ),
+            ) == ["史蒂", "夫‧喬", "布斯"]
+            assert _slice_by_breaks(
+                '中文"你好"．后续',
+                divide_line(
+                    '中文"你好"．后续', 10, fold=fold, unicode_version=unicode_version
+                ),
+            ) == ['中文"你', '好"．后续']
+            assert _slice_by_breaks(
+                "（abcdef）‧后续",
+                divide_line(
+                    "（abcdef）‧后续", 10, fold=fold, unicode_version=unicode_version
+                ),
+            ) == ["（abcdef）", "‧后续"]
+
+    # Pure ASCII/English wrapping is untouched.
+    ascii_sample = "The quick brown fox. Jumps over, the lazy dog."
+    assert _slice_by_breaks(ascii_sample, divide_line(ascii_sample, 12, fold=True)) == [
+        "The quick ",
+        "brown fox. ",
+        "Jumps over, ",
+        "the lazy ",
+        "dog.",
+    ]
+    assert _slice_by_breaks(
+        ascii_sample, divide_line(ascii_sample, 12, fold=False)
+    ) == [
+        "The quick ",
+        "brown fox. ",
+        "Jumps over, ",
+        "the lazy ",
+        "dog.",
+    ]
+    console = _make_console(width=40)
+    assert [
+        line.plain
+        for line in Text("hello.world foo.bar").wrap(console, 8, overflow="fold")
+    ] == ["hello.wo", "rld ", "foo.bar"]
+    assert [
+        line.plain
+        for line in Text("hello.world foo.bar").wrap(console, 8, overflow="ellipsis")
+    ] == ["hello.w…", "foo.bar"]

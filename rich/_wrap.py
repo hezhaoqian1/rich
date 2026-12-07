@@ -11,7 +11,7 @@ from .cells import _DOUBLE_CELL_RE, CellSpan, cell_len, chop_cells, split_graphe
 re_word = re.compile(r"\s*\S+\s*")
 
 _NO_BREAK_BEFORE = frozenset(
-    "，。、；：！？）】》」』〕〗〉｝］”’…—～·・ー〜％.,!?;:)]}"
+    "，。．、；：！？）】》」』〕〗〉｝］”’…—～·‧・ー〜％.,!?;:)]}"
 )
 _NO_BREAK_AFTER = frozenset("（【《「『〔〖〈｛［“‘￥＄([{")
 _STRAIGHT_QUOTES = frozenset("\"'")
