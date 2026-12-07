@@ -2248,13 +2248,31 @@ class Console:
             else:
                 render_style = self.get_style(style)
                 new_line = Segment.line()
-                for renderable in renderables:
-                    for line, add_new_line in Segment.split_lines_terminator(
-                        render(renderable, render_options)
-                    ):
-                        extend(Segment.apply_style(line, render_style))
+                if render_style._link:
+                    lines = [
+                        line_pair
+                        for renderable in renderables
+                        for line_pair in Segment.split_lines_terminator(
+                            render(renderable, render_options)
+                        )
+                    ]
+                    styled = iter(
+                        Segment.apply_style(
+                            (seg for line, _ in lines for seg in line), render_style
+                        )
+                    )
+                    for line, add_new_line in lines:
+                        extend(islice(styled, len(line)))
                         if add_new_line:
                             new_segments.append(new_line)
+                else:
+                    for renderable in renderables:
+                        for line, add_new_line in Segment.split_lines_terminator(
+                            render(renderable, render_options)
+                        ):
+                            extend(Segment.apply_style(line, render_style))
+                            if add_new_line:
+                                new_segments.append(new_line)
 
             if new_line_start:
                 if (

@@ -6043,3 +6043,482 @@ def test_render_lines_unlinked_styles_exact_segment_identity(
         for fl, sl in zip(fast_lines, slow_lines):
             for fs, ss in zip(fl, sl):
                 assert (fs.style is None) == (ss.style is None)
+
+
+# ---------------------------------------------------------------------------
+# Console.print & Console.out OSC-8 _link_id unification regression tests (#47)
+# ---------------------------------------------------------------------------
+
+
+def _make_print_osc8_console(
+    width: int = 20,
+    *,
+    highlight: bool = False,
+    markup: bool = True,
+    force_terminal: bool = True,
+    color_system: Literal["auto", "standard", "256", "truecolor", "windows"] | None = (
+        "truecolor"
+    ),
+) -> tuple[Console, io.StringIO]:
+    buf = io.StringIO()
+    con = Console(
+        file=buf,
+        width=width,
+        height=25,
+        force_terminal=force_terminal,
+        legacy_windows=False,
+        color_system=color_system,
+        highlight=highlight,
+        markup=markup,
+        record=True,
+        _environ={},
+    )
+    return con, buf
+
+
+def _assert_unified_print_osc8(
+    console: Console,
+    rendered: str,
+    *,
+    expected_url: str,
+    min_newlines: int,
+    orig_id: str | None = None,
+) -> str:
+    """Assert all non-newline content segments share one fresh _link_id and newlines are unstyled."""
+    segs = list(console._record_buffer)
+    newlines = [s for s in segs if s.control is None and s.text == "\n"]
+    assert len(newlines) >= min_newlines
+    assert all(s.style is None for s in newlines)
+
+    content = [s for s in segs if s.control is None and s.text != "\n"]
+    assert content
+    assert all(s.style is not None and s.style.link == expected_url for s in content)
+    ids = {s.style._link_id for s in content if s.style is not None}
+    assert len(ids) == 1
+    uid = next(iter(ids))
+    assert uid
+    if orig_id is not None:
+        assert uid != orig_id
+
+    assert set(_OSC8_ID_RE.findall(rendered)) == {uid}
+    # Newlines must never appear inside an open OSC-8 hyperlink sequence.
+    assert "\n\x1b]8;;\x1b\\" not in rendered
+    return uid
+
+
+def test_console_print_osc8_wrapped_cjk_emoji_unifies_link_id() -> None:
+    """Wrapped CJK/emoji string in Console.print(..., style='link ...') unifies OSC-8 _link_id."""
+    con, buf = _make_print_osc8_console(width=10)
+    con.print("中文链接标题很长需要换行 👨‍👩‍👧‍👦", style="link https://example.com")
+    rendered = buf.getvalue()
+
+    _assert_unified_print_osc8(
+        con,
+        rendered,
+        expected_url="https://example.com",
+        min_newlines=3,
+    )
+    plain_lines = con.export_text(styles=False).splitlines()
+    assert len(plain_lines) >= 3
+    assert "".join(plain_lines) == "中文链接标题很长需要换行 👨‍👩‍👧‍👦"
+
+
+@pytest.mark.parametrize(
+    "crop,soft_wrap,no_wrap,overflow,text",
+    [
+        (True, None, None, None, "第一行\n第二行\n第三行"),
+        (False, None, None, None, "第一行\n第二行\n第三行"),
+        (True, True, None, None, "第一行超长内容不换行\n第二行超长内容不换行"),
+        (
+            True,
+            None,
+            True,
+            "ignore",
+            "第一行超长中文会被裁切\n第二行👨‍👩‍👧‍👦超长也会裁切",
+        ),
+    ],
+)
+def test_console_print_and_out_osc8_multiline_modes(
+    crop: bool,
+    soft_wrap: bool | None,
+    no_wrap: bool | None,
+    overflow: OverflowMethod | None,
+    text: str,
+) -> None:
+    """Explicit multi-line output unifies OSC-8 _link_id across crop/soft_wrap/no_wrap and Console.out."""
+    con, buf = _make_print_osc8_console(width=10)
+    con.print(
+        text,
+        style="link https://example.com",
+        crop=crop,
+        soft_wrap=soft_wrap,
+        no_wrap=no_wrap,
+        overflow=overflow,
+    )
+    _assert_unified_print_osc8(
+        con,
+        buf.getvalue(),
+        expected_url="https://example.com",
+        min_newlines=2,
+    )
+
+    # Console.out delegates to Console.print(..., crop=False) and must also unify _link_id.
+    out_con, out_buf = _make_print_osc8_console(width=10)
+    out_con.out("第一行\n第二行", style="link https://example.com")
+    _assert_unified_print_osc8(
+        out_con,
+        out_buf.getvalue(),
+        expected_url="https://example.com",
+        min_newlines=2,
+    )
+    assert out_con.export_text(styles=False) == "第一行\n第二行\n"
+
+
+def test_console_print_osc8_multiple_objects_and_renderables() -> None:
+    """Multiple objects and multiple ConsoleRenderables in one Console.print share one _link_id."""
+    # Multiple string objects (wrapped across lines)
+    con1, buf1 = _make_print_osc8_console(width=8)
+    con1.print("第一段", "第二段", style="link https://example.com")
+    _assert_unified_print_osc8(
+        con1,
+        buf1.getvalue(),
+        expected_url="https://example.com",
+        min_newlines=2,
+    )
+
+    # Multiple distinct ConsoleRenderable instances in one print() call
+    con2, buf2 = _make_print_osc8_console(width=12)
+    con2.print(
+        Padding("第一段", 0),
+        Segments([Segment("中间行\n")]),
+        Padding("第二段", 0),
+        style="link https://example.com",
+    )
+    _assert_unified_print_osc8(
+        con2,
+        buf2.getvalue(),
+        expected_url="https://example.com",
+        min_newlines=3,
+    )
+
+    # Empty and newline-only edge cases stay clean with unstyled newlines
+    con3, buf3 = _make_print_osc8_console(width=10)
+    con3.print(Segments([]), style="link https://example.com")
+    assert con3._record_buffer == []
+    assert buf3.getvalue() == ""
+
+    con4, buf4 = _make_print_osc8_console(width=10)
+    con4.print("\n\n", style="link https://example.com")
+    assert all(s == Segment("\n") and s.style is None for s in con4._record_buffer)
+    assert "\x1b]8;" not in buf4.getvalue()
+
+
+@pytest.mark.parametrize("sample", ["第一行\n第二行", "中文链接标题很长需要换行"])
+def test_console_print_osc8_new_line_start_keeps_leading_newline_unstyled(
+    sample: str,
+) -> None:
+    """new_line_start=True prepends an unstyled '\\n' while all content lines share one _link_id."""
+    con, buf = _make_print_osc8_console(width=10)
+    con.print(sample, style="link https://example.com", new_line_start=True)
+    rendered = buf.getvalue()
+
+    assert con._record_buffer[0] == Segment("\n")
+    assert con._record_buffer[0].style is None
+    assert rendered.startswith("\n")
+    _assert_unified_print_osc8(
+        con,
+        rendered,
+        expected_url="https://example.com",
+        min_newlines=3,
+    )
+
+
+def test_console_print_osc8_inner_links_win_including_wrapped_multiline() -> None:
+    """Inner distinct/same-URL and wrapped multi-line links win; unlinked runs unify with outer _link_id."""
+    outer = Style(color="cyan", link="https://outer.example")
+    inner_distinct = Style(color="yellow", link="https://inner.example")
+    inner_same_url = Style(underline=True, link="https://outer.example")
+
+    text = Text()
+    text.append("plain ")
+    text.append("BOLD", style=Style(bold=True, color="red"))
+    text.append("\n")
+    text.append("IN1", style=inner_distinct)
+    text.append(" ")
+    text.append("SAME", style=inner_same_url)
+    text.append("\n")
+    text.append("中文内链测试换行", style=inner_distinct)
+    text.append("\n")
+    text.append("tail")
+
+    con, _buf = _make_print_osc8_console(width=10)
+    con.print(text, style=outer)
+
+    segs = list(con._record_buffer)
+    assert all(s.style is None for s in segs if s.control is None and s.text == "\n")
+
+    outer_ids: set[str] = set()
+    inner_distinct_ids: set[str] = set()
+    inner_same_ids: set[str] = set()
+    wrapped_inner_lines = 0
+    for seg in segs:
+        if seg.control is not None or seg.text == "\n":
+            continue
+        assert seg.style is not None
+        if seg.text in {"plain ", "BOLD", " ", "tail"}:
+            assert seg.style.link == "https://outer.example"
+            outer_ids.add(seg.style._link_id)
+            if seg.text == "BOLD":
+                assert seg.style.bold is True
+                assert seg.style.color == Color.parse("red")
+        elif seg.text == "SAME":
+            assert seg.style.link == "https://outer.example"
+            inner_same_ids.add(seg.style._link_id)
+        else:
+            assert seg.style.link == "https://inner.example"
+            inner_distinct_ids.add(seg.style._link_id)
+            if seg.text != "IN1":
+                wrapped_inner_lines += 1
+
+    assert wrapped_inner_lines >= 2
+    assert len(outer_ids) == 1
+    outer_uid = next(iter(outer_ids))
+    assert outer_uid and outer_uid != outer._link_id
+    assert len(inner_same_ids) == 1
+    same_uid = next(iter(inner_same_ids))
+    assert same_uid not in {outer._link_id, outer_uid}
+    assert inner_distinct_ids and all(inner_distinct_ids)
+    assert outer_uid not in inner_distinct_ids
+    assert outer._link_id not in inner_distinct_ids
+
+    # Raw Segments inner links preserve exact _link_id verbatim across multi-line print().
+    raw_con, _ = _make_print_osc8_console(width=16)
+    raw_con.print(
+        Segments(
+            [
+                Segment("A\n"),
+                Segment("IN1\n", inner_distinct),
+                Segment("SAME\n", inner_same_url),
+                Segment("B\n", Style(bold=True)),
+            ]
+        ),
+        style=outer,
+    )
+    by_text = {
+        s.text: s.style
+        for s in raw_con._record_buffer
+        if s.control is None and s.text != "\n"
+    }
+    assert by_text["IN1"] is not None
+    assert by_text["IN1"]._link_id == inner_distinct._link_id
+    assert by_text["SAME"] is not None
+    assert by_text["SAME"]._link_id == inner_same_url._link_id
+    assert by_text["A"] is not None and by_text["B"] is not None
+    assert by_text["A"]._link_id == by_text["B"]._link_id
+    assert by_text["A"]._link_id not in {
+        outer._link_id,
+        inner_distinct._link_id,
+        inner_same_url._link_id,
+    }
+
+
+def test_console_print_osc8_reused_style_fresh_ids_no_mutation_and_empty_link() -> None:
+    """Reused linked Style yields distinct _link_id per call without mutating Style or Style._add; link='' stays unlinked."""
+    linked = Style(color="cyan", link="https://example.com")
+    bold = Style(bold=True)
+    orig_id = linked._link_id
+    cached_add_before = linked._add(bold)
+    cached_add_id_before = cached_add_before._link_id
+
+    con1, buf1 = _make_print_osc8_console(width=10)
+    con1.print("第一行\n第二行", style=linked)
+    uid1 = _assert_unified_print_osc8(
+        con1,
+        buf1.getvalue(),
+        expected_url="https://example.com",
+        min_newlines=2,
+        orig_id=orig_id,
+    )
+
+    con2, buf2 = _make_print_osc8_console(width=10)
+    con2.print("第三行\n第四行", style=linked)
+    uid2 = _assert_unified_print_osc8(
+        con2,
+        buf2.getvalue(),
+        expected_url="https://example.com",
+        min_newlines=2,
+        orig_id=orig_id,
+    )
+
+    con3, buf3 = _make_print_osc8_console(width=10)
+    con3.out("第五行\n第六行", style=linked)
+    uid3 = _assert_unified_print_osc8(
+        con3,
+        buf3.getvalue(),
+        expected_url="https://example.com",
+        min_newlines=2,
+        orig_id=orig_id,
+    )
+
+    assert len({uid1, uid2, uid3}) == 3
+    assert linked._link_id == orig_id
+    assert linked._add(bold) is cached_add_before
+    assert cached_add_before._link_id == cached_add_id_before
+
+    # Style(link="") and Style(color="red", link="") emit zero OSC-8 sequences and empty _link_id.
+    for empty_link in (Style(link=""), Style(color="red", link="")):
+        assert not empty_link._link
+        ec, eb = _make_print_osc8_console(width=10)
+        ec.print("第一行\n第二行", style=empty_link)
+        assert "\x1b]8;" not in eb.getvalue()
+        for seg in ec._record_buffer:
+            if seg.style is not None:
+                assert seg.style._link_id == ""
+
+
+@pytest.mark.parametrize("crop", [False, True])
+def test_console_print_osc8_preserves_control_segments_including_cr_newline_text(
+    crop: bool,
+) -> None:
+    """Control segments (including text=='\\n' with CARRIAGE_RETURN) stay style=None and do not break unification."""
+    cr = ((ControlType.CARRIAGE_RETURN,),)
+    linked = Style(color="magenta", link="https://ctrl.example")
+    stream = Segments(
+        [
+            Segment("第一行"),
+            Segment("\n", None, cr),
+            Segment("同段\n"),
+            Segment("\n", Style(color="red"), cr),
+            Segment("第二行\n"),
+        ]
+    )
+
+    con, buf = _make_print_osc8_console(width=20)
+    con.print(stream, style=linked, crop=crop)
+
+    ctrl_segs = [s for s in con._record_buffer if s.control is not None]
+    assert ctrl_segs == [Segment("\n", None, cr), Segment("\n", None, cr)]
+
+    _assert_unified_print_osc8(
+        con,
+        buf.getvalue(),
+        expected_url="https://ctrl.example",
+        min_newlines=2,
+        orig_id=linked._link_id,
+    )
+
+    # Non-terminal suppresses control segments while preserving text output.
+    non_term, nt_buf = _make_print_osc8_console(
+        width=20, force_terminal=False, color_system=None
+    )
+    non_term.print(stream, style=linked, crop=crop)
+    assert nt_buf.getvalue() == "第一行同段\n第二行\n"
+
+
+@pytest.mark.parametrize("inline_styles", [False, True])
+def test_console_print_osc8_export_html_unifies_line_and_keeps_newlines_outside_anchor(
+    inline_styles: bool,
+) -> None:
+    """export_html emits <a ...>line1</a>\\n<a ...>line2</a>\\n with zero '\\n' inside <a> and unified line spans."""
+    con, _ = _make_print_osc8_console(width=40)
+    con.print("line1\nline2", style="link https://example.com")
+    html = con.export_html(inline_styles=inline_styles, code_format="{code}")
+    assert html == (
+        '<a href="https://example.com">line1</a>\n'
+        '<a href="https://example.com">line2</a>\n'
+        if inline_styles
+        else '<a class="r1" href="https://example.com">line1</a>\n'
+        '<a class="r1" href="https://example.com">line2</a>\n'
+    )
+
+    # Multi-run lines and adjacent same-line renderables group into one <a> per line with zero '\n' in <a>.
+    con2, _ = _make_print_osc8_console(width=40)
+    con2.print(
+        Segments([Segment("plain "), Segment("BOLD", Style(bold=True)), Segment("\n")]),
+        Segments([Segment("A")]),
+        Segments([Segment("B", Style(italic=True)), Segment("\n")]),
+        style="link https://example.com",
+    )
+    html2 = con2.export_html(inline_styles=inline_styles, code_format="{code}")
+    anchors = re.findall(r"<a\b[^>]*>.*?</a>", html2, flags=re.DOTALL)
+    assert len(anchors) == 2
+    assert all("\n" not in a for a in anchors)
+    assert "plain " in anchors[0] and "BOLD" in anchors[0]
+    assert "A" in anchors[1] and "B" in anchors[1]
+    assert html2.count("\n") == 2
+
+
+@pytest.mark.parametrize(
+    "style_arg",
+    [
+        "bold red",
+        Style(color="red", bold=True),
+        Style(link=""),
+        Style(color="blue", link=""),
+        Style.null(),
+        None,
+    ],
+)
+@pytest.mark.parametrize("crop", [False, True])
+@pytest.mark.parametrize("new_line_start", [False, True])
+def test_console_print_unlinked_styles_exact_segment_identity(
+    style_arg: StyleType | None, crop: bool, new_line_start: bool
+) -> None:
+    """Unlinked styles (including Style(link='')) preserve exact segment structure and emit no OSC-8."""
+    con, buf = _make_print_osc8_console(width=10)
+    con.print(
+        "第一行中文超长\n第二行👨‍👩‍👧‍👦",
+        style=style_arg,
+        crop=crop,
+        new_line_start=new_line_start,
+    )
+    assert "\x1b]8;" not in buf.getvalue()
+
+    segs = list(con._record_buffer)
+    if new_line_start:
+        assert segs[0] == Segment("\n")
+        assert segs[0].style is None
+
+    expected_style = con.get_style(style_arg) if style_arg is not None else None
+    for seg in segs:
+        if seg.text == "\n":
+            assert seg.style is None
+        else:
+            if expected_style is None or not expected_style:
+                assert seg.style is None
+            else:
+                assert seg.style == expected_style
+                assert seg.style._link_id == ""
+
+    # Exact parity against direct Segment.apply_style per split line reference.
+    ref_con, _ = _make_print_osc8_console(width=10)
+    render_opts = ref_con.options
+    renderables = ref_con._collect_renderables(
+        ("第一行中文超长\n第二行👨‍👩‍👧‍👦",), " ", "\n", highlight=False
+    )
+    ref_segs: list[Segment] = []
+    if style_arg is None:
+        for r in renderables:
+            ref_segs.extend(ref_con.render(r, render_opts))
+    else:
+        rs = ref_con.get_style(style_arg)
+        for r in renderables:
+            for line, add_nl in Segment.split_lines_terminator(
+                ref_con.render(r, render_opts)
+            ):
+                ref_segs.extend(Segment.apply_style(line, rs))
+                if add_nl:
+                    ref_segs.append(Segment.line())
+    if new_line_start and len("".join(s.text for s in ref_segs).splitlines()) > 1:
+        ref_segs.insert(0, Segment.line())
+    if crop:
+        expected_segs = [
+            s
+            for line in Segment.split_and_crop_lines(ref_segs, 10, pad=False)
+            for s in line
+        ]
+    else:
+        expected_segs = ref_segs
+    assert segs == expected_segs
+    for actual, expected in zip(segs, expected_segs):
+        assert (actual.style is None) == (expected.style is None)
