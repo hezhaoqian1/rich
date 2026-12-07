@@ -1,8 +1,10 @@
 from html import escape as escape_html
+from itertools import groupby
 from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
 if TYPE_CHECKING:
     from rich.console import ConsoleRenderable
+    from rich.style import Style
 
 from . import get_console
 from .segment import Segment
@@ -58,6 +60,8 @@ class JupyterMixin:
 
 
 def _render_segments(segments: Iterable[Segment]) -> str:
+    from .console import _iter_html_segments, _segment_link_key
+
     def escape(text: str) -> str:
         """Escape html."""
         return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -65,16 +69,23 @@ def _render_segments(segments: Iterable[Segment]) -> str:
     fragments: list[str] = []
     append_fragment = fragments.append
     theme = DEFAULT_TERMINAL_THEME
-    for text, style, control in Segment.simplify(segments):
-        if control is not None:
-            continue
-        text = escape(text)
+
+    def _format_span(text: str, style: "Style | None") -> str:
+        escaped = escape(text)
         if style:
             rule = style.get_html_style(theme)
-            text = f'<span style="{rule}">{text}</span>' if rule else text
-            if style.link:
-                text = f'<a href="{escape_html(style.link)}" target="_blank">{text}</a>'
-        append_fragment(text)
+            if rule:
+                return f'<span style="{rule}">{escaped}</span>'
+        return escaped
+
+    for link_key, group in groupby(_iter_html_segments(segments), _segment_link_key):
+        if link_key is None:
+            for text, style, _ in group:
+                append_fragment(_format_span(text, style))
+            continue
+        href = escape_html(link_key[0])
+        inner = "".join(_format_span(text, style) for text, style, _ in group)
+        append_fragment(f'<a href="{href}" target="_blank">{inner}</a>')
 
     code = "".join(fragments)
     html = JUPYTER_HTML_FORMAT.format(code=code)
