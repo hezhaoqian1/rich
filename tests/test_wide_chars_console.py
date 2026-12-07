@@ -4611,3 +4611,254 @@ def test_export_html_multi_styled_link_escapes_special_href_chars(
         )
     else:
         assert f'<a href="{escaped_href}">中文<span class="r1">加粗</span></a>' in html
+
+
+def test_console_input_inherits_markup_false_with_cjk_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Console(markup=False).input keeps bracketed CJK paths literal without MarkupError."""
+    prompt = "请输入路径 [/data/中文]: "
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        highlight=False,
+        markup=False,
+        _environ={},
+    )
+    assert console.input(prompt, stream=io.StringIO("ok\n")) == "ok\n"
+    assert buf.getvalue() == prompt
+
+    buf_none = io.StringIO()
+    console_none = Console(
+        file=buf_none,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        highlight=False,
+        markup=False,
+        _environ={},
+    )
+    assert console_none.input(prompt, markup=None, stream=io.StringIO("ok\n")) == "ok\n"
+    assert buf_none.getvalue() == prompt
+
+    buf_builtin = io.StringIO()
+    console_builtin = Console(
+        file=buf_builtin,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        highlight=False,
+        markup=False,
+        _environ={},
+    )
+    monkeypatch.setattr("builtins.input", lambda: "ok")
+    assert console_builtin.input(prompt) == "ok"
+    assert buf_builtin.getvalue() == prompt
+
+
+def test_console_input_inherits_markup_and_emoji_false_including_strict_streams() -> (
+    None
+):
+    """Console.input inherits markup=False and emoji=False, avoiding GBK/ASCII crashes."""
+    cjk_prompt = "[bold]提示[/bold] :rocket: "
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=80,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        markup=False,
+        emoji=False,
+        _environ={},
+    )
+    assert console.input(cjk_prompt, stream=io.StringIO("ok\n")) == "ok\n"
+    assert buf.getvalue() == cjk_prompt
+
+    # Mixed console defaults: each flag is inherited independently
+    raw_gbk = io.BytesIO()
+    wrapper_gbk = io.TextIOWrapper(raw_gbk, encoding="cp936", errors="strict")
+    markup_only = Console(
+        file=wrapper_gbk,
+        width=80,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        markup=True,
+        emoji=False,
+        _environ={},
+    )
+    assert markup_only.input(cjk_prompt, stream=io.StringIO("ok\n")) == "ok\n"
+    wrapper_gbk.flush()
+    assert raw_gbk.getvalue().decode("cp936") == "\x1b[1m提示\x1b[0m :rocket: "
+
+    emoji_buf = io.StringIO()
+    emoji_only = Console(
+        file=emoji_buf,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        highlight=False,
+        markup=False,
+        emoji=True,
+        emoji_variant="text",
+        _environ={},
+    )
+    assert (
+        emoji_only.input("[/data/中文] :warning: ", stream=io.StringIO("ok\n"))
+        == "ok\n"
+    )
+    assert emoji_buf.getvalue() == "[/data/中文] \u26a0\ufe0e "
+
+
+@pytest.mark.parametrize(
+    ("encoding", "prompt"),
+    [
+        ("cp936", "[bold]提示[/bold] :rocket: "),
+        ("cp936", "请输入路径 [/data/中文]: "),
+        ("ascii", "[bold]prompt[/bold] :rocket: "),
+    ],
+)
+def test_console_input_strict_gbk_and_ascii_streams_no_crash(
+    encoding: str, prompt: str
+) -> None:
+    """Console(markup=False, emoji=False).input writes literal prompts on strict GBK/ASCII streams."""
+    raw = io.BytesIO()
+    wrapper = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+    strict_console = Console(
+        file=wrapper,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        highlight=False,
+        markup=False,
+        emoji=False,
+        _environ={},
+    )
+    assert strict_console.input(prompt, stream=io.StringIO("ok\n")) == "ok\n"
+    wrapper.flush()
+    assert raw.getvalue().decode(encoding) == prompt
+
+
+def test_console_input_explicit_per_call_markup_and_emoji_overrides() -> None:
+    """Explicit markup=/emoji= kwargs on Console.input override Console defaults."""
+    prompt = "[bold]提示[/bold] :rocket: "
+
+    def _make(console_markup: bool, console_emoji: bool) -> tuple[Console, io.StringIO]:
+        buf = io.StringIO()
+        return (
+            Console(
+                file=buf,
+                width=80,
+                force_terminal=True,
+                legacy_windows=False,
+                color_system="truecolor",
+                highlight=False,
+                markup=console_markup,
+                emoji=console_emoji,
+                _environ={},
+            ),
+            buf,
+        )
+
+    con, buf = _make(False, False)
+    assert (
+        con.input(prompt, markup=True, emoji=True, stream=io.StringIO("ok\n")) == "ok\n"
+    )
+    assert buf.getvalue() == "\x1b[1m提示\x1b[0m 🚀 "
+
+    # Overriding only one kwarg still inherits the other from Console
+    con, buf = _make(False, False)
+    assert con.input(prompt, markup=True, stream=io.StringIO("ok\n")) == "ok\n"
+    assert buf.getvalue() == "\x1b[1m提示\x1b[0m :rocket: "
+
+    con, buf = _make(False, False)
+    assert (
+        con.input("[/data/中文] :rocket: ", emoji=True, stream=io.StringIO("ok\n"))
+        == "ok\n"
+    )
+    assert buf.getvalue() == "[/data/中文] 🚀 "
+
+    con, buf = _make(True, True)
+    assert (
+        con.input(prompt, markup=False, emoji=False, stream=io.StringIO("ok\n"))
+        == "ok\n"
+    )
+    assert buf.getvalue() == prompt
+
+    con, buf = _make(True, True)
+    assert (
+        con.input(
+            "请输入路径 [/data/中文]: ",
+            markup=False,
+            emoji=False,
+            stream=io.StringIO("ok\n"),
+        )
+        == "ok\n"
+    )
+    assert buf.getvalue() == "请输入路径 [/data/中文]: "
+
+
+def test_console_input_default_console_parses_markup_emoji_and_variant() -> None:
+    """Default Console() continues parsing markup, emoji, and emoji_variant in input()."""
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=80,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        _environ={},
+    )
+    assert (
+        console.input("[bold]提示[/bold] :rocket: ", stream=io.StringIO("ok\n"))
+        == "ok\n"
+    )
+    assert buf.getvalue() == "\x1b[1m提示\x1b[0m 🚀 "
+
+    variant_buf = io.StringIO()
+    variant_console = Console(
+        file=variant_buf,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        highlight=False,
+        emoji_variant="text",
+        _environ={},
+    )
+    assert variant_console.input(":warning: ", stream=io.StringIO("ok\n")) == "ok\n"
+    assert variant_buf.getvalue() == "\u26a0\ufe0e "
+
+
+@pytest.mark.parametrize(
+    ("markup", "emoji"),
+    [(False, False), (True, True), (False, True), (True, False)],
+)
+def test_console_input_text_prompt_untouched_regardless_of_markup_and_emoji(
+    markup: bool, emoji: bool
+) -> None:
+    """Text prompts are rendered verbatim without re-parsing markup or emoji."""
+    raw_prompt = "[bold]提示[/bold] [/data/中文] :rocket: "
+    prompt = Text(raw_prompt, style="italic")
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=80,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        markup=markup,
+        emoji=emoji,
+        _environ={},
+    )
+    assert console.input(prompt, stream=io.StringIO("ok\n")) == "ok\n"
+    assert buf.getvalue() == f"\x1b[3m{raw_prompt}\x1b[0m"
+    assert prompt.plain == raw_prompt
+    assert prompt.spans == []

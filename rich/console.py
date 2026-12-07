@@ -2669,8 +2669,8 @@ class Console:
         self,
         prompt: TextType = "",
         *,
-        markup: bool = True,
-        emoji: bool = True,
+        markup: bool | None = None,
+        emoji: bool | None = None,
         password: bool = False,
         stream: TextIO | None = None,
     ) -> str:
@@ -2680,8 +2680,8 @@ class Console:
 
         Args:
             prompt (str | Text): Text to render in the prompt.
-            markup (bool, optional): Enable console markup (requires a str prompt). Defaults to True.
-            emoji (bool, optional): Enable emoji (requires a str prompt). Defaults to True.
+            markup (bool | None, optional): Enable console markup (requires a str prompt), or ``None`` to use console default. Defaults to None.
+            emoji (bool | None, optional): Enable emoji (requires a str prompt), or ``None`` to use console default. Defaults to None.
             password: (bool, optional): Hide typed text. Defaults to False.
             stream: (TextIO, optional): Optional file to read input from (rather than stdin). Defaults to None.
 
