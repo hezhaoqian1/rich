@@ -520,6 +520,9 @@ def open(
     return _ReadContext(progress, reader)  # type: ignore[return-value, type-var]
 
 
+_TextRenderMode = tuple[bool, bool, EmojiVariant | None, bool]
+
+
 class ProgressColumn(ABC):
     """Base class for a widget to use in progress display."""
 
@@ -528,6 +531,7 @@ class ProgressColumn(ABC):
     def __init__(self, table_column: Column | None = None) -> None:
         self._table_column = table_column
         self._renderable_cache: dict[TaskID, tuple[float, RenderableType]] = {}
+        self._render_mode_cache: dict[TaskID, _TextRenderMode] = {}
         self._update_time: float | None = None
 
     def get_table_column(self) -> Column:
@@ -549,6 +553,21 @@ class ProgressColumn(ABC):
 
         renderable = render(task)
         self._renderable_cache[task.id] = (current_time, renderable)
+        return renderable
+
+    def _call_with_mode(
+        self,
+        task: "Task",
+        render: Callable[["Task"], RenderableType],
+        mode: _TextRenderMode,
+    ) -> RenderableType:
+        if not self._renderable_cache and self._render_mode_cache:
+            self._render_mode_cache.clear()
+        if self._render_mode_cache.get(task.id) != mode:
+            self._renderable_cache.pop(task.id, None)
+            self._render_mode_cache.pop(task.id, None)
+        renderable = ProgressColumn._call_with_render(self, task, render)
+        self._render_mode_cache[task.id] = mode
         return renderable
 
     def __call__(self, task: "Task") -> RenderableType:
@@ -587,12 +606,13 @@ class RenderableColumn(ProgressColumn):
 _COMPACT_SPINNER_MAX_WIDTH = 4
 _SpinnerFramesCacheKey = str | list[str] | tuple[str, ...]
 _SpinnerTextCacheKey = tuple[str, int | None]
+_SpinnerFinishedCacheKey = tuple[bool, str, int | None]
 _SpinnerCompactCache = tuple[
     tuple[
         str,
-        bool,
+        _TextRenderMode,
         _SpinnerTextCacheKey | None,
-        _SpinnerTextCacheKey,
+        _SpinnerFinishedCacheKey,
         _SpinnerFramesCacheKey,
     ],
     bool,
@@ -854,7 +874,7 @@ class SpinnerColumn(ProgressColumn):
     """
 
     _compact_wide_cache: _SpinnerCompactCache | None = None
-    _ascii_mode_cache: dict[TaskID, bool] | None = None
+    _finished_markup: str | None = None
 
     def __init__(
         self,
@@ -865,14 +885,45 @@ class SpinnerColumn(ProgressColumn):
         table_column: Column | None = None,
     ):
         self.spinner = Spinner(spinner_name, style=style, speed=speed)
-        self.finished_text = (
-            Text.from_markup(finished_text)
-            if isinstance(finished_text, str)
-            else finished_text
-        )
+        if isinstance(finished_text, str):
+            self._finished_markup = finished_text
+            self._finished_text: TextType = ""
+        else:
+            self._finished_markup = None
+            self._finished_text = finished_text
         self._compact_wide_cache = None
-        self._ascii_mode_cache = {}
         super().__init__(table_column=table_column)
+
+    @property
+    def finished_text(self) -> TextType:
+        if self._finished_markup is not None:
+            self._finished_text = Text.from_markup(self._finished_markup)
+            self._finished_markup = None
+        return self._finished_text
+
+    @finished_text.setter
+    def finished_text(self, value: TextType) -> None:
+        self._finished_text = value
+        self._finished_markup = None
+
+    def _resolve_finished_text(self, console: Console | None = None) -> TextType:
+        if self._finished_markup is not None:
+            if console is not None:
+                return console.render_str(self._finished_markup, highlight=False)
+            return Text.from_markup(self._finished_markup)
+        return self._finished_text
+
+    def _get_render_mode(self, console: Console | None = None) -> _TextRenderMode:
+        if console is None:
+            return (True, True, None, False)
+        emoji_enabled = bool(console._emoji)
+        emoji_variant = console._emoji_variant if emoji_enabled else None
+        return (
+            bool(console._markup),
+            emoji_enabled,
+            emoji_variant,
+            _is_ascii_only(console),
+        )
 
     def _get_ascii_frames(self) -> Sequence[str] | None:
         """Return effective ASCII-safe frames when using the default Spinner.render."""
@@ -889,12 +940,18 @@ class SpinnerColumn(ProgressColumn):
                 return spinner._get_frames(True)
         return None
 
-    def _should_use_compact_no_wrap(self, *, ascii_only: bool = False) -> bool:
+    def _should_use_compact_no_wrap(self, console: Console | None = None) -> bool:
         """Return cached decision on whether default Column should use no_wrap=True."""
-        finished_text: RenderableType = self.finished_text
-        finished_key = _extract_plain_and_tab_size(finished_text)
-        if finished_key is None:
-            return False
+        raw_finished = self._finished_markup
+        finished_text: RenderableType | None = None
+        if raw_finished is not None:
+            finished_key: _SpinnerFinishedCacheKey = (True, raw_finished, None)
+        else:
+            finished_text = self._finished_text
+            finished_info = _extract_plain_and_tab_size(finished_text)
+            if finished_info is None:
+                return False
+            finished_key = (False, finished_info[0], finished_info[1])
 
         spinner_text = self.spinner.text
         text_key: _SpinnerTextCacheKey | None = None
@@ -903,7 +960,8 @@ class SpinnerColumn(ProgressColumn):
             if text_key is None:
                 return False
 
-        ascii_frames = self._get_ascii_frames() if ascii_only else None
+        mode = self._get_render_mode(console)
+        ascii_frames = self._get_ascii_frames() if mode[3] else None
         frames: Sequence[RenderableType] = (
             self.spinner.frames if ascii_frames is None else ascii_frames
         )
@@ -914,12 +972,15 @@ class SpinnerColumn(ProgressColumn):
             cached_key, cached_result = cached
             if cached_key == (
                 unicode_version,
-                ascii_only,
+                mode,
                 text_key,
                 finished_key,
                 frames,
             ):
                 return cached_result
+
+        if finished_text is None:
+            finished_text = self._resolve_finished_text(console)
 
         result = _compute_compact_wide(
             frames, spinner_text, finished_text, unicode_version
@@ -935,7 +996,7 @@ class SpinnerColumn(ProgressColumn):
 
         self._compact_wide_cache = (
             (
-                (unicode_version, ascii_only, text_key, finished_key, frames_snapshot),
+                (unicode_version, mode, text_key, finished_key, frames_snapshot),
                 result,
             )
             if frames_snapshot is not None
@@ -964,41 +1025,29 @@ class SpinnerColumn(ProgressColumn):
         """
         self.spinner = Spinner(spinner_name, style=spinner_style, speed=speed)
 
-    def _call_with_ascii_mode(
-        self,
-        task: "Task",
-        render: Callable[["Task"], RenderableType],
-        ascii_only: bool,
-    ) -> RenderableType:
-        mode_cache = self._ascii_mode_cache
-        if mode_cache is None:
-            mode_cache = {}
-            self._ascii_mode_cache = mode_cache
-        if not self._renderable_cache and mode_cache:
-            mode_cache.clear()
-        if mode_cache.get(task.id) != ascii_only:
-            self._renderable_cache.pop(task.id, None)
-            mode_cache.pop(task.id, None)
-        renderable = super()._call_with_render(task, render)
-        mode_cache[task.id] = ascii_only
-        return renderable
-
     def _call_with_render(
         self, task: "Task", render: Callable[["Task"], RenderableType]
     ) -> RenderableType:
-        return self._call_with_ascii_mode(task, render, False)
+        return self._call_with_mode(task, render, self._get_render_mode(None))
 
     def _call_with_console(self, task: "Task", console: Console) -> RenderableType:
-        ascii_only = _is_ascii_only(console)
-        return self._call_with_ascii_mode(
+        mode = self._get_render_mode(console)
+        return self._call_with_mode(
             task,
-            lambda current_task: self._render_with_ascii(current_task, ascii_only),
-            ascii_only,
+            lambda current_task: self._render_with_console(
+                current_task, console, mode[3]
+            ),
+            mode,
         )
 
-    def _render_with_ascii(self, task: "Task", ascii_only: bool) -> RenderableType:
+    def _render_with_console(
+        self,
+        task: "Task",
+        console: Console | None = None,
+        ascii_only: bool = False,
+    ) -> RenderableType:
         if task.finished:
-            return self.finished_text
+            return self._resolve_finished_text(console)
         if ascii_only:
             frames = self._get_ascii_frames()
             if frames is not None and frames is not self.spinner.frames:
@@ -1006,10 +1055,7 @@ class SpinnerColumn(ProgressColumn):
         return self.spinner.render(task.get_time())
 
     def render(self, task: "Task") -> RenderableType:
-        return self._render_with_ascii(task, False)
-
-
-_TextRenderMode = tuple[bool, bool, EmojiVariant | None, bool]
+        return self._render_with_console(task)
 
 
 class TextColumn(ProgressColumn):
@@ -1031,7 +1077,6 @@ class TextColumn(ProgressColumn):
         self.style = style
         self._markup = markup
         self.highlighter = highlighter
-        self._render_mode_cache: dict[TaskID, _TextRenderMode] = {}
         super().__init__(table_column=table_column or Column(no_wrap=True))
 
     @property
@@ -1051,21 +1096,6 @@ class TextColumn(ProgressColumn):
         emoji_enabled = bool(console._emoji)
         emoji_variant = console._emoji_variant if emoji_enabled else None
         return (markup_enabled, emoji_enabled, emoji_variant, False)
-
-    def _call_with_mode(
-        self,
-        task: "Task",
-        render: Callable[["Task"], RenderableType],
-        mode: _TextRenderMode,
-    ) -> RenderableType:
-        if not self._renderable_cache and self._render_mode_cache:
-            self._render_mode_cache.clear()
-        if self._render_mode_cache.get(task.id) != mode:
-            self._renderable_cache.pop(task.id, None)
-            self._render_mode_cache.pop(task.id, None)
-        renderable = super()._call_with_render(task, render)
-        self._render_mode_cache[task.id] = mode
-        return renderable
 
     def _call_with_render(
         self, task: "Task", render: Callable[["Task"], RenderableType]
@@ -1590,6 +1620,8 @@ class Progress(JupyterMixin):
         expand (bool, optional): Expand tasks table to fit width. Defaults to False.
     """
 
+    _init_console: Console | None = None
+
     def __init__(
         self,
         *columns: str | ProgressColumn,
@@ -1613,15 +1645,20 @@ class Progress(JupyterMixin):
         self.expand = expand
         self._tasks: dict[TaskID, Task] = {}
         self._task_index: TaskID = TaskID(0)
-        self.live = Live(
-            console=console or get_console(),
-            auto_refresh=auto_refresh,
-            refresh_per_second=refresh_per_second,
-            transient=transient,
-            redirect_stdout=redirect_stdout,
-            redirect_stderr=redirect_stderr,
-            get_renderable=self.get_renderable,
-        )
+        live_console = console or get_console()
+        self._init_console = live_console
+        try:
+            self.live = Live(
+                console=live_console,
+                auto_refresh=auto_refresh,
+                refresh_per_second=refresh_per_second,
+                transient=transient,
+                redirect_stdout=redirect_stdout,
+                redirect_stderr=redirect_stderr,
+                get_renderable=self.get_renderable,
+            )
+        finally:
+            self._init_console = None
         self.get_time = get_time or self.console.get_time
         self.print = self.console.print
         self.log = self.console.log
@@ -2105,7 +2142,7 @@ class Progress(JupyterMixin):
         """
         table_columns: list[Column] = []
         soft_no_wrap_columns: list[int] = []
-        ascii_only = hasattr(self, "live") and _is_ascii_only(self.console)
+        table_console = self.console if hasattr(self, "live") else self._init_console
         for index, _column in enumerate(self.columns):
             if isinstance(_column, str):
                 table_columns.append(Column(no_wrap=True))
@@ -2115,11 +2152,12 @@ class Progress(JupyterMixin):
                 and type(_column).get_table_column is SpinnerColumn.get_table_column
             ):
                 compact = _column._should_use_compact_no_wrap(
-                    ascii_only=(
-                        ascii_only
-                        and type(_column).__call__ is ProgressColumn.__call__
+                    table_console
+                    if (
+                        type(_column).__call__ is ProgressColumn.__call__
                         and type(_column).render is SpinnerColumn.render
                     )
+                    else None
                 )
                 table_columns.append(Column(no_wrap=compact))
                 if compact:

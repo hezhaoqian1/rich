@@ -4510,9 +4510,13 @@ def test_spinner_column_max_refresh_cache_isolation_and_hygiene() -> None:
     assert gbk_lines[:4] == ["-", "-", "-", "-"]
     assert gbk_lines[4] == "/"
 
-    assert col._ascii_mode_cache is not None
-    assert set(col._ascii_mode_cache.keys()) == set(col._renderable_cache.keys())
-    assert all(type(val) is bool for val in col._ascii_mode_cache.values())
+    assert set(col._render_mode_cache.keys()) == set(col._renderable_cache.keys())
+    assert col._render_mode_cache[TaskID(0)] == (True, True, None, True)
+    assert all(
+        not isinstance(item, Console)
+        for mode_tuple in col._render_mode_cache.values()
+        for item in mode_tuple
+    )
 
     # Exception during mode switch leaves neither cache holding a stale entry.
     c_utf8.print(p_utf8.make_tasks_table([task]))
@@ -4521,16 +4525,16 @@ def test_spinner_column_max_refresh_cache_isolation_and_hygiene() -> None:
     with pytest.raises(ZeroDivisionError):
         p_gbk.make_tasks_table([task])
     assert TaskID(0) not in col._renderable_cache
-    assert TaskID(0) not in col._ascii_mode_cache
+    assert TaskID(0) not in col._render_mode_cache
 
-    # Clearing _renderable_cache clears _ascii_mode_cache on next render.
+    # Clearing _renderable_cache clears _render_mode_cache on next render.
     col.spinner.frames = saved_frames
     task_other = Task(TaskID(1), "任务二", total=100, completed=0, _get_time=clock)
     p_gbk.make_tasks_table([task_other])
-    assert set(col._ascii_mode_cache.keys()) == {TaskID(1)}
+    assert set(col._render_mode_cache.keys()) == {TaskID(1)}
     col._renderable_cache.clear()
     p_utf8.make_tasks_table([task])
-    assert set(col._ascii_mode_cache.keys()) == {TaskID(0)}
+    assert set(col._render_mode_cache.keys()) == {TaskID(0)}
     assert set(col._renderable_cache.keys()) == {TaskID(0)}
 
 
@@ -4657,3 +4661,546 @@ def test_spinner_column_subclasses_and_no_options_lookup() -> None:
         rendered = col_direct._call_with_console(task, no_opt_console)
         assert isinstance(rendered, Text) and rendered.plain == expected
         assert no_opt_console.options_calls == 0
+
+
+def test_spinner_column_deferred_finished_text_markup_and_emoji_modes() -> None:
+    """SpinnerColumn defers finished_text markup parsing and honors Console markup, emoji, and emoji_variant."""
+    from rich.errors import MarkupError
+    from rich.progress import Task, TaskID
+
+    def make_utf8_console(
+        *,
+        markup: bool = True,
+        emoji: bool = True,
+        emoji_variant: Literal["emoji", "text"] | None = None,
+        color: bool = False,
+        width: int = 80,
+    ) -> tuple[io.StringIO, Console]:
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=width,
+            force_terminal=color,
+            color_system="truecolor" if color else None,
+            legacy_windows=False,
+            markup=markup,
+            emoji=emoji,
+            emoji_variant=emoji_variant,
+            _environ={},
+        )
+        return buf, console
+
+    # 1. Invalid closing markup "[/完成]" does not raise in __init__, make_tasks_table, or render when markup=False.
+    bad_col = SpinnerColumn("dots", finished_text="[/完成]")
+    buf_plain, c_plain = make_utf8_console(markup=False)
+    p_plain = Progress(
+        bad_col,
+        TextColumn("{task.description}"),
+        console=c_plain,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    tid = p_plain.add_task("中文任务", total=100, completed=50)
+    c_plain.print(p_plain.make_tasks_table(p_plain.tasks))
+    p_plain.update(tid, completed=100)
+    c_plain.print(p_plain.make_tasks_table(p_plain.tasks))
+    assert buf_plain.getvalue().splitlines() == ["⠋ 中文任务", "[/完成] 中文任务"]
+
+    # Standalone / markup=True still raises MarkupError without corrupting deferred markup.
+    _, c_rich = make_utf8_console(markup=True)
+    finished_task = Task(
+        TaskID(0),
+        "中文任务",
+        total=100,
+        completed=100,
+        finished_time=0.0,
+        _get_time=lambda: 0.0,
+    )
+    with pytest.raises(MarkupError):
+        Progress(bad_col, console=c_rich, get_time=lambda: 0.0, auto_refresh=False)
+    with pytest.raises(MarkupError):
+        bad_col.get_table_column()
+    with pytest.raises(MarkupError):
+        bad_col.render(finished_task)
+    with pytest.raises(MarkupError):
+        bad_col(finished_task)
+    # Still works under markup=False after failed markup=True / standalone attempts.
+    buf_plain_again, c_plain_again = make_utf8_console(markup=False)
+    p_plain_again = Progress(
+        bad_col, console=c_plain_again, get_time=lambda: 0.0, auto_refresh=False
+    )
+    c_plain_again.print(p_plain_again.make_tasks_table([finished_task]))
+    assert buf_plain_again.getvalue() == "[/完成]\n"
+
+    # 2. Unknown style tags "[ok]" and "[ok] 完成" do not collapse or raise MissingStyle under markup=False.
+    for literal_badge in ("[ok]", "[ok] 完成"):
+        buf_lit, c_lit = make_utf8_console(markup=False)
+        p_lit = Progress(
+            SpinnerColumn("dots", finished_text=literal_badge),
+            TextColumn("{task.description}"),
+            console=c_lit,
+            get_time=lambda: 0.0,
+            auto_refresh=False,
+        )
+        t_lit = p_lit.add_task("同步", total=100)
+        p_lit.update(t_lit, completed=100)
+        c_lit.print(p_lit.get_renderable())
+        assert buf_lit.getvalue() == f"{literal_badge} 同步\n"
+
+    # Styled markup renders ANSI under markup=True and literal text under markup=False.
+    styled_col = SpinnerColumn("dots", finished_text="[green]完成[/green]")
+    buf_ansi, c_ansi = make_utf8_console(markup=True, color=True)
+    p_ansi = Progress(
+        styled_col, console=c_ansi, get_time=lambda: 0.0, auto_refresh=False
+    )
+    c_ansi.print(p_ansi.make_tasks_table([finished_task]))
+    assert buf_ansi.getvalue() == "\x1b[32m完成\x1b[0m\n"
+
+    buf_no_mk, c_no_mk = make_utf8_console(markup=False, color=True)
+    p_no_mk = Progress(
+        styled_col, console=c_no_mk, get_time=lambda: 0.0, auto_refresh=False
+    )
+    c_no_mk.print(p_no_mk.make_tasks_table([finished_task]))
+    assert buf_no_mk.getvalue() == "[green]完成[/green]\n"
+
+    # 3. markup=False with emoji=True expands emoji while keeping invalid markup literal.
+    buf_mix, c_mix = make_utf8_console(markup=False, emoji=True)
+    p_mix = Progress(
+        SpinnerColumn("dots", finished_text="[/完成] :rocket:"),
+        console=c_mix,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    c_mix.print(p_mix.make_tasks_table([finished_task]))
+    assert buf_mix.getvalue() == "[/完成] 🚀\n"
+
+    # 4. emoji_variant="text" vs "emoji" on ":warning:" (both markup=True and markup=False).
+    warn_col = SpinnerColumn("dots", finished_text=":warning:")
+    variants: tuple[tuple[Literal["text", "emoji"], str], ...] = (
+        ("text", "\u26a0\ufe0e"),
+        ("emoji", "\u26a0\ufe0f"),
+    )
+    for markup_flag in (True, False):
+        for variant, expected_char in variants:
+            buf_v, c_v = make_utf8_console(
+                markup=markup_flag, emoji=True, emoji_variant=variant
+            )
+            p_v = Progress(
+                warn_col, console=c_v, get_time=lambda: 0.0, auto_refresh=False
+            )
+            c_v.print(p_v.make_tasks_table([finished_task]))
+            assert buf_v.getvalue() == f"{expected_char}\n"
+
+
+@pytest.mark.parametrize("encoding", ["gbk", "cp936", "ascii"])
+@pytest.mark.parametrize(
+    "finished_text,markup,expected",
+    [
+        (":rocket:", False, ":rocket:"),
+        (":rocket:", True, ":rocket:"),
+        ("[green]:rocket:[/green]", True, ":rocket:"),
+        ("[/done] :rocket:", False, "[/done] :rocket:"),
+    ],
+)
+def test_spinner_column_emoji_false_on_strict_non_utf8_encodings(
+    encoding: str,
+    finished_text: str,
+    markup: bool,
+    expected: str,
+) -> None:
+    """SpinnerColumn(finished_text=':rocket:') encodes cleanly under emoji=False on strict gbk/cp936/ascii."""
+    raw = io.BytesIO()
+    wrapper = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+    console = Console(
+        file=wrapper,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        markup=markup,
+        emoji=False,
+        _environ={},
+    )
+    progress = Progress(
+        SpinnerColumn("dots", finished_text=finished_text),
+        TextColumn("{task.description}"),
+        console=console,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    tid = progress.add_task("task", total=100)
+    progress.update(tid, completed=100)
+    console.print(progress.get_renderable())
+    wrapper.flush()
+    assert raw.getvalue().decode(encoding).rstrip("\r\n") == f"{expected} task"
+
+
+def test_spinner_column_compact_no_wrap_honors_console_markup_emoji_and_variant() -> (
+    None
+):
+    """make_tasks_table computes compact no_wrap using Console markup/emoji/emoji_variant without options lookup."""
+    from rich.progress import Task, TaskID
+
+    class _NoOptionsConsole(Console):
+        def __init__(
+            self,
+            *,
+            markup: bool = True,
+            emoji: bool = True,
+            emoji_variant: Literal["emoji", "text"] | None = None,
+            width: int = 60,
+        ) -> None:
+            self.options_calls = 0
+            super().__init__(
+                file=io.StringIO(),
+                width=width,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                markup=markup,
+                emoji=emoji,
+                emoji_variant=emoji_variant,
+                _environ={},
+            )
+
+        @property
+        def options(self) -> ConsoleOptions:
+            self.options_calls += 1
+            raise AssertionError("console.options must not be accessed per task")
+
+    c_rich = _NoOptionsConsole(markup=True, emoji=True)
+    c_plain = _NoOptionsConsole(markup=False, emoji=True)
+    c_no_emoji = _NoOptionsConsole(markup=True, emoji=False)
+    c_var_text = _NoOptionsConsole(markup=True, emoji=True, emoji_variant="text")
+    c_var_emoji = _NoOptionsConsole(markup=True, emoji=True, emoji_variant="emoji")
+
+    # "[green]完成[/green]" is 4 cells under markup=True (no_wrap=True) vs 19 cells under markup=False (no_wrap=False).
+    col = SpinnerColumn("dots", finished_text="[green]完成[/green]")
+    p_rich = Progress(col, console=c_rich, get_time=lambda: 0.0, auto_refresh=False)
+    p_plain = Progress(col, console=c_plain, get_time=lambda: 0.0, auto_refresh=False)
+
+    assert col.get_table_column().no_wrap is True
+    t_plain_1 = p_plain.make_tasks_table([])
+    assert type(t_plain_1) is Table
+    assert t_plain_1.columns[0].no_wrap is False
+
+    t_rich_1 = p_rich.make_tasks_table([])
+    assert isinstance(t_rich_1, _ProgressTable)
+    assert t_rich_1.columns[0].no_wrap is True
+
+    t_plain_2 = p_plain.make_tasks_table([])
+    assert type(t_plain_2) is Table
+    assert t_plain_2.columns[0].no_wrap is False
+    assert col.get_table_column().no_wrap is True
+
+    # Under narrow width with markup=False, literal 19-cell badge must not force no_wrap and crush sibling text.
+    buf_narrow = io.StringIO()
+    c_narrow = Console(
+        file=buf_narrow,
+        width=26,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+    )
+    p_narrow = Progress(
+        col,
+        TextColumn("{task.description}"),
+        console=c_narrow,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    tid = p_narrow.add_task("TaskName", total=100)
+    p_narrow.update(tid, completed=100)
+    c_narrow.print(p_narrow.get_renderable())
+    assert "TaskName" in buf_narrow.getvalue()
+
+    # Invalid closing markup tags use literal width under markup=False without raising MarkupError.
+    assert (
+        Progress(
+            SpinnerColumn("earth", finished_text="[/a]"),
+            console=c_plain,
+            get_time=lambda: 0.0,
+            auto_refresh=False,
+        )
+        .make_tasks_table([])
+        .columns[0]
+        .no_wrap
+        is True
+    )
+    assert (
+        Progress(
+            SpinnerColumn("earth", finished_text="[/完成]"),
+            console=c_plain,
+            get_time=lambda: 0.0,
+            auto_refresh=False,
+        )
+        .make_tasks_table([])
+        .columns[0]
+        .no_wrap
+        is False
+    )
+
+    # ":white_check_mark:" is 18 cells under emoji=False (no_wrap=False) vs 2 cells under emoji=True (no_wrap=True).
+    check_col = SpinnerColumn("dots", finished_text=":white_check_mark:")
+    assert (
+        Progress(
+            check_col, console=c_no_emoji, get_time=lambda: 0.0, auto_refresh=False
+        )
+        .make_tasks_table([])
+        .columns[0]
+        .no_wrap
+        is False
+    )
+    assert (
+        Progress(check_col, console=c_rich, get_time=lambda: 0.0, auto_refresh=False)
+        .make_tasks_table([])
+        .columns[0]
+        .no_wrap
+        is True
+    )
+
+    # ":warning:" is 1 cell with emoji_variant="text" (no_wrap=False) vs 2 cells with emoji_variant="emoji" (no_wrap=True).
+    warn_col = SpinnerColumn("dots", finished_text=":warning:")
+    p_vt = Progress(
+        warn_col, console=c_var_text, get_time=lambda: 0.0, auto_refresh=False
+    )
+    p_ve = Progress(
+        warn_col, console=c_var_emoji, get_time=lambda: 0.0, auto_refresh=False
+    )
+    assert p_vt.make_tasks_table([]).columns[0].no_wrap is False
+    assert p_ve.make_tasks_table([]).columns[0].no_wrap is True
+    assert p_vt.make_tasks_table([]).columns[0].no_wrap is False
+
+    # Single-slot compact cache contains primitive mode tuple and zero Console references.
+    assert warn_col._compact_wide_cache is not None
+    cached_key, cached_result = warn_col._compact_wide_cache
+    assert cached_result is False
+    assert cached_key[1] == (True, True, "text", False)
+    assert all(not isinstance(item, Console) for item in cached_key)
+
+    # Zero console.options lookups across all make_tasks_table and _call_with_console calls.
+    fin_task = Task(
+        TaskID(9), "t", total=0, completed=0, finished_time=0.0, _get_time=lambda: 0.0
+    )
+    for c in (c_rich, c_plain, c_no_emoji, c_var_text, c_var_emoji):
+        warn_col._call_with_console(fin_task, c)
+        assert c.options_calls == 0
+
+    # Progress instance without .live falls back safely to console=None in make_tasks_table.
+    bare_progress = object.__new__(Progress)
+    bare_progress.columns = (SpinnerColumn("dots", finished_text="[green]✅[/green]"),)
+    bare_progress.expand = False
+    assert bare_progress.make_tasks_table([]).columns[0].no_wrap is True
+
+
+def test_spinner_column_finished_text_shared_max_refresh_property_setter_and_hygiene() -> (
+    None
+):
+    """Shared SpinnerColumn isolates finished_text modes under max_refresh, resolves property lazily, supports raw setter, and keeps cache clean on MarkupError."""
+    from rich.errors import MarkupError
+    from rich.progress import Task, TaskID
+
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    def make_console(
+        *,
+        markup: bool = True,
+        emoji: bool = True,
+        emoji_variant: Literal["emoji", "text"] | None = None,
+    ) -> Console:
+        return Console(
+            file=io.StringIO(),
+            width=80,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            markup=markup,
+            emoji=emoji,
+            emoji_variant=emoji_variant,
+            _environ={},
+        )
+
+    # 1. Shared column across modes with max_refresh=60.0 and zero-total finished task (not task.completed is True!).
+    shared = SpinnerColumn("dots", finished_text="[bold]:warning:[/bold] 完成")
+    shared.max_refresh = 60.0
+    zero_done = Task(
+        TaskID(0), "空任务", total=0, completed=0, finished_time=0.0, _get_time=clock
+    )
+    c_raw = make_console(markup=False, emoji=False)
+    c_mk_only = make_console(markup=True, emoji=False)
+    c_em_text = make_console(markup=False, emoji=True, emoji_variant="text")
+    c_both_emoji = make_console(markup=True, emoji=True, emoji_variant="emoji")
+    c_both_text = make_console(markup=True, emoji=True, emoji_variant="text")
+    gbk_raw = io.BytesIO()
+    gbk_wrap = io.TextIOWrapper(gbk_raw, encoding="gbk", errors="strict")
+    c_gbk = Console(
+        file=gbk_wrap,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        markup=True,
+        emoji=False,
+        _environ={},
+    )
+
+    r_raw_1 = shared._call_with_console(zero_done, c_raw)
+    now = 1.0
+    r_raw_2 = shared._call_with_console(zero_done, c_raw)
+    assert r_raw_1 is r_raw_2  # Same mode within max_refresh -> cache hit
+    assert isinstance(r_raw_1, Text) and r_raw_1.plain == "[bold]:warning:[/bold] 完成"
+
+    r_mk = shared._call_with_console(zero_done, c_mk_only)
+    assert isinstance(r_mk, Text) and r_mk.plain == ":warning: 完成"
+    assert any(span.style == "bold" for span in r_mk.spans)
+
+    r_em_text = shared._call_with_console(zero_done, c_em_text)
+    assert (
+        isinstance(r_em_text, Text)
+        and r_em_text.plain == "[bold]\u26a0\ufe0e[/bold] 完成"
+    )
+    assert not r_em_text.spans
+
+    r_both_emoji = shared._call_with_console(zero_done, c_both_emoji)
+    assert isinstance(r_both_emoji, Text) and r_both_emoji.plain == "\u26a0\ufe0f 完成"
+    assert any(span.style == "bold" for span in r_both_emoji.spans)
+
+    r_both_text = shared._call_with_console(zero_done, c_both_text)
+    assert isinstance(r_both_text, Text) and r_both_text.plain == "\u26a0\ufe0e 完成"
+
+    r_gbk = shared._call_with_console(zero_done, c_gbk)
+    assert isinstance(r_gbk, Text) and r_gbk.plain == ":warning: 完成"
+    assert shared._render_mode_cache[TaskID(0)] == (True, False, None, True)
+
+    r_standalone = shared(zero_done)
+    assert isinstance(r_standalone, Text) and r_standalone.plain == "\u26a0 完成"
+    assert any(span.style == "bold" for span in r_standalone.spans)
+    assert shared._render_mode_cache[TaskID(0)] == (True, True, None, False)
+
+    # Returning to markup=False, emoji=False still works (standalone did not mutate _finished_markup).
+    r_raw_3 = shared._call_with_console(zero_done, c_raw)
+    assert isinstance(r_raw_3, Text) and r_raw_3.plain == "[bold]:warning:[/bold] 完成"
+    assert set(shared._render_mode_cache.keys()) == set(shared._renderable_cache.keys())
+    assert all(
+        not isinstance(item, Console)
+        for mode_tuple in shared._render_mode_cache.values()
+        for item in mode_tuple
+    )
+
+    # 2. Lazy finished_text property + .stylize() persistence + failed parse preservation.
+    prop_col = SpinnerColumn("dots", finished_text="[green]完成[/green]")
+    assert prop_col._finished_markup == "[green]完成[/green]"
+    assert prop_col.get_table_column().no_wrap is True
+    assert prop_col._finished_markup == "[green]完成[/green]"
+
+    resolved = prop_col.finished_text
+    assert isinstance(resolved, Text)
+    assert resolved.plain == "完成"
+    assert prop_col._finished_markup is None
+    resolved.stylize("bold")
+    assert prop_col.finished_text is resolved
+    assert any(span.style == "bold" for span in resolved.spans)
+    rendered_after_stylize = prop_col._call_with_console(zero_done, c_raw)
+    assert rendered_after_stylize is resolved
+
+    resolved.append("任务已结束")
+    assert prop_col.get_table_column().no_wrap is False
+
+    bad_prop = SpinnerColumn("dots", finished_text="[/完成]")
+    with pytest.raises(MarkupError):
+        _ = bad_prop.finished_text
+    with pytest.raises(MarkupError):
+        _ = bad_prop.finished_text
+    assert bad_prop._finished_markup == "[/完成]"
+    recovered = bad_prop._call_with_console(zero_done, c_raw)
+    assert isinstance(recovered, Text) and recovered.plain == "[/完成]"
+
+    # Explicit Text passed to __init__ preserves exact instance identity without parsing.
+    explicit_text = Text("[/完成]")
+    text_col = SpinnerColumn("dots", finished_text=explicit_text)
+    assert text_col.finished_text is explicit_text
+    assert text_col._call_with_console(zero_done, c_mk_only) is explicit_text
+
+    # 3. Raw setter clears _finished_markup, invalidates compact cache on identical str, and preserves raw str semantics.
+    raw_col = SpinnerColumn("dots", finished_text="[green]✅[/green]")
+    assert raw_col.get_table_column().no_wrap is True
+    raw_col.finished_text = "[green]✅[/green]"
+    assert type(raw_col.finished_text) is str
+    assert raw_col.finished_text == "[green]✅[/green]"
+    assert raw_col.get_table_column().no_wrap is False
+
+    raw_col.finished_text = "[/raw]"
+    assert raw_col.finished_text == "[/raw]"
+    assert raw_col.get_table_column().no_wrap is False
+    assert raw_col.render(zero_done) == "[/raw]"
+    buf_set = io.StringIO()
+    c_set = Console(
+        file=buf_set,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+    )
+    p_set = Progress(raw_col, console=c_set, get_time=clock, auto_refresh=False)
+    c_set.print(p_set.make_tasks_table([zero_done]))
+    assert buf_set.getvalue() == "[/raw]\n"
+
+    # 4. MarkupError cache hygiene (both default table_column and explicit table_column / direct render paths).
+    err_default = SpinnerColumn("dots", finished_text="[/完成]")
+    err_default.max_refresh = 60.0
+    c_toggle = make_console(markup=False, emoji=False)
+    p_def_toggle = Progress(
+        err_default, console=c_toggle, get_time=clock, auto_refresh=False
+    )
+    p_def_toggle.make_tasks_table([zero_done])
+    assert set(err_default._render_mode_cache.keys()) == {TaskID(0)}
+    c_toggle._markup = True
+    with pytest.raises(MarkupError):
+        p_def_toggle.make_tasks_table([zero_done])
+    assert set(err_default._render_mode_cache.keys()) == set(
+        err_default._renderable_cache.keys()
+    )
+    c_toggle._markup = False
+    p_def_toggle.make_tasks_table([zero_done])
+    assert err_default._finished_markup == "[/完成]"
+
+    err_explicit = SpinnerColumn("dots", finished_text="[/完成]", table_column=Column())
+    err_explicit.max_refresh = 60.0
+    p_exp_plain = Progress(
+        err_explicit, console=c_raw, get_time=clock, auto_refresh=False
+    )
+    p_exp_rich = Progress(
+        err_explicit, console=c_mk_only, get_time=clock, auto_refresh=False
+    )
+    p_exp_plain.make_tasks_table([zero_done])
+    assert TaskID(0) in err_explicit._renderable_cache
+    assert TaskID(0) in err_explicit._render_mode_cache
+    with pytest.raises(MarkupError):
+        p_exp_rich.make_tasks_table([zero_done])
+    assert TaskID(0) not in err_explicit._renderable_cache
+    assert TaskID(0) not in err_explicit._render_mode_cache
+
+    # Same cache eviction guarantee when standalone col(task) raises MarkupError after markup=False render.
+    p_exp_plain.make_tasks_table([zero_done])
+    with pytest.raises(MarkupError):
+        err_explicit(zero_done)
+    assert TaskID(0) not in err_explicit._renderable_cache
+    assert TaskID(0) not in err_explicit._render_mode_cache
+
+    # Clearing _renderable_cache clears _render_mode_cache on next render.
+    other_task = Task(
+        TaskID(2), "其他", total=0, completed=0, finished_time=0.0, _get_time=clock
+    )
+    p_exp_plain.make_tasks_table([other_task])
+    assert set(err_explicit._render_mode_cache.keys()) == {TaskID(2)}
+    err_explicit._renderable_cache.clear()
+    p_exp_plain.make_tasks_table([zero_done])
+    assert set(err_explicit._render_mode_cache.keys()) == {TaskID(0)}
+    assert set(err_explicit._renderable_cache.keys()) == {TaskID(0)}
