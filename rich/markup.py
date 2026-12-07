@@ -301,8 +301,6 @@ def render(
     else:
         for start, parsed_text, tag in _parse(markup):
             if parsed_text is not None:
-                if "\\[" in parsed_text:
-                    parsed_text = parsed_text.replace("\\[", "[")
                 if has_colon and ":" in parsed_text and parsed_text.count(":") > 1:
                     parsed_text = emoji_replace(
                         parsed_text, default_variant=emoji_variant

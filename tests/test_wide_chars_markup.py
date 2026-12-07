@@ -46,16 +46,16 @@ def test_markup_backslash_redos_linear_time() -> None:
     elapsed_render = time.perf_counter() - start_render
 
     assert elapsed_render < 0.5
-    # render() unescapes a literal "\[" in plain text when "[" does not start a tag
-    assert rendered.plain == "\\" * (n - 1) + "[1]"
+    # render() preserves a literal "\[" in plain text when "[" does not start a tag
+    assert rendered.plain == payload
     assert rendered.spans == []
 
 
 @pytest.mark.parametrize(
     "payload,expected_escaped,expected_rendered",
     [
-        ("\\" * 20_000 + "[a", "\\" * 20_000 + "[a", "\\" * 19_999 + "[a"),
-        ("\\" * 20_000 + "[a\nb", "\\" * 20_000 + "[a\nb", "\\" * 19_999 + "[a\nb"),
+        ("\\" * 20_000 + "[a", "\\" * 20_000 + "[a", "\\" * 20_000 + "[a"),
+        ("\\" * 20_000 + "[a\nb", "\\" * 20_000 + "[a\nb", "\\" * 20_000 + "[a\nb"),
         ("\\" * 20_000, "\\" * 20_000, "\\" * 20_000),
         ("\\" * 20_001, "\\" * 20_001, "\\" * 20_001),
         ("\\" * 20_000 + "a[1]", "\\" * 20_000 + "a[1]", "\\" * 20_000 + "a[1]"),
@@ -448,7 +448,6 @@ def _reference_render(
 
     for position, plain_text, tag in _parse(markup):
         if plain_text is not None:
-            plain_text = plain_text.replace("\\[", "[")
             append(
                 _emoji_replace(plain_text, default_variant=emoji_variant)
                 if emoji
@@ -1313,3 +1312,99 @@ def test_equals_tag_syntax_preserved_alongside_space_separated_links() -> None:
         == "closing tag '[/bar=baz]' at position 0 doesn't match any open tag"
     )
     assert render("[bold]hi[/=foo]").spans == [Span(0, 2, "bold")]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        r"C:\项目\[中文]",
+        r"C:\资料\[2026]报告.pdf",
+        r"C:\build\[Release]\app.exe",
+        r"C:\项目\[V1]",
+        r"C:\项目\[unclosed",
+        r"\[5]",
+        r"\\[5]",
+        r"\\\[5]",
+        r"C:\项目\[",
+    ],
+)
+def test_render_preserves_backslash_before_non_tag_bracket(raw: str) -> None:
+    """Backslashes before non-tag '[' survive render(), render(escape()), and Text.markup round-trips."""
+    assert escape(raw) == raw
+
+    direct = render(raw)
+    assert direct.plain == raw
+    assert direct.spans == []
+
+    escaped_rendered = render(escape(raw))
+    assert escaped_rendered.plain == raw
+    assert escaped_rendered.spans == []
+
+    wrapped = render(f"[cyan]{escape(raw)}[/cyan]")
+    assert wrapped.plain == raw
+    assert wrapped.spans == [Span(0, len(raw), "cyan")]
+
+    round_tripped = Text.from_markup(Text(raw).markup)
+    assert round_tripped.plain == raw
+    assert round_tripped.spans == []
+
+    styled_rt = Text.from_markup(Text(raw, style="green").markup)
+    assert styled_rt.plain == raw
+    assert styled_rt.spans == [Span(0, len(raw), "green")]
+
+
+def test_render_non_tag_backslash_preserves_valid_tag_escape_controls() -> None:
+    """Valid tag escape rules remain intact alongside literal non-tag '\\[' handling."""
+    assert render(r"\[red]").plain == "[red]"
+    assert render(r"\[red]").spans == []
+
+    double_open = render(r"\\[red]")
+    assert double_open.plain == "\\"
+    assert double_open.spans == [Span(1, 1, "red")]
+
+    double_wrapped = render(r"\\[red]中文[/red]")
+    assert double_wrapped.plain == r"\中文"
+    assert double_wrapped.spans == [Span(1, 3, "red")]
+
+    triple_open = render(r"\\\[red]")
+    assert triple_open.plain == r"\[red]"
+    assert triple_open.spans == []
+
+    # Lowercase '[v1]' and '[/data/中文]' match RE_TAGS and are escaped/unescaped as tags
+    win_tag_path = r"C:\项目\[v1]"
+    assert escape(win_tag_path) == r"C:\项目\\\[v1]"
+    assert render(escape(win_tag_path)).plain == win_tag_path
+    assert render(escape(win_tag_path)).spans == []
+    assert render(win_tag_path).plain == r"C:\项目[v1]"
+
+    slash_path = "[/data/中文]"
+    assert escape(slash_path) == r"\[/data/中文]"
+    assert render(escape(slash_path)).plain == slash_path
+    assert render(escape(slash_path)).spans == []
+
+    win_slash_path = r"C:\项目\[/data/中文]"
+    assert escape(win_slash_path) == r"C:\项目\\\[/data/中文]"
+    assert render(escape(win_slash_path)).plain == win_slash_path
+    assert render(escape(win_slash_path)).spans == []
+
+
+def test_render_mixed_escaped_tags_and_non_tag_backslashes() -> None:
+    """Mixed escaped tags, non-tag '\\[', unclosed brackets, emoji, control stripping, and Console.print."""
+    mixed = r"[red]C:\项目\[中文]\dir\[5][/red]"
+    assert render(escape(mixed)).plain == mixed
+    assert render(escape(mixed)).spans == []
+    assert render(r"\[red]C:\项目\[中文]\dir\[5]\[/red]").plain == mixed
+
+    unclosed_before_tag = r"C:\项目\[a[bold]hi[/bold]"
+    direct_unclosed = render(unclosed_before_tag)
+    assert direct_unclosed.plain == r"C:\项目\[ahi"
+    assert direct_unclosed.spans == [Span(8, 10, "bold")]
+    assert render(escape(unclosed_before_tag)).plain == unclosed_before_tag
+
+    assert render(r"C:\项目\[中文] :smile:").plain == "C:\\项目\\[中文] \U0001f604"
+    assert render("C:\\项目\\[中文]\r").plain == r"C:\项目\[中文]"
+
+    console = Console(width=80, color_system=None)
+    console.begin_capture()
+    console.print(escape(r"C:\项目\[中文]"), highlight=False)
+    assert console.end_capture() == r"C:\项目\[中文]" + "\n"
