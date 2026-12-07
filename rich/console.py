@@ -1733,12 +1733,9 @@ class Console:
         """
         with self._lock:
             render_options = options or self.options
+            has_link = bool(style and style._link)
             _rendered: Iterable[Segment]
-            if (
-                render_options.height is None
-                and type(self) is Console
-                and (style is None or not style._link)
-            ):
+            if render_options.height is None and type(self) is Console and not has_link:
                 if type(renderable) is str:
                     if render_options.max_width < 1:
                         return []
@@ -1783,13 +1780,14 @@ class Console:
                     _rendered = self.render(renderable, render_options)
             else:
                 _rendered = self.render(renderable, render_options)
-            if style:
+            if style and not has_link:
                 _rendered = Segment.apply_style(_rendered, style)
 
             render_height = render_options.height
             if render_height is not None:
                 render_height = max(0, render_height)
 
+            pad_style = None if has_link else style
             lines = list(
                 islice(
                     Segment.split_and_crop_lines(
@@ -1797,7 +1795,7 @@ class Console:
                         render_options.max_width,
                         include_new_lines=new_lines,
                         pad=pad,
-                        style=style,
+                        style=pad_style,
                     ),
                     None,
                     render_height,
@@ -1809,14 +1807,42 @@ class Console:
                     pad_line = [
                         (
                             [
-                                Segment(" " * render_options.max_width, style),
+                                Segment(" " * render_options.max_width, pad_style),
                                 Segment("\n"),
                             ]
                             if new_lines
-                            else [Segment(" " * render_options.max_width, style)]
+                            else [Segment(" " * render_options.max_width, pad_style)]
                         )
                     ]
                     lines.extend(pad_line * extra_lines)
+
+            if has_link and lines:
+                line_end_nl = [
+                    new_lines
+                    and bool(line)
+                    and line[-1].text == "\n"
+                    and line[-1].control is None
+                    for line in lines
+                ]
+                styled = iter(
+                    Segment.apply_style(
+                        (
+                            seg
+                            for line, has_nl in zip(lines, line_end_nl)
+                            for seg in (line[:-1] if has_nl else line)
+                        ),
+                        style,
+                    )
+                )
+                nl = Segment("\n")
+                return [
+                    (
+                        [*islice(styled, len(line) - 1), nl]
+                        if has_nl
+                        else list(islice(styled, len(line)))
+                    )
+                    for line, has_nl in zip(lines, line_end_nl)
+                ]
 
             return lines
 

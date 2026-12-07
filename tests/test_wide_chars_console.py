@@ -39,6 +39,7 @@ from rich.measure import Measurement
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.rule import Rule
+from rich.screen import Screen
 from rich.segment import ControlCode, ControlType, Segment, Segments
 from rich.style import Style, StyleType
 from rich.table import Table
@@ -5541,3 +5542,504 @@ def test_export_svg_barriers_across_unicode_versions(
     assert texts[-2][2] == pytest.approx(char_width)
     assert texts[-1][3] == "\n"
     assert texts[-1][1] == pytest.approx(12 * char_width)
+
+
+# ---------------------------------------------------------------------------
+# Console.render_lines & Screen OSC-8 _link_id unification regression tests
+# ---------------------------------------------------------------------------
+
+
+def _collect_linked_ids(
+    lines: Sequence[Sequence[Segment]],
+) -> list[tuple[str, str | None, str]]:
+    """Return (text, link, _link_id) for all non-control non-newline styled segments."""
+    out: list[tuple[str, str | None, str]] = []
+    for line in lines:
+        for seg in line:
+            if seg.control is None and seg.style is not None:
+                out.append((seg.text, seg.style.link, seg.style._link_id))
+    return out
+
+
+@pytest.mark.parametrize("pad", [False, True])
+@pytest.mark.parametrize("new_lines", [False, True])
+@pytest.mark.parametrize("height", [None, 0, -1, 4])
+def test_render_lines_osc8_unifies_content_padding_and_extra_lines(
+    pad: bool, new_lines: bool, height: int | None
+) -> None:
+    """Linked outer style shares one fresh _link_id across content, h-pad, and vertical extra_lines."""
+    console = _make_console(width=10)
+    opts = console.options.update(
+        width=8,
+        height=None if height is None else height,
+        justify="default",
+        overflow="fold",
+    )
+    if height == -1:
+        opts = opts.update_height(-1)
+    linked = Style(color="cyan", link="https://example.com")
+    orig_id = linked._link_id
+
+    lines = console.render_lines(
+        Text("hi\n中"), opts, style=linked, pad=pad, new_lines=new_lines
+    )
+
+    if height in (0, -1):
+        assert lines == []
+        assert linked._link_id == orig_id
+        return
+
+    expected_count = 4 if height == 4 else 2
+    assert len(lines) == expected_count
+    # Returned line lists must be distinct (no pad_line * extra_lines aliasing).
+    assert len({id(line) for line in lines}) == len(lines)
+
+    for line in lines:
+        if new_lines:
+            assert line[-1] == Segment("\n")
+            assert line[-1].style is None
+            assert line[-1].control is None
+        else:
+            assert all(seg.text != "\n" for seg in line)
+
+    styled = _collect_linked_ids(lines)
+    assert styled
+    assert all(url == "https://example.com" for _txt, url, _lid in styled)
+    link_ids = {lid for _txt, _url, lid in styled}
+    assert len(link_ids) == 1
+    unified_id = next(iter(link_ids))
+    assert unified_id and unified_id != orig_id
+
+    # Rendered ANSI output must emit only that single unified OSC-8 link id.
+    rendered = console._render_buffer([seg for line in lines for seg in line])
+    osc8_ids = set(_OSC8_ID_RE.findall(rendered))
+    assert osc8_ids == {unified_id}
+
+
+@pytest.mark.parametrize("pad", [False, True])
+@pytest.mark.parametrize("new_lines", [False, True])
+def test_render_lines_osc8_ended_false_and_newline_only_lines(
+    pad: bool, new_lines: bool
+) -> None:
+    """ended=False lines gain no spurious newline; newline-only lines keep unstyled '\\n'."""
+    console = _make_console(width=10)
+    linked = Style(link="https://example.com")
+
+    # ended=False (Text(..., end="")) with extra vertical lines.
+    opts_h3 = console.options.update(width=6, height=3, justify="default")
+    lines_no_end = console.render_lines(
+        Text("hi", end=""), opts_h3, style=linked, pad=pad, new_lines=new_lines
+    )
+    assert len(lines_no_end) == 3
+    assert len({id(line) for line in lines_no_end}) == 3
+    # First line was not newline-terminated so even with new_lines=True it has no trailing '\n'.
+    assert lines_no_end[0][-1].text != "\n"
+    if pad:
+        assert [seg.text for seg in lines_no_end[0]] == ["hi", "    "]
+    else:
+        assert [seg.text for seg in lines_no_end[0]] == ["hi"]
+    # Extra vertical lines follow new_lines.
+    for extra in lines_no_end[1:]:
+        if new_lines:
+            assert extra[-1] == Segment("\n")
+            assert extra[-1].style is None
+            assert [seg.text for seg in extra[:-1]] == ["      "]
+        else:
+            assert [seg.text for seg in extra] == ["      "]
+    ids_no_end = {lid for _txt, _url, lid in _collect_linked_ids(lines_no_end)}
+    assert len(ids_no_end) == 1
+    assert next(iter(ids_no_end)) != linked._link_id
+
+    # Newline-only empty line (Segments([Segment("\n")])) + content line.
+    opts_none = console.options.update(width=6, height=None, justify="default")
+    lines_nl = console.render_lines(
+        Segments([Segment("\n"), Segment("ok\n")]),
+        opts_none,
+        style=linked,
+        pad=pad,
+        new_lines=new_lines,
+    )
+    assert len(lines_nl) == 2
+    if not pad and new_lines:
+        assert lines_nl[0] == [Segment("\n")]
+        assert lines_nl[0][0].style is None
+    elif not pad and not new_lines:
+        assert lines_nl[0] == []
+    else:
+        assert lines_nl[0][0].text == "      "
+        if new_lines:
+            assert lines_nl[0][-1] == Segment("\n")
+            assert lines_nl[0][-1].style is None
+    ids_nl = {lid for _txt, _url, lid in _collect_linked_ids(lines_nl)}
+    assert len(ids_nl) == 1
+    assert next(iter(ids_nl)) != linked._link_id
+
+
+@pytest.mark.parametrize("pad", [False, True])
+@pytest.mark.parametrize("new_lines", [False, True])
+def test_render_lines_osc8_width_zero_edge_cases(pad: bool, new_lines: bool) -> None:
+    """width=0 returns [] for height=None and fresh unified empty lines for height=2."""
+    console = _make_console(width=10)
+    linked = Style(link="https://example.com")
+
+    opts_w0_none = console.options.update(width=0, height=None)
+    assert (
+        console.render_lines(
+            Text("hi"), opts_w0_none, style=linked, pad=pad, new_lines=new_lines
+        )
+        == []
+    )
+
+    opts_w0_h2 = console.options.update(width=0, height=2)
+    text_w0_h2 = console.render_lines(
+        Text("hi"), opts_w0_h2, style=linked, pad=pad, new_lines=new_lines
+    )
+    assert len(text_w0_h2) == 2
+    assert text_w0_h2[0] is not text_w0_h2[1]
+    for line in text_w0_h2:
+        assert line[0].text == ""
+        assert line[0].style is not None
+        assert line[0].style.link == "https://example.com"
+        if new_lines:
+            assert line[-1] == Segment("\n")
+            assert line[-1].style is None
+        else:
+            assert len(line) == 1
+    ids_text = {lid for _txt, _url, lid in _collect_linked_ids(text_w0_h2)}
+    assert len(ids_text) == 1
+    assert next(iter(ids_text)) != linked._link_id
+
+
+def test_render_lines_osc8_inner_links_win_and_inline_runs_unify() -> None:
+    """Inner distinct/identical-URL links keep their own _link_id; unlinked inline runs share outer _link_id."""
+    console = _make_console(width=20)
+    opts = console.options.update(width=16, height=4, justify="default")
+    outer = Style(color="cyan", link="https://outer.example")
+    inner_distinct = Style(color="yellow", link="https://inner.example")
+    inner_same_url = Style(underline=True, link="https://outer.example")
+
+    text = Text()
+    text.append("plain ")
+    text.append("BOLD", style=Style(bold=True, color="red"))
+    text.append("\n")
+    text.append("IN1", style=inner_distinct)
+    text.append(" ")
+    text.append("SAME", style=inner_same_url)
+
+    lines = console.render_lines(text, opts, style=outer, pad=True, new_lines=True)
+    assert len(lines) == 4
+
+    by_text: dict[str, Style] = {}
+    outer_pad_ids: set[str] = set()
+    for line in lines:
+        assert line[-1] == Segment("\n")
+        assert line[-1].style is None
+        for seg in line[:-1]:
+            assert seg.style is not None
+            if seg.text.strip():
+                by_text[seg.text] = seg.style
+            else:
+                assert seg.style.link == "https://outer.example"
+                outer_pad_ids.add(seg.style._link_id)
+
+    assert len(outer_pad_ids) == 1
+    outer_unified_id = next(iter(outer_pad_ids))
+    assert outer_unified_id != outer._link_id
+
+    # Plain and unlinked bold/red runs unify with horizontal + vertical padding.
+    assert by_text["plain "].link == "https://outer.example"
+    assert by_text["plain "]._link_id == outer_unified_id
+    assert by_text["BOLD"].bold is True
+    assert by_text["BOLD"].color == Color.parse("red")
+    assert by_text["BOLD"].link == "https://outer.example"
+    assert by_text["BOLD"]._link_id == outer_unified_id
+
+    # Inner links win both for distinct URL and identical URL (not overwritten by outer_unified_id).
+    assert by_text["IN1"].link == "https://inner.example"
+    assert by_text["IN1"]._link_id
+    assert by_text["IN1"]._link_id not in {outer._link_id, outer_unified_id}
+
+    assert by_text["SAME"].link == "https://outer.example"
+    assert by_text["SAME"]._link_id
+    assert by_text["SAME"]._link_id not in {
+        outer._link_id,
+        outer_unified_id,
+        by_text["IN1"]._link_id,
+    }
+
+    # Raw inner Segments preserve exact inner _link_id verbatim across multi-line split + outer padding.
+    raw_lines = console.render_lines(
+        Segments(
+            [
+                Segment("IN1\n", inner_distinct),
+                Segment("SAME", inner_same_url),
+                Segment(" "),
+                Segment("B\n", Style(bold=True)),
+            ]
+        ),
+        opts,
+        style=outer,
+        pad=True,
+        new_lines=True,
+    )
+    assert len(raw_lines) == 4
+    assert raw_lines[0][0].style is not None
+    assert raw_lines[0][0].style.link == "https://inner.example"
+    assert raw_lines[0][0].style._link_id == inner_distinct._link_id
+    assert raw_lines[1][0].style is not None
+    assert raw_lines[1][0].style.link == "https://outer.example"
+    assert raw_lines[1][0].style._link_id == inner_same_url._link_id
+    raw_outer_ids = {
+        seg.style._link_id
+        for line in raw_lines
+        for seg in line[:-1]
+        if seg.text not in {"IN1", "SAME"} and seg.style is not None
+    }
+    assert len(raw_outer_ids) == 1
+    assert next(iter(raw_outer_ids)) not in {
+        outer._link_id,
+        inner_distinct._link_id,
+        inner_same_url._link_id,
+    }
+
+    # Multi-line wrapped inner link keeps its inner _link_id on every line while padding shares outer _link_id.
+    wrap_opts = console.options.update(
+        width=6, height=4, justify="default", overflow="fold"
+    )
+    wrapped_inner = Text("中文测试示例", style=inner_distinct)
+    w_lines = console.render_lines(
+        wrapped_inner, wrap_opts, style=outer, pad=True, new_lines=False
+    )
+    assert len(w_lines) == 4
+    w_inner_ids = {
+        seg.style._link_id
+        for line in w_lines[:2]
+        for seg in line
+        if seg.text.strip() and seg.style is not None
+    }
+    w_outer_pad_ids = {
+        seg.style._link_id
+        for line in w_lines
+        for seg in line
+        if not seg.text.strip() and seg.style is not None
+    }
+    assert w_inner_ids and all(w_inner_ids)
+    assert len(w_outer_pad_ids) == 1
+    assert next(iter(w_outer_pad_ids)) not in (w_inner_ids | {outer._link_id})
+
+
+def test_render_lines_osc8_reused_style_fresh_ids_no_mutation_and_empty_link() -> None:
+    """Reused linked Style allocates fresh per-call ids without mutating Style or Style._add; link='' stays unlinked."""
+    console = _make_console(width=12)
+    opts = console.options.update(width=8, height=3, justify="default")
+    linked = Style(color="cyan", link="https://example.com")
+    bold = Style(bold=True)
+    orig_id = linked._link_id
+    cached_add_before = linked._add(bold)
+    cached_add_id_before = cached_add_before._link_id
+
+    per_call_ids: list[str] = []
+    for label in ("a", "b", "c"):
+        lines = console.render_lines(
+            Text(label), opts, style=linked, pad=True, new_lines=False
+        )
+        ids = {lid for _txt, _url, lid in _collect_linked_ids(lines)}
+        assert len(ids) == 1
+        call_id = next(iter(ids))
+        assert call_id != orig_id
+        per_call_ids.append(call_id)
+
+    assert len(set(per_call_ids)) == 3
+    assert linked._link_id == orig_id
+    assert linked._add(bold) is cached_add_before
+    assert cached_add_before._link_id == cached_add_id_before
+
+    # Style(link="") and Style(color="red", link="") have has_link=False.
+    slow = _make_slow_console(width=12)
+    for empty_link_style in (Style(link=""), Style(color="red", link="")):
+        assert not empty_link_style._link
+        for h in (None, 3):
+            opts_e = console.options.update(width=8, height=h, justify="default")
+            fast_lines = console.render_lines(
+                "中文", opts_e, style=empty_link_style, pad=True, new_lines=True
+            )
+            slow_lines = slow.render_lines(
+                "中文", opts_e, style=empty_link_style, pad=True, new_lines=True
+            )
+            assert fast_lines == slow_lines
+            for line in fast_lines:
+                for seg in line:
+                    if seg.style is not None:
+                        assert seg.style._link_id == ""
+
+
+def test_render_lines_osc8_wide_cjk_fullwidth_zwj_wrap_and_crop() -> None:
+    """Wide CJK, fullwidth ——/……, and ZWJ emoji wrapping and cropping unify OSC-8 _link_id with exact cell width."""
+    console = _make_console(width=12)
+    linked = Style(color="green", link="https://wide.example")
+    sample = "中文测试——……👨‍👩‍👧‍👦🎉"
+
+    # 1. Wrapping across narrow odd width with extra vertical lines.
+    opts_wrap = console.options.update(
+        width=7, height=6, justify="default", overflow="fold"
+    )
+    wrapped = console.render_lines(
+        Text(sample, style="bold"), opts_wrap, style=linked, pad=True, new_lines=True
+    )
+    assert len(wrapped) == 6
+    ids_wrap = {lid for _txt, _url, lid in _collect_linked_ids(wrapped)}
+    assert len(ids_wrap) == 1
+    assert next(iter(ids_wrap)) != linked._link_id
+    for line in wrapped:
+        assert line[-1] == Segment("\n")
+        assert line[-1].style is None
+        assert Segment.get_line_length(line[:-1]) == 7
+
+    # 2. Hard cropping via split_and_crop_lines on raw wide/ZWJ segments (mid-glyph boundary).
+    opts_crop = console.options.update(width=5, height=3, justify="default")
+    raw_wide = Segments(
+        [
+            Segment("中文——……\n", Style(bold=True)),
+            Segment("a👨‍👩‍👧‍👦中\n"),
+        ]
+    )
+    cropped = console.render_lines(
+        raw_wide, opts_crop, style=linked, pad=True, new_lines=False
+    )
+    assert len(cropped) == 3
+    ids_crop = {lid for _txt, _url, lid in _collect_linked_ids(cropped)}
+    assert len(ids_crop) == 1
+    assert next(iter(ids_crop)) != linked._link_id
+    for line in cropped:
+        assert Segment.get_line_length(line) == 5
+
+
+@pytest.mark.parametrize("application_mode", [False, True])
+def test_screen_osc8_unified_link_id_and_fresh_per_render(
+    application_mode: bool,
+) -> None:
+    """Screen with linked style unifies OSC-8 _link_id across content, h-pad, and vertical extra lines."""
+    console = Console(
+        file=io.StringIO(),
+        width=12,
+        height=4,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        highlight=False,
+        _environ={},
+    )
+    opts = console.options
+    linked = Style(color="cyan", link="https://example.com")
+    orig_id = linked._link_id
+    screen = Screen(Text("中文内容"), style=linked, application_mode=application_mode)
+
+    expected_sep = Segment("\n\r") if application_mode else Segment("\n")
+    per_render_ids: list[str] = []
+    for _ in range(2):
+        segs = list(console.render(screen, opts))
+        seps = [s for s in segs if s == expected_sep]
+        assert len(seps) == 3
+        assert all(s.style is None for s in seps)
+
+        styled = [s for s in segs if s != expected_sep]
+        assert styled
+        assert any("中文内容" in s.text for s in styled)
+        assert all(
+            s.style is not None and s.style.link == "https://example.com"
+            for s in styled
+        )
+        ids = {s.style._link_id for s in styled if s.style is not None}
+        assert len(ids) == 1
+        uid = next(iter(ids))
+        assert uid and uid != orig_id
+        per_render_ids.append(uid)
+
+        rendered = console._render_buffer(segs)
+        assert set(_OSC8_ID_RE.findall(rendered)) == {uid}
+
+    assert per_render_ids[0] != per_render_ids[1]
+    assert linked._link_id == orig_id
+
+    # String style specification ("link https://example.com") also unifies cleanly.
+    screen_str = Screen(
+        Text("中文内容"),
+        style="link https://example.com",
+        application_mode=application_mode,
+    )
+    segs_str = list(console.render(screen_str, opts))
+    rendered_str = console._render_buffer(segs_str)
+    osc8_ids_str = set(_OSC8_ID_RE.findall(rendered_str))
+    assert len(osc8_ids_str) == 1
+
+
+@pytest.mark.parametrize("pad", [False, True])
+@pytest.mark.parametrize("new_lines", [False, True])
+@pytest.mark.parametrize("ended", [False, True])
+def test_render_lines_osc8_preserves_control_segments_including_newline_text(
+    pad: bool, new_lines: bool, ended: bool
+) -> None:
+    """Control segments (even with text == '\\n') are kept with style=None and never mistaken for trailing '\\n'."""
+    console = _make_console(width=10)
+    opts = console.options.update(width=6, height=3, justify="default")
+    linked = Style(color="magenta", link="https://ctrl.example")
+    bell = ((ControlType.BELL,),)
+
+    raw: list[Segment] = [Segment("中"), Segment("\n", Style(color="red"), bell)]
+    if ended:
+        raw.append(Segment("\n"))
+
+    lines = console.render_lines(
+        Segments(raw), opts, style=linked, pad=pad, new_lines=new_lines
+    )
+    assert len(lines) == 3
+
+    ctrl_segs = [seg for seg in lines[0] if seg.control is not None]
+    assert ctrl_segs == [Segment("\n", None, bell)]
+    if not pad and not ended:
+        assert lines[0][-1] == Segment("\n", None, bell)
+
+    if ended and new_lines:
+        assert lines[0][-1] == Segment("\n")
+        assert lines[0][-1].control is None
+        assert lines[0][-1].style is None
+    else:
+        assert not (lines[0][-1].text == "\n" and lines[0][-1].control is None)
+
+    ids = {lid for _txt, _url, lid in _collect_linked_ids(lines)}
+    assert len(ids) == 1
+    assert next(iter(ids)) != linked._link_id
+
+
+@pytest.mark.parametrize(
+    "style",
+    [
+        None,
+        Style.null(),
+        Style(color="red"),
+        Style(link=""),
+        Style(color="blue", link=""),
+    ],
+)
+@pytest.mark.parametrize("pad", [False, True])
+@pytest.mark.parametrize("new_lines", [False, True])
+@pytest.mark.parametrize("height", [None, 0, 3])
+def test_render_lines_unlinked_styles_exact_segment_identity(
+    style: Style | None, pad: bool, new_lines: bool, height: int | None
+) -> None:
+    """Unlinked styles remain segment-for-segment identical between Console and _ForcedSlowConsole."""
+    fast = _make_console(width=10)
+    slow = _make_slow_console(width=10)
+    opts = fast.options.update(width=8, height=height, justify="default")
+
+    for renderable in ("中文🚀", "", Text("中文\n👨‍👩‍👧‍👦"), Text("hi", end="")):
+        fast_lines = fast.render_lines(
+            renderable, opts, style=style, pad=pad, new_lines=new_lines
+        )
+        slow_lines = slow.render_lines(
+            renderable, opts, style=style, pad=pad, new_lines=new_lines
+        )
+        assert fast_lines == slow_lines
+        for fl, sl in zip(fast_lines, slow_lines):
+            for fs, ss in zip(fl, sl):
+                assert (fs.style is None) == (ss.style is None)
