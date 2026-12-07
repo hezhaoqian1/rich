@@ -3511,3 +3511,668 @@ def test_max_refresh_cache_no_crosstalk_across_console_modes_standalone_and_mark
     assert set(err_col._render_mode_cache.keys()) == set(
         err_col._renderable_cache.keys()
     )
+
+
+class _CP65001StringIO(io.StringIO):
+    """Cross-platform StringIO advertising Windows UTF-8 codepage cp65001."""
+
+    _encoding: str = "cp65001"
+
+    @property
+    def encoding(self) -> str:
+        return self._encoding
+
+    @encoding.setter
+    def encoding(self, value: str) -> None:
+        self._encoding = value
+
+
+def test_task_progress_column_render_speed_ascii_only_and_default() -> None:
+    """TaskProgressColumn.render_speed keeps Unicode by default and emits pure ASCII with ascii_only=True."""
+    from rich.progress import Task, TaskID
+
+    cases: list[tuple[float | None, str, str]] = [
+        (None, "", ""),
+        (0.0, "0.0 it/s", "0.0 it/s"),
+        (5.0, "5.0 it/s", "5.0 it/s"),
+        (999.9, "999.9 it/s", "999.9 it/s"),
+        (1_000.0, "1.0×10³ it/s", "1.0x10^3 it/s"),
+        (5_000.0, "5.0×10³ it/s", "5.0x10^3 it/s"),
+        (5_000_000.0, "5.0×10⁶ it/s", "5.0x10^6 it/s"),
+        (8_888_888.0, "8.9×10⁶ it/s", "8.9x10^6 it/s"),
+        (5e9, "5.0×10⁹ it/s", "5.0x10^9 it/s"),
+        (5e12, "5.0×10¹² it/s", "5.0x10^12 it/s"),
+        (5e15, "5000.0×10¹² it/s", "5000.0x10^12 it/s"),
+    ]
+    for speed, expected_unicode, expected_ascii in cases:
+        default_text = TaskProgressColumn.render_speed(speed)
+        explicit_unicode = TaskProgressColumn.render_speed(speed, ascii_only=False)
+        ascii_text = TaskProgressColumn.render_speed(speed, ascii_only=True)
+
+        assert default_text.plain == expected_unicode
+        assert explicit_unicode.plain == expected_unicode
+        assert ascii_text.plain == expected_ascii
+        assert ascii_text.plain.isascii()
+        assert default_text.style == "progress.percentage"
+        assert ascii_text.style == "progress.percentage"
+
+    col = TaskProgressColumn(show_speed=True)
+    task = Task(
+        TaskID(1),
+        "中文任务",
+        total=None,
+        completed=0,
+        finished_speed=5_000.0,
+        _get_time=lambda: 0.0,
+    )
+    rendered = col.render(task)
+    called = col(task)
+    assert rendered.plain == "5.0×10³ it/s"
+    assert isinstance(called, Text) and called.plain == "5.0×10³ it/s"
+
+
+@pytest.mark.parametrize(
+    "encoding,description,speed,expected",
+    [
+        ("gbk", "正在处理中文任务", None, ""),
+        ("gbk", "正在处理中文任务", 5.0, "5.0 it/s"),
+        ("gbk", "正在处理中文任务", 5_000.0, "5.0x10^3 it/s"),
+        ("gbk", "正在处理中文任务", 5_000_000.0, "5.0x10^6 it/s"),
+        ("gbk", "正在处理中文任务", 5e9, "5.0x10^9 it/s"),
+        ("gbk", "正在处理中文任务", 5e12, "5.0x10^12 it/s"),
+        ("gbk", "正在处理中文任务", 5e15, "5000.0x10^12 it/s"),
+        ("cp936", "中文同步", 5_000.0, "5.0x10^3 it/s"),
+        ("cp936", "中文同步", 5_000_000.0, "5.0x10^6 it/s"),
+        ("cp936", "中文同步", 5e9, "5.0x10^9 it/s"),
+        ("cp936", "中文同步", 5e12, "5.0x10^12 it/s"),
+        ("cp1252", "Processing", 5_000.0, "5.0x10^3 it/s"),
+        ("cp1252", "Processing", 8_888_888.0, "8.9x10^6 it/s"),
+        ("cp1252", "Processing", 5e9, "5.0x10^9 it/s"),
+        ("cp1252", "Processing", 5e12, "5.0x10^12 it/s"),
+        ("ascii", "Processing", 5_000.0, "5.0x10^3 it/s"),
+        ("ascii", "Processing", 8_888_888.0, "8.9x10^6 it/s"),
+        ("ascii", "Processing", 5e9, "5.0x10^9 it/s"),
+        ("ascii", "Processing", 5e12, "5.0x10^12 it/s"),
+        ("utf-8", "正在处理中文任务", 5_000.0, "5.0×10³ it/s"),
+        ("utf-8", "正在处理中文任务", 8_888_888.0, "8.9×10⁶ it/s"),
+        ("cp65001", "正在处理中文任务", 5_000.0, "5.0×10³ it/s"),
+        ("cp65001", "正在处理中文任务", 8_888_888.0, "8.9×10⁶ it/s"),
+    ],
+)
+def test_task_progress_column_speed_encoding_fallback(
+    encoding: str, description: str, speed: float | None, expected: str
+) -> None:
+    """TaskProgressColumn(show_speed=True) falls back to ASCII suffixes on non-UTF-8 encodings and preserves UTF-8/cp65001."""
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    if encoding == "cp65001":
+        cp_buf = _CP65001StringIO()
+        console = Console(
+            file=cp_buf,
+            width=80,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        raw: io.BytesIO | None = None
+        wrapper: io.TextIOWrapper | None = None
+    else:
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+        console = Console(
+            file=wrapper,
+            width=80,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        cp_buf = None
+
+    progress = Progress(
+        TextColumn("{task.description}"),
+        TaskProgressColumn(show_speed=True),
+        console=console,
+        get_time=clock,
+        auto_refresh=False,
+    )
+    task_id = progress.add_task(description, total=None)
+    if speed is not None:
+        now = 1.0
+        progress.advance(task_id, 1)
+        now = 2.0
+        progress.advance(task_id, speed)
+    console.print(progress.get_renderable())
+
+    if wrapper is not None and raw is not None:
+        wrapper.flush()
+        output = raw.getvalue().decode(encoding)
+    else:
+        assert cp_buf is not None
+        output = cp_buf.getvalue()
+
+    assert description in output
+    if expected:
+        assert expected in output
+    else:
+        assert "it/s" not in output
+    if encoding not in ("utf-8", "cp65001"):
+        assert "×" not in output
+
+
+@pytest.mark.parametrize(
+    "encoding,description,step,expected",
+    [
+        ("gbk", "正在处理中文数据", 0.0002, "5.0x10^3 it/s"),
+        ("cp936", "正在处理中文数据", 0.0002, "5.0x10^3 it/s"),
+        ("cp1252", "Processing", 0.0000002, "5.0x10^6 it/s"),
+        ("ascii", "Processing", 0.0002, "5.0x10^3 it/s"),
+        ("utf-8", "正在处理中文数据", 0.0002, "5.0×10³ it/s"),
+        ("cp65001", "正在处理中文数据", 0.0002, "5.0×10³ it/s"),
+    ],
+)
+def test_track_unsized_generator_high_speed_encodings(
+    encoding: str, description: str, step: float, expected: str
+) -> None:
+    """rich.progress.track() on an unsized generator never raises UnicodeEncodeError at high speeds."""
+    import rich.progress as rp
+
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    if encoding == "cp65001":
+        cp_buf: _CP65001StringIO | None = _CP65001StringIO()
+        raw: io.BytesIO | None = None
+        wrapper: io.TextIOWrapper | None = None
+        console = Console(
+            file=cp_buf,
+            width=80,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+    else:
+        cp_buf = None
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+        console = Console(
+            file=wrapper,
+            width=80,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+    items: list[int] = []
+    for index, value in enumerate(
+        rp.track(
+            (n for n in range(5)),
+            description=description,
+            console=console,
+            auto_refresh=False,
+            get_time=clock,
+        ),
+        start=1,
+    ):
+        items.append(value)
+        now = index * step
+
+    if wrapper is not None and raw is not None:
+        wrapper.flush()
+        output = raw.getvalue().decode(encoding)
+    else:
+        assert cp_buf is not None
+        output = cp_buf.getvalue()
+
+    assert items == [0, 1, 2, 3, 4]
+    assert description in output
+    assert expected in output
+    if encoding not in ("utf-8", "cp65001"):
+        assert "×" not in output
+
+
+def test_task_progress_column_speed_max_refresh_cache_and_subclasses() -> None:
+    """max_refresh cache isolates UTF-8, GBK, and standalone TaskProgressColumn speed renders, including markup=False."""
+    from rich.progress import Task, TaskID
+
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    def make_gbk_console() -> tuple[io.BytesIO, io.TextIOWrapper, Console]:
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding="gbk", errors="strict")
+        console = Console(
+            file=wrapper,
+            width=80,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        return raw, wrapper, console
+
+    def make_utf8_console() -> tuple[io.StringIO, Console]:
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=80,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        return buf, console
+
+    for markup_setting in (None, False):
+        col = TaskProgressColumn(show_speed=True, markup=markup_setting)
+        col.max_refresh = 60.0
+        now = 0.0
+        task = Task(
+            TaskID(0),
+            "中文任务",
+            total=None,
+            completed=0,
+            finished_speed=5_000.0,
+            _get_time=clock,
+        )
+
+        buf_utf8, c_utf8 = make_utf8_console()
+        raw_gbk, wrap_gbk, c_gbk = make_gbk_console()
+        p_utf8 = Progress(col, console=c_utf8, get_time=clock, auto_refresh=False)
+        p_gbk = Progress(col, console=c_gbk, get_time=clock, auto_refresh=False)
+
+        # UTF-8 first -> GBK second -> UTF-8 third -> GBK fourth -> standalone fifth -> GBK sixth.
+        c_utf8.print(p_utf8.make_tasks_table([task]))
+        c_gbk.print(p_gbk.make_tasks_table([task]))
+        c_utf8.print(p_utf8.make_tasks_table([task]))
+        c_gbk.print(p_gbk.make_tasks_table([task]))
+        standalone = col(task)
+        assert isinstance(standalone, Text) and standalone.plain == "5.0×10³ it/s"
+        c_gbk.print(p_gbk.make_tasks_table([task]))
+
+        # Same GBK mode within max_refresh remains a cache hit.
+        now = 1.0
+        task.finished_speed = 9_000.0
+        c_gbk.print(p_gbk.make_tasks_table([task]))
+
+        wrap_gbk.flush()
+        assert buf_utf8.getvalue().splitlines() == ["5.0×10³ it/s", "5.0×10³ it/s"]
+        assert raw_gbk.getvalue().decode("gbk").splitlines() == [
+            "5.0x10^3 it/s",
+            "5.0x10^3 it/s",
+            "5.0x10^3 it/s",
+            "5.0x10^3 it/s",
+        ]
+        assert set(col._render_mode_cache.keys()) == set(col._renderable_cache.keys())
+        assert all(
+            not isinstance(val, Console)
+            for mode_tuple in col._render_mode_cache.values()
+            for val in mode_tuple
+        )
+
+    # Subclass overriding legacy 1-arg render_speed still works on UTF-8, and ascii_only-aware subclass receives ascii_only=True on GBK.
+    def _legacy_render_speed(
+        cls: type[TaskProgressColumn], speed: float | None
+    ) -> Text:
+        return Text("" if speed is None else f"{speed:.0f} ops/s")
+
+    class LegacySpeedColumn(TaskProgressColumn):
+        pass
+
+    setattr(LegacySpeedColumn, "render_speed", classmethod(_legacy_render_speed))
+
+    class AsciiAwareSpeedColumn(TaskProgressColumn):
+        @classmethod
+        def render_speed(cls, speed: float | None, *, ascii_only: bool = False) -> Text:
+            if speed is None:
+                return Text("")
+            tag = "ascii" if ascii_only else "unicode"
+            return Text(f"{speed:.0f} ({tag})")
+
+    task_sub = Task(
+        TaskID(2),
+        "任务",
+        total=None,
+        completed=1,
+        finished_speed=5_000.0,
+        _get_time=lambda: 0.0,
+    )
+    buf_legacy, c_legacy = make_utf8_console()
+    p_legacy = Progress(
+        LegacySpeedColumn(show_speed=True),
+        console=c_legacy,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    c_legacy.print(p_legacy.make_tasks_table([task_sub]))
+    assert buf_legacy.getvalue() == "5000 ops/s\n"
+
+    raw_aware, wrap_aware, c_aware = make_gbk_console()
+    p_aware = Progress(
+        AsciiAwareSpeedColumn(show_speed=True),
+        console=c_aware,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    c_aware.print(p_aware.make_tasks_table([task_sub]))
+    wrap_aware.flush()
+    assert raw_aware.getvalue().decode("gbk").splitlines() == ["5000 (ascii)"]
+
+
+@pytest.mark.parametrize("encoding", ["gbk", "cp936", "cp1252", "ascii", "utf-8"])
+@pytest.mark.parametrize(
+    "speed,expected",
+    [
+        (None, ""),
+        (50.0, "50 ops/s"),
+        (5_000.0, "5000 ops/s"),
+    ],
+)
+def test_task_progress_column_legacy_render_speed_encodings(
+    encoding: str, speed: float | None, expected: str
+) -> None:
+    """Legacy 1-arg TaskProgressColumn.render_speed(cls, speed) subclasses do not raise TypeError on ascii_only consoles."""
+    from rich.progress import Task, TaskID
+
+    def _legacy_render_speed(
+        cls: type[TaskProgressColumn], value: float | None
+    ) -> Text:
+        return Text("" if value is None else f"{value:.0f} ops/s")
+
+    class LegacySpeedColumn(TaskProgressColumn):
+        pass
+
+    setattr(LegacySpeedColumn, "render_speed", classmethod(_legacy_render_speed))
+
+    raw = io.BytesIO()
+    wrapper = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+    console = Console(
+        file=wrapper,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    task = Task(
+        TaskID(1),
+        "task",
+        total=None,
+        completed=0,
+        finished_speed=speed,
+        _get_time=lambda: 0.0,
+    )
+    progress = Progress(
+        LegacySpeedColumn(show_speed=True),
+        console=console,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    console.print(progress.make_tasks_table([task]))
+    wrapper.flush()
+    assert [line.strip() for line in raw.getvalue().decode(encoding).splitlines()] == [
+        expected
+    ]
+
+
+def test_task_progress_column_render_speed_override_variants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """render_speed dispatch handles staticmethod, instance method, kwargs, pos-or-kw, inherited, and propagates internal TypeErrors."""
+    from rich.progress import Task, TaskID
+
+    def render_on(column: TaskProgressColumn, encoding: str, task: Task) -> str:
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+        console = Console(
+            file=wrapper,
+            width=80,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        progress = Progress(
+            column,
+            console=console,
+            get_time=lambda: 0.0,
+            auto_refresh=False,
+        )
+        console.print(progress.make_tasks_table([task]))
+        wrapper.flush()
+        return raw.getvalue().decode(encoding).rstrip("\r\n")
+
+    task = Task(
+        TaskID(3),
+        "任务",
+        total=None,
+        completed=1,
+        finished_speed=5_000.0,
+        _get_time=lambda: 0.0,
+    )
+
+    def _static_legacy(speed: float | None) -> Text:
+        return Text("" if speed is None else f"{speed:.0f} static")
+
+    class StaticLegacyColumn(TaskProgressColumn):
+        pass
+
+    setattr(StaticLegacyColumn, "render_speed", staticmethod(_static_legacy))
+
+    def _instance_legacy(self: TaskProgressColumn, speed: float | None) -> Text:
+        return Text("" if speed is None else f"{speed:.0f} inst")
+
+    class InstanceLegacyColumn(TaskProgressColumn):
+        pass
+
+    setattr(InstanceLegacyColumn, "render_speed", _instance_legacy)
+
+    def _pos_only(
+        cls: type[TaskProgressColumn], speed: float | None, ascii_only: bool = False, /
+    ) -> Text:
+        return Text("" if speed is None else f"{speed:.0f} posonly({ascii_only})")
+
+    class PosOnlyColumn(TaskProgressColumn):
+        pass
+
+    setattr(PosOnlyColumn, "render_speed", classmethod(_pos_only))
+
+    def _first_arg_ascii_only(
+        cls: type[TaskProgressColumn], ascii_only: float | None
+    ) -> Text:
+        return Text("" if ascii_only is None else f"{ascii_only:.0f} named")
+
+    class FirstArgAsciiOnlyColumn(TaskProgressColumn):
+        pass
+
+    setattr(FirstArgAsciiOnlyColumn, "render_speed", classmethod(_first_arg_ascii_only))
+
+    class KwargsSpeedColumn(TaskProgressColumn):
+        @classmethod
+        def render_speed(cls, speed: float | None, **kwargs: object) -> Text:
+            if speed is None:
+                return Text("")
+            present = "ascii_only" in kwargs
+            return Text(f"{speed:.0f} kwargs({present},{kwargs.get('ascii_only')})")
+
+    class PosOrKwSpeedColumn(TaskProgressColumn):
+        @classmethod
+        def render_speed(cls, speed: float | None, ascii_only: bool = False) -> Text:
+            if speed is None:
+                return Text("")
+            return Text(f"{speed:.0f} posorkw({ascii_only})")
+
+    class InheritedSpeedColumn(TaskProgressColumn):
+        pass
+
+    class BuggyAsciiAwareColumn(TaskProgressColumn):
+        @classmethod
+        def render_speed(cls, speed: float | None, *, ascii_only: bool = False) -> Text:
+            raise TypeError(f"internal user bug ({ascii_only})")
+
+    def _buggy_legacy(cls: type[TaskProgressColumn], speed: float | None) -> Text:
+        raise TypeError("legacy user bug")
+
+    class BuggyLegacyColumn(TaskProgressColumn):
+        pass
+
+    setattr(BuggyLegacyColumn, "render_speed", classmethod(_buggy_legacy))
+
+    assert render_on(StaticLegacyColumn(show_speed=True), "gbk", task) == "5000 static"
+    assert (
+        render_on(StaticLegacyColumn(show_speed=True), "utf-8", task) == "5000 static"
+    )
+    assert render_on(InstanceLegacyColumn(show_speed=True), "gbk", task) == "5000 inst"
+    assert (
+        render_on(InstanceLegacyColumn(show_speed=True), "utf-8", task) == "5000 inst"
+    )
+
+    instance_patched = TaskProgressColumn(show_speed=True)
+    setattr(instance_patched, "render_speed", _static_legacy)
+    assert render_on(instance_patched, "gbk", task) == "5000 static"
+
+    assert (
+        render_on(PosOnlyColumn(show_speed=True), "gbk", task) == "5000 posonly(False)"
+    )
+    assert (
+        render_on(FirstArgAsciiOnlyColumn(show_speed=True), "gbk", task) == "5000 named"
+    )
+    assert (
+        render_on(KwargsSpeedColumn(show_speed=True), "gbk", task)
+        == "5000 kwargs(True,True)"
+    )
+    assert (
+        render_on(KwargsSpeedColumn(show_speed=True), "utf-8", task)
+        == "5000 kwargs(False,None)"
+    )
+    assert (
+        render_on(PosOrKwSpeedColumn(show_speed=True), "gbk", task)
+        == "5000 posorkw(True)"
+    )
+    assert (
+        render_on(PosOrKwSpeedColumn(show_speed=True), "utf-8", task)
+        == "5000 posorkw(False)"
+    )
+    assert (
+        render_on(InheritedSpeedColumn(show_speed=True), "gbk", task) == "5.0x10^3 it/s"
+    )
+    assert (
+        render_on(InheritedSpeedColumn(show_speed=True), "utf-8", task)
+        == "5.0×10³ it/s"
+    )
+
+    with pytest.raises(TypeError, match=r"internal user bug \(True\)"):
+        render_on(BuggyAsciiAwareColumn(show_speed=True), "gbk", task)
+    with pytest.raises(TypeError, match="legacy user bug"):
+        render_on(BuggyLegacyColumn(show_speed=True), "gbk", task)
+
+    def _patched_cls_legacy(cls: type[TaskProgressColumn], speed: float | None) -> Text:
+        return Text("" if speed is None else f"{speed:.0f} patched")
+
+    monkeypatch.setattr(
+        TaskProgressColumn, "render_speed", classmethod(_patched_cls_legacy)
+    )
+    assert render_on(TaskProgressColumn(show_speed=True), "gbk", task) == "5000 patched"
+
+
+def test_task_progress_column_show_speed_toggle_and_no_options_lookup() -> None:
+    """Toggling show_speed invalidates max_refresh cache on GBK, and rendering avoids console.options lookups."""
+    from rich.progress import Task, TaskID
+
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    raw = io.BytesIO()
+    wrapper = io.TextIOWrapper(raw, encoding="gbk", errors="strict")
+    console = Console(
+        file=wrapper,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    col = TaskProgressColumn(text_format_no_percentage="--", show_speed=True)
+    col.max_refresh = 60.0
+    task = Task(
+        TaskID(4),
+        "中文任务",
+        total=None,
+        completed=0,
+        finished_speed=5_000.0,
+        _get_time=clock,
+    )
+    progress = Progress(col, console=console, get_time=clock, auto_refresh=False)
+
+    console.print(progress.make_tasks_table([task]))
+    now = 1.0
+    col.show_speed = False
+    console.print(progress.make_tasks_table([task]))
+    now = 2.0
+    col.show_speed = True
+    console.print(progress.make_tasks_table([task]))
+    now = 3.0
+    task.finished_speed = 9_000.0
+    console.print(progress.make_tasks_table([task]))
+    now = 4.0
+    col.show_speed = False
+    console.print(progress.make_tasks_table([task]))
+    col.show_speed = True
+    console.print(progress.make_tasks_table([task]))
+
+    wrapper.flush()
+    assert raw.getvalue().decode("gbk").splitlines() == [
+        "5.0x10^3 it/s",
+        "--",
+        "5.0x10^3 it/s",
+        "5.0x10^3 it/s",
+        "--",
+        "9.0x10^3 it/s",
+    ]
+    assert set(col._render_mode_cache.keys()) == set(col._renderable_cache.keys())
+
+    class _NoOptionsConsole(Console):
+        def __init__(self, forced_encoding: str) -> None:
+            self._forced_encoding = forced_encoding
+            self.options_calls = 0
+            super().__init__(
+                file=io.StringIO(),
+                width=80,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+
+        @property
+        def encoding(self) -> str:
+            return self._forced_encoding
+
+        @property
+        def options(self) -> ConsoleOptions:
+            self.options_calls += 1
+            raise AssertionError("console.options must not be accessed per task")
+
+    for enc, expected in [
+        ("GBK", "9.0x10^3 it/s"),
+        ("CP936", "9.0x10^3 it/s"),
+        ("UTF-8", "9.0×10³ it/s"),
+        ("CP65001", "9.0×10³ it/s"),
+    ]:
+        no_opt_console = _NoOptionsConsole(enc)
+        col_direct = TaskProgressColumn(show_speed=True)
+        col_direct.max_refresh = 60.0
+        rendered = col_direct._call_with_console(task, no_opt_console)
+        assert isinstance(rendered, Text) and rendered.plain == expected
+        assert no_opt_console.options_calls == 0

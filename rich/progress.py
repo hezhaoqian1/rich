@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import io
 import typing
 import warnings
@@ -942,7 +943,7 @@ class SpinnerColumn(ProgressColumn):
         return text
 
 
-_TextRenderMode = tuple[bool, bool, EmojiVariant | None]
+_TextRenderMode = tuple[bool, bool, EmojiVariant | None, bool]
 
 
 class TextColumn(ProgressColumn):
@@ -977,13 +978,13 @@ class TextColumn(ProgressColumn):
 
     def _get_render_mode(self, console: Console | None = None) -> _TextRenderMode:
         if not self.markup:
-            return (False, False, None)
+            return (False, False, None, False)
         if console is None:
-            return (True, True, None)
+            return (True, True, None, False)
         markup_enabled = bool(console._markup) if self._markup is None else True
         emoji_enabled = bool(console._emoji)
         emoji_variant = console._emoji_variant if emoji_enabled else None
-        return (markup_enabled, emoji_enabled, emoji_variant)
+        return (markup_enabled, emoji_enabled, emoji_variant, False)
 
     def _call_with_mode(
         self,
@@ -1095,6 +1096,29 @@ class TimeElapsedColumn(ProgressColumn):
         return Text(str(delta), style="progress.elapsed")
 
 
+def _is_ascii_only(console: Console) -> bool:
+    """Check whether a console's encoding requires ASCII-only output."""
+    encoding = console.encoding.lower()
+    return not (encoding.startswith("utf") or encoding == "cp65001")
+
+
+def _accepts_ascii_only(func: Callable[..., object]) -> bool:
+    """Return True if ``func`` can be called with ``(speed, ascii_only=True)``."""
+    try:
+        parameters = inspect.signature(func).parameters
+    except (ValueError, TypeError):
+        return False
+    ascii_param = parameters.get("ascii_only")
+    if ascii_param is not None:
+        if ascii_param.kind is inspect.Parameter.KEYWORD_ONLY:
+            return True
+        if ascii_param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD:
+            return next(iter(parameters)) != "ascii_only"
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+    )
+
+
 class TaskProgressColumn(TextColumn):
     """Show task progress as a percentage.
 
@@ -1131,12 +1155,20 @@ class TaskProgressColumn(TextColumn):
             table_column=table_column,
         )
 
+    def _get_render_mode(self, console: Console | None = None) -> _TextRenderMode:
+        markup_enabled, emoji_enabled, emoji_variant, _ = super()._get_render_mode(
+            console
+        )
+        ascii_only = console is not None and self.show_speed and _is_ascii_only(console)
+        return (markup_enabled, emoji_enabled, emoji_variant, ascii_only)
+
     @classmethod
-    def render_speed(cls, speed: float | None) -> Text:
+    def render_speed(cls, speed: float | None, *, ascii_only: bool = False) -> Text:
         """Render the speed in iterations per second.
 
         Args:
-            task (Task): A Task object.
+            speed (float | None): Speed in iterations per second, or None if unknown.
+            ascii_only (bool, optional): Use ASCII-only unit suffixes. Defaults to False.
 
         Returns:
             Text: Text object containing the task speed.
@@ -1145,7 +1177,11 @@ class TaskProgressColumn(TextColumn):
             return Text("", style="progress.percentage")
         unit, suffix = filesize.pick_unit_and_suffix(
             int(speed),
-            ["", "×10³", "×10⁶", "×10⁹", "×10¹²"],
+            (
+                ["", "x10^3", "x10^6", "x10^9", "x10^12"]
+                if ascii_only
+                else ["", "×10³", "×10⁶", "×10⁹", "×10¹²"]
+            ),
             1000,
         )
         data_speed = speed / unit
@@ -1155,11 +1191,32 @@ class TaskProgressColumn(TextColumn):
         self, task: "Task", console: Console | None = None
     ) -> Text:
         if task.total is None and self.show_speed:
-            return self.render_speed(task.finished_speed or task.speed)
+            speed = task.finished_speed or task.speed
+            if console is not None and _is_ascii_only(console):
+                if _uses_default_render_speed(self):
+                    return self.render_speed(speed, ascii_only=True)
+                render_speed = self.render_speed
+                if _accepts_ascii_only(render_speed):
+                    return render_speed(speed, ascii_only=True)
+                return render_speed(speed)
+            return self.render_speed(speed)
         text_format = (
             self.text_format_no_percentage if task.total is None else self.text_format
         )
         return self._format_text(text_format, task, console)
+
+
+_BASE_RENDER_SPEED: object = TaskProgressColumn.__dict__["render_speed"]
+
+
+def _uses_default_render_speed(column: TaskProgressColumn) -> bool:
+    """Return True if ``column`` uses unmodified ``TaskProgressColumn.render_speed``."""
+    if "render_speed" in column.__dict__:
+        return False
+    for cls in type(column).__mro__:
+        if "render_speed" in cls.__dict__:
+            return cls.__dict__["render_speed"] is _BASE_RENDER_SPEED
+    return False
 
 
 class TimeRemainingColumn(ProgressColumn):
