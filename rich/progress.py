@@ -590,6 +590,7 @@ _SpinnerTextCacheKey = tuple[str, int | None]
 _SpinnerCompactCache = tuple[
     tuple[
         str,
+        bool,
         _SpinnerTextCacheKey | None,
         _SpinnerTextCacheKey,
         _SpinnerFramesCacheKey,
@@ -853,6 +854,7 @@ class SpinnerColumn(ProgressColumn):
     """
 
     _compact_wide_cache: _SpinnerCompactCache | None = None
+    _ascii_mode_cache: dict[TaskID, bool] | None = None
 
     def __init__(
         self,
@@ -869,9 +871,25 @@ class SpinnerColumn(ProgressColumn):
             else finished_text
         )
         self._compact_wide_cache = None
+        self._ascii_mode_cache = {}
         super().__init__(table_column=table_column)
 
-    def _should_use_compact_no_wrap(self) -> bool:
+    def _get_ascii_frames(self) -> Sequence[str] | None:
+        """Return effective ASCII-safe frames when using the default Spinner.render."""
+        spinner: object = self.spinner
+        if (
+            isinstance(spinner, Spinner)
+            and type(spinner).render is Spinner.render
+            and "render" not in spinner.__dict__
+        ):
+            raw_frames: Sequence[object] = spinner.frames
+            if isinstance(raw_frames, str) or all(
+                isinstance(frame, str) for frame in raw_frames
+            ):
+                return spinner._get_frames(True)
+        return None
+
+    def _should_use_compact_no_wrap(self, *, ascii_only: bool = False) -> bool:
         """Return cached decision on whether default Column should use no_wrap=True."""
         finished_text: RenderableType = self.finished_text
         finished_key = _extract_plain_and_tab_size(finished_text)
@@ -885,13 +903,22 @@ class SpinnerColumn(ProgressColumn):
             if text_key is None:
                 return False
 
-        frames: Sequence[RenderableType] = self.spinner.frames
+        ascii_frames = self._get_ascii_frames() if ascii_only else None
+        frames: Sequence[RenderableType] = (
+            self.spinner.frames if ascii_frames is None else ascii_frames
+        )
         unicode_version = _resolve_unicode_version("auto")
 
         cached = self._compact_wide_cache
         if cached is not None:
             cached_key, cached_result = cached
-            if cached_key == (unicode_version, text_key, finished_key, frames):
+            if cached_key == (
+                unicode_version,
+                ascii_only,
+                text_key,
+                finished_key,
+                frames,
+            ):
                 return cached_result
 
         result = _compute_compact_wide(
@@ -907,7 +934,10 @@ class SpinnerColumn(ProgressColumn):
                 frames_snapshot = tuple(strs) if isinstance(frames, tuple) else strs
 
         self._compact_wide_cache = (
-            ((unicode_version, text_key, finished_key, frames_snapshot), result)
+            (
+                (unicode_version, ascii_only, text_key, finished_key, frames_snapshot),
+                result,
+            )
             if frames_snapshot is not None
             else None
         )
@@ -934,13 +964,49 @@ class SpinnerColumn(ProgressColumn):
         """
         self.spinner = Spinner(spinner_name, style=spinner_style, speed=speed)
 
-    def render(self, task: "Task") -> RenderableType:
-        text = (
-            self.finished_text
-            if task.finished
-            else self.spinner.render(task.get_time())
+    def _call_with_ascii_mode(
+        self,
+        task: "Task",
+        render: Callable[["Task"], RenderableType],
+        ascii_only: bool,
+    ) -> RenderableType:
+        mode_cache = self._ascii_mode_cache
+        if mode_cache is None:
+            mode_cache = {}
+            self._ascii_mode_cache = mode_cache
+        if not self._renderable_cache and mode_cache:
+            mode_cache.clear()
+        if mode_cache.get(task.id) != ascii_only:
+            self._renderable_cache.pop(task.id, None)
+            mode_cache.pop(task.id, None)
+        renderable = super()._call_with_render(task, render)
+        mode_cache[task.id] = ascii_only
+        return renderable
+
+    def _call_with_render(
+        self, task: "Task", render: Callable[["Task"], RenderableType]
+    ) -> RenderableType:
+        return self._call_with_ascii_mode(task, render, False)
+
+    def _call_with_console(self, task: "Task", console: Console) -> RenderableType:
+        ascii_only = _is_ascii_only(console)
+        return self._call_with_ascii_mode(
+            task,
+            lambda current_task: self._render_with_ascii(current_task, ascii_only),
+            ascii_only,
         )
-        return text
+
+    def _render_with_ascii(self, task: "Task", ascii_only: bool) -> RenderableType:
+        if task.finished:
+            return self.finished_text
+        if ascii_only:
+            frames = self._get_ascii_frames()
+            if frames is not None and frames is not self.spinner.frames:
+                return self.spinner._render(task.get_time(), frames)
+        return self.spinner.render(task.get_time())
+
+    def render(self, task: "Task") -> RenderableType:
+        return self._render_with_ascii(task, False)
 
 
 _TextRenderMode = tuple[bool, bool, EmojiVariant | None, bool]
@@ -2020,6 +2086,12 @@ class Progress(JupyterMixin):
             and type(column).render is TextColumn.render
         ):
             return column._call_with_console(task, self.console)
+        if (
+            isinstance(column, SpinnerColumn)
+            and type(column).__call__ is ProgressColumn.__call__
+            and type(column).render is SpinnerColumn.render
+        ):
+            return column._call_with_console(task, self.console)
         return column(task)
 
     def make_tasks_table(self, tasks: Iterable[Task]) -> Table:
@@ -2033,6 +2105,7 @@ class Progress(JupyterMixin):
         """
         table_columns: list[Column] = []
         soft_no_wrap_columns: list[int] = []
+        ascii_only = hasattr(self, "live") and _is_ascii_only(self.console)
         for index, _column in enumerate(self.columns):
             if isinstance(_column, str):
                 table_columns.append(Column(no_wrap=True))
@@ -2041,7 +2114,13 @@ class Progress(JupyterMixin):
                 and _column._table_column is None
                 and type(_column).get_table_column is SpinnerColumn.get_table_column
             ):
-                compact = _column._should_use_compact_no_wrap()
+                compact = _column._should_use_compact_no_wrap(
+                    ascii_only=(
+                        ascii_only
+                        and type(_column).__call__ is ProgressColumn.__call__
+                        and type(_column).render is SpinnerColumn.render
+                    )
+                )
                 table_columns.append(Column(no_wrap=compact))
                 if compact:
                     soft_no_wrap_columns.append(index)

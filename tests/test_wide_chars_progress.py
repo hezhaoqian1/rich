@@ -4176,3 +4176,484 @@ def test_task_progress_column_show_speed_toggle_and_no_options_lookup() -> None:
         rendered = col_direct._call_with_console(task, no_opt_console)
         assert isinstance(rendered, Text) and rendered.plain == expected
         assert no_opt_console.options_calls == 0
+
+
+@pytest.mark.parametrize(
+    "encoding,description,finished_badge,expect_ascii",
+    [
+        ("gbk", "正在处理中文任务", "完成", True),
+        ("cp936", "正在处理中文任务", "完成", True),
+        ("cp1252", "Processing task", "OK", True),
+        ("ascii", "Processing task", "OK", True),
+        ("utf-8", "正在处理中文任务", "完成", False),
+        ("cp65001", "正在处理中文任务", "完成", False),
+    ],
+)
+def test_spinner_column_encoding_fallback_and_standalone_unchanged(
+    encoding: str,
+    description: str,
+    finished_badge: str,
+    expect_ascii: bool,
+) -> None:
+    """SpinnerColumn falls back to ASCII line frames on ascii_only consoles while preserving UTF-8/cp65001 and standalone render()."""
+    from rich.progress import Task, TaskID
+
+    def make_console() -> (
+        tuple[
+            io.BytesIO | None, io.TextIOWrapper | None, _CP65001StringIO | None, Console
+        ]
+    ):
+        if encoding == "cp65001":
+            cp_buf = _CP65001StringIO()
+            console = Console(
+                file=cp_buf,
+                width=80,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+            return None, None, cp_buf, console
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+        console = Console(
+            file=wrapper,
+            width=80,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        return raw, wrapper, None, console
+
+    def read_output(
+        raw: io.BytesIO | None,
+        wrapper: io.TextIOWrapper | None,
+        cp_buf: _CP65001StringIO | None,
+    ) -> str:
+        if wrapper is not None and raw is not None:
+            wrapper.flush()
+            return raw.getvalue().decode(encoding)
+        assert cp_buf is not None
+        return cp_buf.getvalue()
+
+    # Default "dots" spinner across 4 frame ticks + finished task + default columns.
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    raw, wrapper, cp_buf, console = make_console()
+    dots_col = SpinnerColumn(finished_text=finished_badge)
+    orig_frames = list(dots_col.spinner.frames)
+    progress = Progress(
+        dots_col,
+        *Progress.get_default_columns(),
+        console=console,
+        get_time=clock,
+        auto_refresh=False,
+    )
+    task_id = progress.add_task(description, total=100, completed=50)
+    for tick in range(4):
+        now = tick * 0.08 + 0.01
+        console.print(progress.get_renderable())
+    progress.update(task_id, completed=100)
+    console.print(progress.get_renderable())
+
+    lines = read_output(raw, wrapper, cp_buf).splitlines()
+    assert len(lines) == 5
+    expected_frames = ["-", "\\", "|", "/"] if expect_ascii else ["⠋", "⠙", "⠹", "⠸"]
+    for line, expected_frame in zip(lines[:4], expected_frames):
+        assert line.startswith(f"{expected_frame} {description}")
+    assert lines[4].startswith(f"{finished_badge} {description}")
+    assert list(dots_col.spinner.frames) == orig_frames
+
+    # Default finished_text=" " also encodes cleanly.
+    raw_def, wrap_def, cp_def, c_def = make_console()
+    p_def = Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}"),
+        console=c_def,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    tid_def = p_def.add_task(description, total=100, completed=100)
+    assert p_def.tasks[0].id == tid_def
+    c_def.print(p_def.get_renderable())
+    assert description in read_output(raw_def, wrap_def, cp_def)
+
+    # Wide emoji "earth" spinner falls back to "-" on ascii_only, keeps "🌍" on UTF-8/cp65001.
+    raw_e, wrap_e, cp_e, c_e = make_console()
+    earth_col = SpinnerColumn("earth")
+    p_e = Progress(
+        earth_col,
+        TextColumn("{task.description}"),
+        console=c_e,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    p_e.add_task(description, total=100, completed=10)
+    c_e.print(p_e.get_renderable())
+    earth_out = read_output(raw_e, wrap_e, cp_e).rstrip("\r\n")
+    expected_earth = f"- {description}" if expect_ascii else f"🌍  {description}"
+    assert earth_out == expected_earth
+
+    # Already-ASCII "bouncingBar" keeps its own frames without substituting "line".
+    raw_b, wrap_b, cp_b, c_b = make_console()
+    bar_col = SpinnerColumn("bouncingBar")
+    p_b = Progress(
+        bar_col,
+        TextColumn("{task.description}"),
+        console=c_b,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    p_b.add_task(description, total=100, completed=10)
+    c_b.print(p_b.get_renderable())
+    assert read_output(raw_b, wrap_b, cp_b).rstrip("\r\n") == f"[    ] {description}"
+
+    # Style and standalone SpinnerColumn.render(task) remain unchanged.
+    standalone_task = Task(
+        TaskID(0), description, total=100, completed=0, _get_time=lambda: 0.0
+    )
+    standalone_dots = SpinnerColumn().render(standalone_task)
+    assert isinstance(standalone_dots, Text)
+    assert standalone_dots.plain == "⠋"
+    assert standalone_dots.style == "progress.spinner"
+    rendered_gbk_cell = dots_col._call_with_console(standalone_task, console)
+    assert isinstance(rendered_gbk_cell, Text)
+    assert rendered_gbk_cell.style == "progress.spinner"
+    standalone_earth = earth_col.render(standalone_task)
+    assert isinstance(standalone_earth, Text) and standalone_earth.plain == "🌍 "
+
+
+def test_spinner_column_legacy_windows_utf8_preserves_unicode() -> None:
+    """legacy_windows=True on UTF-8 / cp65001 consoles keeps Unicode spinner frames (never gated on legacy_windows)."""
+    for buf in (io.StringIO(), _CP65001StringIO()):
+        console = Console(
+            file=buf,
+            width=80,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=True,
+            _environ={},
+        )
+        progress = Progress(
+            SpinnerColumn("dots"),
+            SpinnerColumn("earth"),
+            TextColumn("{task.description}"),
+            console=console,
+            get_time=lambda: 0.0,
+            auto_refresh=False,
+        )
+        progress.add_task("中文任务", total=100, completed=25)
+        console.print(progress.get_renderable())
+        assert buf.getvalue().rstrip("\r\n") == "⠋ 🌍  中文任务"
+
+
+def test_spinner_column_compact_no_wrap_respects_ascii_only_and_cache() -> None:
+    """make_tasks_table computes compact no_wrap using effective ASCII frames on GBK and caches by ascii_only."""
+    raw_gbk = io.BytesIO()
+    wrap_gbk = io.TextIOWrapper(raw_gbk, encoding="gbk", errors="strict")
+    c_gbk = Console(
+        file=wrap_gbk,
+        width=60,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    buf_utf8 = io.StringIO()
+    c_utf8 = Console(
+        file=buf_utf8,
+        width=60,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+
+    # Shared "earth" column alternates UTF-8 (no_wrap=True, _ProgressTable) <-> GBK (no_wrap=False, plain Table).
+    earth_col = SpinnerColumn("earth")
+    p_utf8 = Progress(
+        earth_col,
+        TextColumn("{task.description}"),
+        console=c_utf8,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    p_gbk = Progress(
+        earth_col,
+        TextColumn("{task.description}"),
+        console=c_gbk,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    p_utf8.add_task("正在同步", total=100, completed=10)
+    p_gbk.add_task("正在同步", total=100, completed=10)
+
+    t_utf8_1 = p_utf8.make_tasks_table(p_utf8.tasks)
+    assert isinstance(t_utf8_1, _ProgressTable)
+    assert t_utf8_1.columns[0].no_wrap is True
+
+    t_gbk_1 = p_gbk.make_tasks_table(p_gbk.tasks)
+    assert type(t_gbk_1) is Table
+    assert t_gbk_1.columns[0].no_wrap is False
+
+    t_utf8_2 = p_utf8.make_tasks_table(p_utf8.tasks)
+    assert isinstance(t_utf8_2, _ProgressTable)
+    assert t_utf8_2.columns[0].no_wrap is True
+
+    t_gbk_2 = p_gbk.make_tasks_table(p_gbk.tasks)
+    assert type(t_gbk_2) is Table
+    assert t_gbk_2.columns[0].no_wrap is False
+    assert earth_col.get_table_column().no_wrap is True
+
+    c_gbk.print(t_gbk_2)
+    wrap_gbk.flush()
+    assert raw_gbk.getvalue().decode("gbk").rstrip("\r\n") == "- 正在同步"
+
+    # Compact wide CJK finished_text stays protected on GBK even when active spinner falls back to 1-cell ASCII.
+    earth_cjk = SpinnerColumn("earth", finished_text="完成")
+    p_gbk_cjk = Progress(
+        earth_cjk,
+        TextColumn("{task.description}"),
+        console=c_gbk,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    assert p_gbk_cjk.make_tasks_table([]).columns[0].no_wrap is True
+
+    # Wide 20-cell "material" with compact CJK finished_text becomes compact-protected on GBK (1-cell fallback).
+    material_cjk = SpinnerColumn("material", finished_text="完成")
+    p_utf8_mat = Progress(
+        material_cjk,
+        TextColumn("{task.description}"),
+        console=c_utf8,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    p_gbk_mat = Progress(
+        material_cjk,
+        TextColumn("{task.description}"),
+        console=c_gbk,
+        get_time=lambda: 0.0,
+        auto_refresh=False,
+    )
+    assert p_utf8_mat.make_tasks_table([]).columns[0].no_wrap is False
+    assert p_gbk_mat.make_tasks_table([]).columns[0].no_wrap is True
+
+    # Non-str mutated frames do not raise AttributeError when ascii_only=True.
+    panel_col = SpinnerColumn("earth")
+    setattr(panel_col.spinner, "frames", [Panel("x")])
+    p_gbk_panel = Progress(
+        panel_col, console=c_gbk, get_time=lambda: 0.0, auto_refresh=False
+    )
+    assert p_gbk_panel.make_tasks_table([]).columns[0].no_wrap is False
+
+
+def test_spinner_column_max_refresh_cache_isolation_and_hygiene() -> None:
+    """max_refresh cache isolates UTF-8, GBK, and standalone SpinnerColumn renders without leaking Console refs or stale keys."""
+    from rich.progress import Task, TaskID
+
+    now = 0.0
+
+    def clock() -> float:
+        return now
+
+    raw_gbk = io.BytesIO()
+    wrap_gbk = io.TextIOWrapper(raw_gbk, encoding="gbk", errors="strict")
+    c_gbk = Console(
+        file=wrap_gbk,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    buf_utf8 = io.StringIO()
+    c_utf8 = Console(
+        file=buf_utf8,
+        width=80,
+        force_terminal=False,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+
+    col = SpinnerColumn("dots")
+    col.max_refresh = 60.0
+    task = Task(TaskID(0), "中文任务", total=100, completed=0, _get_time=clock)
+    p_utf8 = Progress(col, console=c_utf8, get_time=clock, auto_refresh=False)
+    p_gbk = Progress(col, console=c_gbk, get_time=clock, auto_refresh=False)
+
+    # UTF-8 -> GBK -> UTF-8 -> GBK -> standalone -> GBK all within max_refresh.
+    c_utf8.print(p_utf8.make_tasks_table([task]))
+    c_gbk.print(p_gbk.make_tasks_table([task]))
+    c_utf8.print(p_utf8.make_tasks_table([task]))
+    c_gbk.print(p_gbk.make_tasks_table([task]))
+    standalone = col(task)
+    assert isinstance(standalone, Text) and standalone.plain == "⠋"
+    c_gbk.print(p_gbk.make_tasks_table([task]))
+
+    # Same GBK mode within max_refresh is a cache hit even as clock advances to next frame.
+    now = 0.09
+    c_gbk.print(p_gbk.make_tasks_table([task]))
+
+    # Advancing past max_refresh renders the fresh ASCII frame (60.09 / 0.08 = 751.125 -> 751 % 4 == 3 -> "/").
+    now = 60.09
+    c_gbk.print(p_gbk.make_tasks_table([task]))
+
+    wrap_gbk.flush()
+    assert buf_utf8.getvalue().splitlines() == ["⠋", "⠋"]
+    gbk_lines = raw_gbk.getvalue().decode("gbk").splitlines()
+    assert gbk_lines[:4] == ["-", "-", "-", "-"]
+    assert gbk_lines[4] == "/"
+
+    assert col._ascii_mode_cache is not None
+    assert set(col._ascii_mode_cache.keys()) == set(col._renderable_cache.keys())
+    assert all(type(val) is bool for val in col._ascii_mode_cache.values())
+
+    # Exception during mode switch leaves neither cache holding a stale entry.
+    c_utf8.print(p_utf8.make_tasks_table([task]))
+    saved_frames = list(col.spinner.frames)
+    col.spinner.frames = []
+    with pytest.raises(ZeroDivisionError):
+        p_gbk.make_tasks_table([task])
+    assert TaskID(0) not in col._renderable_cache
+    assert TaskID(0) not in col._ascii_mode_cache
+
+    # Clearing _renderable_cache clears _ascii_mode_cache on next render.
+    col.spinner.frames = saved_frames
+    task_other = Task(TaskID(1), "任务二", total=100, completed=0, _get_time=clock)
+    p_gbk.make_tasks_table([task_other])
+    assert set(col._ascii_mode_cache.keys()) == {TaskID(1)}
+    col._renderable_cache.clear()
+    p_utf8.make_tasks_table([task])
+    assert set(col._ascii_mode_cache.keys()) == {TaskID(0)}
+    assert set(col._renderable_cache.keys()) == {TaskID(0)}
+
+
+def test_spinner_column_subclasses_and_no_options_lookup() -> None:
+    """SpinnerColumn/Spinner render overrides are preserved, inherited subclasses fall back, and console.options is never accessed."""
+    from rich.progress import Task, TaskID
+
+    def render_gbk(column: SpinnerColumn) -> tuple[Table, str]:
+        raw = io.BytesIO()
+        wrapper = io.TextIOWrapper(raw, encoding="gbk", errors="strict")
+        console = Console(
+            file=wrapper,
+            width=80,
+            force_terminal=False,
+            color_system=None,
+            legacy_windows=False,
+            _environ={},
+        )
+        progress = Progress(
+            column, console=console, get_time=lambda: 0.0, auto_refresh=False
+        )
+        progress.add_task("任务", total=100, completed=0)
+        table = progress.make_tasks_table(progress.tasks)
+        console.print(table)
+        wrapper.flush()
+        return table, raw.getvalue().decode("gbk").rstrip("\r\n")
+
+    class CustomRenderColumn(SpinnerColumn):
+        def render(self, task: Task) -> Text:
+            return Text("CUSTOM_COL")
+
+    class CustomCallColumn(SpinnerColumn):
+        def __call__(self, task: Task) -> Text:
+            return Text("CUSTOM_CALL")
+
+    class InheritedSpinnerColumn(SpinnerColumn):
+        pass
+
+    class CustomRenderSpinner(Spinner):
+        def render(self, time: float) -> Text:
+            return Text("CUSTOM_SPINNER")
+
+    class CustomFramesSpinner(Spinner):
+        def _get_frames(self, ascii_only: bool) -> tuple[str, ...]:
+            return ("*", "+") if ascii_only else ("⠋", "⠙")
+
+    t_custom_col, out_custom_col = render_gbk(CustomRenderColumn("earth"))
+    assert out_custom_col == "CUSTOM_COL"
+    assert t_custom_col.columns[0].no_wrap is True
+
+    _, out_custom_call = render_gbk(CustomCallColumn("dots"))
+    assert out_custom_call == "CUSTOM_CALL"
+
+    t_inherited, out_inherited = render_gbk(InheritedSpinnerColumn("earth"))
+    assert out_inherited == "-"
+    assert t_inherited.columns[0].no_wrap is False
+
+    custom_spinner_col = SpinnerColumn("earth")
+    custom_spinner_col.spinner = CustomRenderSpinner("earth")
+    t_custom_sp, out_custom_sp = render_gbk(custom_spinner_col)
+    assert out_custom_sp == "CUSTOM_SPINNER"
+    assert t_custom_sp.columns[0].no_wrap is True
+
+    patched_spinner_col = SpinnerColumn("dots")
+    setattr(patched_spinner_col.spinner, "render", lambda _time: Text("PATCHED"))
+    _, out_patched = render_gbk(patched_spinner_col)
+    assert out_patched == "PATCHED"
+
+    custom_frames_col = SpinnerColumn("dots")
+    custom_frames_col.spinner = CustomFramesSpinner("dots")
+    _, out_custom_frames = render_gbk(custom_frames_col)
+    assert out_custom_frames == "*"
+
+    class BypassInitColumn(SpinnerColumn):
+        def __init__(self) -> None:
+            ProgressColumn.__init__(self, table_column=None)
+            self.spinner = Spinner("earth")
+            self.finished_text = Text(" ")
+
+    t_bypass, out_bypass = render_gbk(BypassInitColumn())
+    assert out_bypass == "-"
+    assert t_bypass.columns[0].no_wrap is False
+
+    class _NoOptionsConsole(Console):
+        def __init__(self, forced_encoding: str) -> None:
+            self._forced_encoding = forced_encoding
+            self.options_calls = 0
+            super().__init__(
+                file=io.StringIO(),
+                width=80,
+                force_terminal=False,
+                color_system=None,
+                legacy_windows=False,
+                _environ={},
+            )
+
+        @property
+        def encoding(self) -> str:
+            return self._forced_encoding
+
+        @property
+        def options(self) -> ConsoleOptions:
+            self.options_calls += 1
+            raise AssertionError("console.options must not be accessed per task")
+
+    task = Task(TaskID(5), "任务", total=100, completed=0, _get_time=lambda: 0.0)
+    for enc, expected, expected_no_wrap in [
+        ("GBK", "-", False),
+        ("CP936", "-", False),
+        ("UTF-8", "🌍 ", True),
+        ("CP65001", "🌍 ", True),
+    ]:
+        no_opt_console = _NoOptionsConsole(enc)
+        col_direct = SpinnerColumn("earth")
+        col_direct.max_refresh = 60.0
+        progress = Progress(
+            col_direct,
+            console=no_opt_console,
+            get_time=lambda: 0.0,
+            auto_refresh=False,
+        )
+        table = progress.make_tasks_table([task])
+        assert table.columns[0].no_wrap is expected_no_wrap
+        rendered = col_direct._call_with_console(task, no_opt_console)
+        assert isinstance(rendered, Text) and rendered.plain == expected
+        assert no_opt_console.options_calls == 0
