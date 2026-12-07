@@ -16,7 +16,7 @@ from rich import _windows, console as rich_console, jupyter as rich_jupyter
 from rich._log_render import LogRender, _file_link_uri
 from rich._unicode_data._versions import VERSIONS
 from rich._windows import WindowsConsoleFeatures
-from rich.cells import cell_len
+from rich.cells import cell_len, split_graphemes
 from rich.color import Color, ColorParseError, ColorTriplet, ColorType
 from rich.console import (
     Console,
@@ -3993,3 +3993,621 @@ def test_export_svg_cross_segment_graphemes_all_unicode_versions(
         assert nl_xs == [pytest.approx(width * char_width)]
         total_rect_w = sum(w for _fill, _x, w in rects)
         assert total_rect_w == pytest.approx(expected_cells * char_width)
+
+
+_HTML_SPLIT_GRAPHEME_CASES: tuple[tuple[str, str, str, str], ...] = (
+    *((name, p1, p2, glyph) for name, p1, p2, glyph, _ in _SPLIT_GRAPHEME_CASES),
+    ("zwj_after", "👩\u200d", "💻", "👩\u200d💻"),
+    ("cjk_combining", "中", "\u0301", "中\u0301"),
+    ("cjk_ivs", "葛", "\U000e0100", "葛\U000e0100"),
+    ("keycap", "1", "\ufe0f\u20e3", "1\ufe0f\u20e3"),
+)
+
+
+@pytest.mark.parametrize("inline_styles", [False, True])
+@pytest.mark.parametrize(
+    "case_name,part1,part2,expected_glyph", _HTML_SPLIT_GRAPHEME_CASES
+)
+def test_export_html_coalesces_cross_segment_graphemes(
+    monkeypatch: pytest.MonkeyPatch,
+    inline_styles: bool,
+    case_name: str,
+    part1: str,
+    part2: str,
+    expected_glyph: str,
+) -> None:
+    """export_html coalesces cross-segment emoji/CJK graphemes onto the leading segment style."""
+    del case_name
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    red = Style(color="red")
+    blue = Style(color="blue")
+    white = Style(color="white")
+    red_css = red.get_html_style(DEFAULT_TERMINAL_THEME)
+    blue_css = blue.get_html_style(DEFAULT_TERMINAL_THEME)
+    white_css = white.get_html_style(DEFAULT_TERMINAL_THEME)
+
+    console = _make_recording_console()
+    console._record_buffer.extend(
+        [
+            Segment(part1, red),
+            Segment(part2, blue),
+            Segment("中文", white),
+            Segment("\n"),
+        ]
+    )
+    html = console.export_html(inline_styles=inline_styles)
+    assert blue_css not in html
+    if inline_styles:
+        assert (
+            f'<span style="{red_css}">{expected_glyph}</span>'
+            f'<span style="{white_css}">中文</span>\n'
+        ) in html
+    else:
+        assert f".r1 {{{red_css}}}" in html
+        assert f".r2 {{{white_css}}}" in html
+        assert ".r3" not in html
+        assert (
+            f'<span class="r1">{expected_glyph}</span><span class="r2">中文</span>\n'
+            in html
+        )
+
+
+@pytest.mark.parametrize("inline_styles", [False, True])
+def test_export_html_grapheme_prefix_suffix_swallow_ri_and_escape(
+    monkeypatch: pytest.MonkeyPatch,
+    inline_styles: bool,
+) -> None:
+    """export_html handles mixed prefix/suffix, swallowed middle, multi-part ZWJ, RI pairs, and HTML escaping."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    red = Style(color="red")
+    blue = Style(color="blue")
+    green = Style(color="green")
+    yellow = Style(color="yellow")
+    red_css = red.get_html_style(DEFAULT_TERMINAL_THEME)
+    blue_css = blue.get_html_style(DEFAULT_TERMINAL_THEME)
+    green_css = green.get_html_style(DEFAULT_TERMINAL_THEME)
+
+    def _export_code(segments: list[Segment]) -> str:
+        con = _make_recording_console()
+        con._record_buffer.extend(segments)
+        return con.export_html(inline_styles=inline_styles, code_format="{code}")
+
+    # Mixed CJK prefix/suffix around split ZWJ
+    mixed = _export_code([Segment("中文👨", red), Segment("\u200d👩世界", blue)])
+    if inline_styles:
+        assert mixed == (
+            f'<span style="{red_css}">中文👨‍👩</span>'
+            f'<span style="{blue_css}">世界</span>'
+        )
+    else:
+        assert mixed == '<span class="r1">中文👨‍👩</span><span class="r2">世界</span>'
+
+    # Swallowed middle segment allows outer Segment.simplify to merge flanking same-style segments
+    swallowed = _export_code(
+        [Segment("e", red), Segment("\u0301", blue), Segment("文", red)]
+    )
+    if inline_styles:
+        assert swallowed == f'<span style="{red_css}">e\u0301文</span>'
+    else:
+        assert swallowed == '<span class="r1">e\u0301文</span>'
+
+    # 5-segment ZWJ family emoji coalesces into a single span
+    family = _export_code(
+        [
+            Segment("👨", red),
+            Segment("\u200d", green),
+            Segment("👩", blue),
+            Segment("\u200d", yellow),
+            Segment("👧", red),
+        ]
+    )
+    if inline_styles:
+        assert family == f'<span style="{red_css}">👨‍👩‍👧</span>'
+    else:
+        assert family == '<span class="r1">👨‍👩‍👧</span>'
+
+    # Adjacent RI flag pairs break on even RI count (🇨🇳 red, 🇺🇸 green)
+    flags = _export_code(
+        [
+            Segment("🇨", red),
+            Segment("🇳", blue),
+            Segment("🇺", green),
+            Segment("🇸", yellow),
+        ]
+    )
+    if inline_styles:
+        assert flags == (
+            f'<span style="{red_css}">🇨🇳</span>' f'<span style="{green_css}">🇺🇸</span>'
+        )
+    else:
+        assert flags == '<span class="r1">🇨🇳</span><span class="r2">🇺🇸</span>'
+
+    # HTML escaping runs after cross-segment grapheme coalescing
+    escaped = _export_code([Segment("<", red), Segment("\u0301", blue)])
+    if inline_styles:
+        assert escaped == f'<span style="{red_css}">&lt;\u0301</span>'
+    else:
+        assert escaped == '<span class="r1">&lt;\u0301</span>'
+
+
+@pytest.mark.parametrize("inline_styles", [False, True])
+def test_export_html_newline_hard_barrier(
+    monkeypatch: pytest.MonkeyPatch,
+    inline_styles: bool,
+) -> None:
+    """Newlines are hard barriers that never join into preceding links or cross-line graphemes."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    red = Style(color="red")
+    blue = Style(color="blue")
+    bold = Style(bold=True)
+    red_css = red.get_html_style(DEFAULT_TERMINAL_THEME)
+    blue_css = blue.get_html_style(DEFAULT_TERMINAL_THEME)
+
+    def _export_code(segments: list[Segment]) -> str:
+        con = _make_recording_console()
+        con._record_buffer.extend(segments)
+        return con.export_html(inline_styles=inline_styles, code_format="{code}")
+
+    # Trailing newline must NOT be pulled inside <a>Click</a>
+    link_bold = Style(bold=True, link="https://example.org")
+    click_html = _export_code([Segment("Click", link_bold), Segment("\n")])
+    if inline_styles:
+        assert (
+            click_html
+            == '<span style="font-weight: bold"><a href="https://example.org">Click</a></span>\n'
+        )
+    else:
+        assert click_html == '<a class="r1" href="https://example.org">Click</a>\n'
+
+    # ZWJ across newline never merges (separate, trailing, and leading newline placements)
+    sep_nl = _export_code(
+        [Segment("👩\u200d", red), Segment("\n"), Segment("💻", blue)]
+    )
+    lead_nl = _export_code([Segment("👩\u200d", red), Segment("\n💻", blue)])
+    trail_nl = _export_code([Segment("👩\u200d\n", red), Segment("💻", blue)])
+    if inline_styles:
+        assert (
+            sep_nl
+            == f'<span style="{red_css}">👩\u200d</span>\n<span style="{blue_css}">💻</span>'
+        )
+        assert (
+            lead_nl
+            == f'<span style="{red_css}">👩\u200d</span><span style="{blue_css}">\n💻</span>'
+        )
+        assert (
+            trail_nl
+            == f'<span style="{red_css}">👩\u200d\n</span><span style="{blue_css}">💻</span>'
+        )
+    else:
+        assert sep_nl == '<span class="r1">👩\u200d</span>\n<span class="r2">💻</span>'
+        assert lead_nl == '<span class="r1">👩\u200d</span><span class="r2">\n💻</span>'
+        assert (
+            trail_nl == '<span class="r1">👩\u200d\n</span><span class="r2">💻</span>'
+        )
+
+    # Combining mark across newline never merges
+    comb_nl = _export_code([Segment("中", red), Segment("\n"), Segment("\u0301", blue)])
+    if inline_styles:
+        assert (
+            comb_nl
+            == f'<span style="{red_css}">中</span>\n<span style="{blue_css}">\u0301</span>'
+        )
+    else:
+        assert comb_nl == '<span class="r1">中</span>\n<span class="r2">\u0301</span>'
+
+    # Single embedded-newline segment stays unified after Segment.simplify
+    embedded = _export_code([Segment("第一行\n第二行", bold)])
+    if inline_styles:
+        assert embedded == '<span style="font-weight: bold">第一行\n第二行</span>'
+    else:
+        assert embedded == '<span class="r1">第一行\n第二行</span>'
+
+    # Combining mark after embedded newline coalesces onto trailing line and re-simplifies
+    after_nl = _export_code([Segment("甲\n乙", red), Segment("\u0301", blue)])
+    if inline_styles:
+        assert after_nl == f'<span style="{red_css}">甲\n乙\u0301</span>'
+    else:
+        assert after_nl == '<span class="r1">甲\n乙\u0301</span>'
+
+
+@pytest.mark.parametrize("inline_styles", [False, True])
+@pytest.mark.parametrize(
+    "control",
+    [[], (), [(ControlType.BELL,)]],
+)
+def test_export_html_filters_controls_before_simplify_and_coalesce(
+    monkeypatch: pytest.MonkeyPatch,
+    inline_styles: bool,
+    control: Sequence[ControlCode],
+) -> None:
+    """Control segments are filtered before simplify/coalesce/link-grouping."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    red = Style(color="red")
+    blue = Style(color="blue")
+    link_pair = list(
+        Segment.apply_style(
+            [Segment("中文"), Segment("加粗", Style(bold=True))],
+            style=Style(link="https://example.com"),
+        )
+    )
+    assert link_pair[0].style is not None and link_pair[1].style is not None
+    assert link_pair[0].style._link_id == link_pair[1].style._link_id
+    ctrl = Segment("CTRL", None, control)
+
+    def _export(segments: list[Segment]) -> str:
+        con = _make_recording_console()
+        con._record_buffer.extend(segments)
+        return con.export_html(inline_styles=inline_styles)
+
+    # 1. Same-style segments around a control merge into a single span
+    same_base = _export([Segment("中文", red), Segment("测试", red)])
+    same_ctrl = _export([Segment("中文", red), ctrl, Segment("测试", red)])
+    assert same_ctrl == same_base
+    assert "中文测试" in same_ctrl
+
+    # 2. Split grapheme around a control coalesces into a single span
+    graph_base = _export([Segment("👨", red), Segment("\u200d👩", blue)])
+    graph_ctrl = _export([Segment("👨", red), ctrl, Segment("\u200d👩", blue)])
+    assert graph_ctrl == graph_base
+    assert "👨‍👩" in graph_ctrl
+
+    # 3. Multi-styled single link around a control stays one <a>
+    link_base = _export(link_pair)
+    link_ctrl = _export([link_pair[0], ctrl, link_pair[1]])
+    assert link_ctrl == link_base
+    assert len(_parse_html(link_ctrl).anchors) == 1
+
+    # 4. Empty non-control segment does not split same-style or grapheme runs
+    assert (
+        _export([Segment("中文", red), Segment("", blue), Segment("测试", red)])
+        == same_base
+    )
+    assert (
+        _export([Segment("👨", red), Segment("", blue), Segment("\u200d👩", blue)])
+        == graph_base
+    )
+
+
+@pytest.mark.parametrize("inline_styles", [False, True])
+def test_export_html_groups_multi_styled_links_and_keeps_distinct_ids_separate(
+    monkeypatch: pytest.MonkeyPatch,
+    inline_styles: bool,
+) -> None:
+    """Contiguous same-(link, _link_id) multi-segment runs share one <a>; distinct _link_ids stay separate."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    url = "https://example.com/文档?a=1&b=2"
+    escaped_url = "https://example.com/文档?a=1&amp;b=2"
+
+    # 1. Single multi-styled markup link -> one <a>, plain sub-segments omit <span>
+    con = _make_recording_console()
+    con.print(f"[link={url}]中文[b]加粗[/b]链接[/link]", end="")
+    html = con.export_html(inline_styles=inline_styles)
+    parsed = _parse_html(html)
+    assert [(dict(attrs)["href"], text) for attrs, text in parsed.anchors] == [
+        (url, "中文加粗链接")
+    ]
+    if inline_styles:
+        assert (
+            f'<a href="{escaped_url}">中文<span style="font-weight: bold">加粗</span>链接</a>'
+            in html
+        )
+    else:
+        assert ".r1 {font-weight: bold}" in html
+        assert ".r2" not in html
+        assert (
+            f'<a href="{escaped_url}">中文<span class="r1">加粗</span>链接</a>' in html
+        )
+
+    # 2. Multi-styled single link containing a split ZWJ grapheme across sub-segments
+    zwj_link_segs = list(
+        Segment.apply_style(
+            [Segment("中文👩\u200d"), Segment("💻加粗", Style(bold=True))],
+            style=Style(link="https://example.com"),
+        )
+    )
+    assert zwj_link_segs[0].style is not None and zwj_link_segs[1].style is not None
+    assert zwj_link_segs[0].style._link_id == zwj_link_segs[1].style._link_id
+    con_zwj = _make_recording_console()
+    con_zwj._record_buffer.extend(zwj_link_segs)
+    html_zwj = con_zwj.export_html(inline_styles=inline_styles, code_format="{code}")
+    if inline_styles:
+        assert (
+            html_zwj
+            == '<a href="https://example.com">中文👩‍💻<span style="font-weight: bold">加粗</span></a>'
+        )
+    else:
+        assert (
+            html_zwj
+            == '<a href="https://example.com">中文👩‍💻<span class="r1">加粗</span></a>'
+        )
+
+    # 3. Adjacent multi-styled links with SAME URL but DISTINCT _link_id must NOT merge
+    con_distinct = _make_recording_console()
+    con_distinct.print(
+        "[link=https://a.com]甲[b]乙[/b][/link][link=https://a.com]丙[i]丁[/i][/link]",
+        end="",
+    )
+    html_distinct = con_distinct.export_html(inline_styles=inline_styles)
+    parsed_distinct = _parse_html(html_distinct)
+    assert [(dict(attrs)["href"], text) for attrs, text in parsed_distinct.anchors] == [
+        ("https://a.com", "甲乙"),
+        ("https://a.com", "丙丁"),
+    ]
+    if inline_styles:
+        assert (
+            '<a href="https://a.com">甲<span style="font-weight: bold">乙</span></a>'
+            '<a href="https://a.com">丙<span style="font-style: italic">丁</span></a>'
+        ) in html_distinct
+    else:
+        assert (
+            '<a href="https://a.com">甲<span class="r1">乙</span></a>'
+            '<a href="https://a.com">丙<span class="r2">丁</span></a>'
+        ) in html_distinct
+
+    # 4. Multi-segment link where every sub-segment has empty CSS rule omits all inner <span>s
+    empty_css_segs = list(
+        Segment.apply_style(
+            [Segment("上"), Segment("下", Style(blink=True))],
+            style=Style(link="https://a.com"),
+        )
+    )
+    assert empty_css_segs[0].style is not None and empty_css_segs[1].style is not None
+    assert empty_css_segs[0].style != empty_css_segs[1].style
+    assert empty_css_segs[0].style._link_id == empty_css_segs[1].style._link_id
+    assert empty_css_segs[1].style.get_html_style(DEFAULT_TERMINAL_THEME) == ""
+    con_meta = _make_recording_console()
+    con_meta._record_buffer.extend(empty_css_segs)
+    html_meta = con_meta.export_html(inline_styles=inline_styles)
+    assert '<a href="https://a.com">上下</a>' in html_meta
+    assert "<span" not in html_meta
+
+    # 5. Multiline multi-styled link emits one <a> per line separated by unstyled newline
+    con_multi = _make_recording_console()
+    con_multi.print("[link=https://a.com]中文[b]加粗\n第二行[/b]链接[/link]", end="")
+    html_multi = con_multi.export_html(
+        inline_styles=inline_styles, code_format="{code}"
+    )
+    if inline_styles:
+        assert html_multi == (
+            '<a href="https://a.com">中文<span style="font-weight: bold">加粗</span></a>\n'
+            '<a href="https://a.com"><span style="font-weight: bold">第二行</span>链接</a>'
+        )
+    else:
+        assert html_multi == (
+            '<a href="https://a.com">中文<span class="r1">加粗</span></a>\n'
+            '<a href="https://a.com"><span class="r1">第二行</span>链接</a>'
+        )
+
+    # 6. 1-segment link snapshot parity (matches tests/test_console.py:523,532)
+    con_single = _make_recording_console()
+    con_single.print("[b][link=https://example.org]Click[/link]")
+    html_single = con_single.export_html(
+        inline_styles=inline_styles, code_format="{code}"
+    )
+    if inline_styles:
+        assert (
+            html_single
+            == '<span style="font-weight: bold"><a href="https://example.org">Click</a></span>\n'
+        )
+    else:
+        assert html_single == '<a class="r1" href="https://example.org">Click</a>\n'
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_export_html_cross_segment_graphemes_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    unicode_version: str,
+) -> None:
+    """export_html coalescing matches split_graphemes across all 21 Unicode versions (4.1.0..17.0.0)."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    red = Style(color="red")
+    blue = Style(color="blue")
+    red_css = red.get_html_style(DEFAULT_TERMINAL_THEME)
+    blue_css = blue.get_html_style(DEFAULT_TERMINAL_THEME)
+
+    cases = [
+        *((name, p1, p2) for name, p1, p2, _, _ in _SPLIT_GRAPHEME_CASES),
+        ("zwj_after", "👩\u200d", "💻"),
+        ("cjk_combining", "中", "\u0301"),
+    ]
+    for case_name, part1, part2 in cases:
+        combined = part1 + part2
+        spans, _ = split_graphemes(combined, unicode_version)
+        split_idx = 0
+        for g_start, g_end, _ in spans:
+            if g_start < len(part1):
+                split_idx = g_end
+            else:
+                break
+        exp_red = combined[:split_idx]
+        exp_blue = combined[split_idx:]
+
+        for inline_styles in (False, True):
+            con = _make_recording_console()
+            con._record_buffer.extend([Segment(part1, red), Segment(part2, blue)])
+            code = con.export_html(inline_styles=inline_styles, code_format="{code}")
+            if not exp_blue:
+                expected = (
+                    f'<span style="{red_css}">{exp_red}</span>'
+                    if inline_styles
+                    else f'<span class="r1">{exp_red}</span>'
+                )
+            else:
+                expected = (
+                    f'<span style="{red_css}">{exp_red}</span>'
+                    f'<span style="{blue_css}">{exp_blue}</span>'
+                    if inline_styles
+                    else f'<span class="r1">{exp_red}</span><span class="r2">{exp_blue}</span>'
+                )
+            assert code == expected, (case_name, unicode_version, inline_styles, code)
+
+    # Explicit sanity check: RI flag splits on pre-RI Unicode 4.1.0 and coalesces on 17.0.0
+    if unicode_version in {"4.1.0", "17.0.0"}:
+        con_ri = _make_recording_console()
+        con_ri._record_buffer.extend([Segment("🇨", red), Segment("🇳", blue)])
+        ri_code = con_ri.export_html(inline_styles=False, code_format="{code}")
+        if unicode_version == "4.1.0":
+            assert ri_code == '<span class="r1">🇨</span><span class="r2">🇳</span>'
+        else:
+            assert ri_code == '<span class="r1">🇨🇳</span>'
+
+
+@pytest.mark.parametrize("inline_styles", [False, True])
+def test_export_html_control_and_separator_hard_barriers(
+    monkeypatch: pytest.MonkeyPatch,
+    inline_styles: bool,
+) -> None:
+    """C0/DEL/C1 controls and Unicode line/paragraph separators stay outside preceding spans/links."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    red = Style(color="red")
+    blue = Style(color="blue")
+    bold = Style(bold=True)
+    fail_style = Style.parse("white on red")
+    red_css = red.get_html_style(DEFAULT_TERMINAL_THEME)
+    blue_css = blue.get_html_style(DEFAULT_TERMINAL_THEME)
+    fail_css = fail_style.get_html_style(DEFAULT_TERMINAL_THEME)
+
+    def _export_print(markup: str, *, end: str) -> str:
+        con = _make_recording_console()
+        con.print(markup, end=end)
+        return con.export_html(inline_styles=inline_styles, code_format="{code}")
+
+    def _export_code(segments: list[Segment]) -> str:
+        con = _make_recording_console()
+        con._record_buffer.extend(segments)
+        return con.export_html(inline_styles=inline_styles, code_format="{code}")
+
+    # CRLF line endings stay intact outside </span> and </a>
+    bold_crlf = _export_print("[b]Hello[/b]", end="\r\n")
+    link_crlf = _export_print("[link=https://example.org]Click[/link]", end="\r\n")
+    multi_link_crlf = _export_print(
+        "[link=https://example.org]Cl[b]ick[/b][/link]", end="\r\n"
+    )
+    if inline_styles:
+        assert bold_crlf == '<span style="font-weight: bold">Hello</span>\r\n'
+        assert link_crlf == '<a href="https://example.org">Click</a>\r\n'
+        assert (
+            multi_link_crlf
+            == '<a href="https://example.org">Cl<span style="font-weight: bold">ick</span></a>\r\n'
+        )
+    else:
+        assert bold_crlf == '<span class="r1">Hello</span>\r\n'
+        assert link_crlf == '<a class="r1" href="https://example.org">Click</a>\r\n'
+        assert (
+            multi_link_crlf
+            == '<a href="https://example.org">Cl<span class="r1">ick</span></a>\r\n'
+        )
+
+    # Trailing tab stays outside </span> and </a>
+    fail_tab = _export_print("[white on red]FAIL[/]", end="\t")
+    link_tab = _export_print("[link=https://example.org]Click[/link]", end="\t")
+    multi_link_tab = _export_print(
+        "[link=https://example.org]Cl[b]ick[/b][/link]", end="\t"
+    )
+    if inline_styles:
+        assert fail_tab == f'<span style="{fail_css}">FAIL</span>\t'
+        assert link_tab == '<a href="https://example.org">Click</a>\t'
+        assert (
+            multi_link_tab
+            == '<a href="https://example.org">Cl<span style="font-weight: bold">ick</span></a>\t'
+        )
+    else:
+        assert fail_tab == '<span class="r1">FAIL</span>\t'
+        assert link_tab == '<a class="r1" href="https://example.org">Click</a>\t'
+        assert (
+            multi_link_tab
+            == '<a href="https://example.org">Cl<span class="r1">ick</span></a>\t'
+        )
+
+    # Split ZWJ immediately before/after a tab: tab is never stolen across style boundary,
+    # while graphemes before/after tabs still coalesce cleanly.
+    zwj_before_tab = _export_code([Segment("👩\u200d", red), Segment("💻\tcol2", blue)])
+    zwj_after_tab = _export_code([Segment("col1\t👩\u200d", red), Segment("💻", blue)])
+    zwj_across_tab = _export_code(
+        [Segment("👩\u200d", red), Segment("\t"), Segment("💻", blue)]
+    )
+    multi_tab_single = _export_code([Segment("a\tb\tc", red)])
+    multi_tab_zwj = _export_code([Segment("a\tb\t👩\u200d", red), Segment("💻", blue)])
+    if inline_styles:
+        assert (
+            zwj_before_tab
+            == f'<span style="{red_css}">👩\u200d💻</span><span style="{blue_css}">\tcol2</span>'
+        )
+        assert zwj_after_tab == f'<span style="{red_css}">col1\t👩\u200d💻</span>'
+        assert (
+            zwj_across_tab
+            == f'<span style="{red_css}">👩\u200d</span>\t<span style="{blue_css}">💻</span>'
+        )
+        assert multi_tab_single == f'<span style="{red_css}">a\tb\tc</span>'
+        assert multi_tab_zwj == f'<span style="{red_css}">a\tb\t👩\u200d💻</span>'
+    else:
+        assert (
+            zwj_before_tab
+            == '<span class="r1">👩\u200d💻</span><span class="r2">\tcol2</span>'
+        )
+        assert zwj_after_tab == '<span class="r1">col1\t👩\u200d💻</span>'
+        assert (
+            zwj_across_tab
+            == '<span class="r1">👩\u200d</span>\t<span class="r2">💻</span>'
+        )
+        assert multi_tab_single == '<span class="r1">a\tb\tc</span>'
+        assert multi_tab_zwj == '<span class="r1">a\tb\t👩\u200d💻</span>'
+
+    # Other C0, DEL, C1 (including NEL), and Unicode Line/Paragraph Separators
+    for sep in ("\x00", "\x0b", "\x0c", "\x1b", "\x7f", "\x85", "\u2028", "\u2029"):
+        trailing = _export_code([Segment("Hello", bold), Segment(sep)])
+        across = _export_code(
+            [Segment("👩\u200d", red), Segment(sep), Segment("💻", blue)]
+        )
+        after_zwj = _export_code(
+            [Segment("👩\u200d", red), Segment(f"💻{sep}tail", blue)]
+        )
+        if inline_styles:
+            assert trailing == f'<span style="font-weight: bold">Hello</span>{sep}'
+            assert (
+                across
+                == f'<span style="{red_css}">👩\u200d</span>{sep}<span style="{blue_css}">💻</span>'
+            )
+            assert (
+                after_zwj
+                == f'<span style="{red_css}">👩\u200d💻</span><span style="{blue_css}">{sep}tail</span>'
+            )
+        else:
+            assert trailing == f'<span class="r1">Hello</span>{sep}'
+            assert (
+                across
+                == f'<span class="r1">👩\u200d</span>{sep}<span class="r2">💻</span>'
+            )
+            assert (
+                after_zwj
+                == f'<span class="r1">👩\u200d💻</span><span class="r2">{sep}tail</span>'
+            )
+
+
+@pytest.mark.parametrize("inline_styles", [False, True])
+def test_export_html_multi_styled_link_escapes_special_href_chars(
+    inline_styles: bool,
+) -> None:
+    """Multi-styled link href escapes &, \", <, and > while preserving a single anchor."""
+    raw_href = 'https://example.com/p?a=1&b="2"&c=<tag>'
+    escaped_href = "https://example.com/p?a=1&amp;b=&quot;2&quot;&amp;c=&lt;tag&gt;"
+    segs = list(
+        Segment.apply_style(
+            [Segment("中文"), Segment("加粗", Style(bold=True))],
+            style=Style(link=raw_href),
+        )
+    )
+    con = _make_recording_console()
+    con._record_buffer.extend(segs)
+    html = con.export_html(inline_styles=inline_styles)
+    parsed = _parse_html(html)
+    assert [(dict(attrs)["href"], text) for attrs, text in parsed.anchors] == [
+        (raw_href, "中文加粗")
+    ]
+    if inline_styles:
+        assert (
+            f'<a href="{escaped_href}">中文<span style="font-weight: bold">加粗</span></a>'
+            in html
+        )
+    else:
+        assert f'<a href="{escaped_href}">中文<span class="r1">加粗</span></a>' in html

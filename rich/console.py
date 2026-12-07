@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
-from itertools import islice
+from itertools import groupby, islice
 from math import ceil
 from os import PathLike
 from time import monotonic
@@ -2787,38 +2787,58 @@ class Console:
 
         render_code_format = CONSOLE_HTML_FORMAT if code_format is None else code_format
 
-        with self._record_buffer_lock:
+        styles: dict[str, int] = {}
+
+        def _format_span(escaped: str, rule: str) -> str:
+            if not rule:
+                return escaped
             if inline_styles:
-                for text, style, _ in Segment.filter_control(
-                    Segment.simplify(self._record_buffer)
-                ):
-                    text = escape(text)
-                    if style:
-                        rule = style.get_html_style(_theme)
-                        if style.link:
-                            text = f'<a href="{escape(style.link)}">{text}</a>'
-                        text = f'<span style="{rule}">{text}</span>' if rule else text
-                    append(text)
-            else:
-                styles: dict[str, int] = {}
-                for text, style, _ in Segment.filter_control(
-                    Segment.simplify(self._record_buffer)
-                ):
-                    text = escape(text)
-                    if style:
-                        rule = style.get_html_style(_theme)
-                        style_number = styles.setdefault(rule, len(styles) + 1)
-                        if style.link:
-                            text = f'<a class="r{style_number}" href="{escape(style.link)}">{text}</a>'
-                        else:
-                            text = f'<span class="r{style_number}">{text}</span>'
-                    append(text)
-                stylesheet_rules: list[str] = []
-                stylesheet_append = stylesheet_rules.append
-                for style_rule, style_number in styles.items():
-                    if style_rule:
-                        stylesheet_append(f".r{style_number} {{{style_rule}}}")
-                stylesheet = "\n".join(stylesheet_rules)
+                return f'<span style="{rule}">{escaped}</span>'
+            style_number = styles.setdefault(rule, len(styles) + 1)
+            return f'<span class="r{style_number}">{escaped}</span>'
+
+        def _format_single(text: str, style: Style | None) -> str:
+            escaped = escape(text)
+            if not style:
+                return escaped
+            rule = style.get_html_style(_theme)
+            if inline_styles:
+                if style.link:
+                    escaped = f'<a href="{escape(style.link)}">{escaped}</a>'
+                return f'<span style="{rule}">{escaped}</span>' if rule else escaped
+            style_number = styles.setdefault(rule, len(styles) + 1)
+            if style.link:
+                return f'<a class="r{style_number}" href="{escape(style.link)}">{escaped}</a>'
+            return f'<span class="r{style_number}">{escaped}</span>'
+
+        with self._record_buffer_lock:
+            for link_key, group in groupby(
+                _iter_html_segments(self._record_buffer), _segment_link_key
+            ):
+                if link_key is None:
+                    for text, style, _ in group:
+                        append(_format_single(text, style))
+                    continue
+                link_segments = list(group)
+                if len(link_segments) == 1:
+                    text, style, _ = link_segments[0]
+                    append(_format_single(text, style))
+                else:
+                    href = escape(link_key[0])
+                    inner = "".join(
+                        _format_span(
+                            escape(text),
+                            style.get_html_style(_theme) if style else "",
+                        )
+                        for text, style, _ in link_segments
+                    )
+                    append(f'<a href="{href}">{inner}</a>')
+            if not inline_styles:
+                stylesheet = "\n".join(
+                    f".r{style_number} {{{style_rule}}}"
+                    for style_rule, style_number in styles.items()
+                    if style_rule
+                )
 
             rendered_code = render_code_format.format(
                 code="".join(fragments),
@@ -3159,18 +3179,25 @@ class Console:
             write_file.write(svg)
 
 
-def _iter_svg_line_segments(
-    line: list[Segment], unicode_version: str
-) -> Iterable[tuple[str, Style | None, int]]:
-    """Yield ``(text, style, cell_width)`` for an SVG line, coalescing cross-segment graphemes."""
-    has_newline = bool(line and line[-1].text == "\n")
-    body = line[:-1] if has_newline else line
-    for item, _ in _iter_segment_runs(body, unicode_version):
+def _segment_link_key(segment: Segment) -> tuple[str, str] | None:
+    """Return ``(link, _link_id)`` when ``segment`` carries a non-empty link."""
+    style = segment.style
+    if style and style.link:
+        return (style.link, style._link_id)
+    return None
+
+
+def _iter_coalesced_runs(
+    segments: Iterable[Segment],
+    unicode_version: str | None = None,
+) -> Iterable[tuple[str, Style | None, int | None]]:
+    """Yield ``(text, style, cell_width_or_none)``, coalescing cross-segment graphemes."""
+    for item, run_version in _iter_segment_runs(segments, unicode_version):
         if isinstance(item, Segment):
-            yield item.text, item.style, cell_len(item.text, unicode_version)
+            yield item.text, item.style, None
             continue
         run_text = "".join(segment.text for segment in item)
-        spans, _ = split_graphemes(run_text, unicode_version)
+        spans, _ = split_graphemes(run_text, run_version or "auto")
         seg_index, seg_end = 0, len(item[0].text)
         cur_index = cur_start = cur_end = cur_width = 0
         for g_start, g_end, g_width in spans:
@@ -3184,6 +3211,59 @@ def _iter_svg_line_segments(
                 cur_index = seg_index
                 cur_start, cur_end, cur_width = g_start, g_end, g_width
         yield run_text[cur_start:cur_end], item[cur_index].style, cur_width
+
+
+_HTML_BARRIER_RE = re.compile(r"([\x00-\x1f\x7f-\x9f\u2028\u2029]+)")
+
+
+def _iter_html_segments(segments: Iterable[Segment]) -> Iterable[Segment]:
+    """Yield simplified non-control segments for HTML export with control/separator hard barriers."""
+
+    def _iter_runs() -> Iterable[Segment]:
+        run: list[Segment] = []
+
+        def _flush() -> Iterable[Segment]:
+            if len(run) == 1:
+                yield run[0]
+            elif run:
+                for text, style, _ in _iter_coalesced_runs(run):
+                    yield Segment(text, style)
+            run.clear()
+
+        for segment in Segment.simplify(Segment.filter_control(segments)):
+            text, style, _ = segment
+            if not text:
+                continue
+            if (text.isascii() and text.isprintable()) or _HTML_BARRIER_RE.search(
+                text
+            ) is None:
+                run.append(segment)
+                continue
+            parts = _HTML_BARRIER_RE.split(text)
+            if parts[0]:
+                run.append(Segment(parts[0], style))
+            yield from _flush()
+            for part in parts[1:-1]:
+                yield Segment(part, style)
+            if parts[-1]:
+                run.append(Segment(parts[-1], style))
+        yield from _flush()
+
+    return Segment.simplify(_iter_runs())
+
+
+def _iter_svg_line_segments(
+    line: list[Segment], unicode_version: str
+) -> Iterable[tuple[str, Style | None, int]]:
+    """Yield ``(text, style, cell_width)`` for an SVG line, coalescing cross-segment graphemes."""
+    has_newline = bool(line and line[-1].text == "\n")
+    body = line[:-1] if has_newline else line
+    for text, style, width in _iter_coalesced_runs(body, unicode_version):
+        yield (
+            text,
+            style,
+            cell_len(text, unicode_version) if width is None else width,
+        )
     if has_newline:
         yield "\n", line[-1].style, 0
 
