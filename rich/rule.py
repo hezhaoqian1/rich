@@ -133,7 +133,7 @@ class Rule(JupyterMixin):
             yield self._rule_line(chars_len, width, characters)
             return
 
-        rule_text = Text(end=self.end, no_wrap=True)
+        rule_text = Text(end=self.end, justify="default", no_wrap=True)
         if self.align == "center":
             _truncate_title(title_text, truncate_width)
             side_width = (width - cell_len(title_text.plain)) // 2
@@ -170,6 +170,7 @@ class Rule(JupyterMixin):
         rule_text = Text(
             chars * ((width // chars_len) + 1),
             self.style,
+            justify="default",
             no_wrap=True,
             end=self.end,
         )

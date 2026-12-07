@@ -10,9 +10,10 @@ import pytest
 from rich._unicode_data._versions import VERSIONS
 from rich.align import AlignMethod
 from rich.cells import cell_len
-from rich.console import Console
+from rich.console import Console, JustifyMethod
 from rich.panel import Panel
 from rich.rule import Rule
+from rich.style import Style
 from rich.table import Table
 from rich.text import Span, Text
 
@@ -802,3 +803,164 @@ def test_rule_truncation_parity_across_all_unicode_versions(
             for width in range(1, 16):
                 line = _render_rule_plain(rule, width=width).rstrip("\n")
                 assert cell_len(line, unicode_version=unicode_version) == width
+
+
+@pytest.mark.parametrize("characters", ["🌟", "🇨🇳", "中", "＝", "─"])
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize("justify", ["left", "center", "right", "full"])
+@pytest.mark.parametrize("width", [11, 12])
+def test_rule_wide_characters_preserve_alignment_and_style_under_options_justify(
+    characters: str,
+    align: AlignMethod,
+    justify: JustifyMethod,
+    width: int,
+) -> None:
+    """Pre-aligned Rule preserves alignment and trailing style under any ConsoleOptions.justify."""
+    rule = Rule("中文", characters=characters, align=align, style="on blue")
+    console = _make_console(width=width)
+    baseline_options = dataclasses.replace(
+        console.options, max_width=width, justify=None
+    )
+    justified_options = dataclasses.replace(
+        console.options, max_width=width, justify=justify
+    )
+
+    baseline_segments = list(console.render(rule, baseline_options))
+    justified_segments = list(console.render(rule, justified_options))
+    assert justified_segments == baseline_segments
+
+    plain_line = "".join(seg.text for seg in justified_segments).rstrip("\n")
+    assert cell_len(plain_line) == width
+
+    expected_bg = Style.parse("on blue")
+    content_segments = [seg for seg in justified_segments if seg.text != "\n"]
+    if plain_line.endswith(" "):
+        assert content_segments[-1].style == expected_bg
+
+    if width == 12 and characters == "🌟":
+        expected_by_align = {
+            "left": "中文 🌟🌟🌟 ",
+            "center": " 🌟 中文 🌟 ",
+            "right": " 🌟🌟🌟 中文",
+        }
+        assert plain_line == expected_by_align[align]
+    elif width == 12 and characters == "─":
+        expected_single_cell = {
+            "left": "中文 ───────",
+            "center": "─── 中文 ───",
+            "right": "─────── 中文",
+        }
+        assert plain_line == expected_single_cell[align]
+
+
+@pytest.mark.parametrize("characters", ["🌟", "🇨🇳", "中", "─"])
+@pytest.mark.parametrize("justify", ["left", "center", "right", "full"])
+@pytest.mark.parametrize("width", [1, 2, 3, 11, 12])
+def test_rule_untitled_and_narrow_fallback_preserve_alignment_and_style_under_options_justify(
+    characters: str,
+    justify: JustifyMethod,
+    width: int,
+) -> None:
+    """Untitled Rules and narrow (<4) titled fallbacks stay aligned and styled under options.justify."""
+    console = _make_console(width=width)
+    baseline_options = dataclasses.replace(
+        console.options, max_width=width, justify=None
+    )
+    justified_options = dataclasses.replace(
+        console.options, max_width=width, justify=justify
+    )
+    expected_bg = Style.parse("on blue")
+
+    rules: list[Rule] = [Rule(characters=characters, style="on blue")]
+    if width < 4:
+        for align in ("left", "center", "right"):
+            rules.append(
+                Rule("中文", characters=characters, align=align, style="on blue")
+            )
+
+    for rule in rules:
+        baseline_segments = list(console.render(rule, baseline_options))
+        justified_segments = list(console.render(rule, justified_options))
+        assert justified_segments == baseline_segments
+
+        plain_line = "".join(seg.text for seg in justified_segments).rstrip("\n")
+        assert cell_len(plain_line) == width
+        content_segments = [seg for seg in justified_segments if seg.text != "\n"]
+        if not rule.title or characters != "─" or width < 3 or rule.align == "center":
+            assert all(seg.style == expected_bg for seg in content_segments)
+
+        if characters == "🌟" and width == 11:
+            assert plain_line == "🌟🌟🌟🌟🌟 "
+        elif characters == "🌟" and width == 3:
+            assert plain_line == "🌟 "
+
+
+def test_rule_line_uses_default_justify_and_print_full_justify() -> None:
+    """Rule._rule_line sets justify='default' and console.print(..., justify='full') keeps trailing style."""
+    assert Rule(characters="🌟")._rule_line(2, 5).justify == "default"
+
+    console = _make_console(width=12)
+    console.print(
+        Rule("中文", characters="🌟", align="left", style="on blue"), justify="full"
+    )
+    plain = console.export_text(clear=False, styles=False).splitlines()[0]
+    styled = console.export_text(styles=True)
+    assert plain == "中文 🌟🌟🌟 "
+    assert cell_len(plain) == 12
+    assert "\x1b[44m🌟🌟🌟 \x1b[0m" in styled
+
+
+@pytest.mark.parametrize("col_justify", ["left", "center", "right", "full"])
+def test_rule_in_justified_table_columns_and_panel_preserves_alignment_and_style(
+    col_justify: JustifyMethod,
+) -> None:
+    """Wide-char Rules inside right/center/full-justified Table columns and Panels keep alignment and bg style."""
+    table = Table()
+    table.add_column("A", width=12, justify=col_justify)
+    table.add_row(Rule("中文", characters="🌟", align="left", style="on blue"))
+    table.add_row(Rule("中文", characters="🌟", align="center", style="on blue"))
+    table.add_row(Rule("中文", characters="🌟", align="right", style="on blue"))
+    table.add_row(Rule("中文", characters="🇨🇳", align="left", style="on blue"))
+    table.add_row(Rule("中文", characters="中", align="left", style="on blue"))
+    table.add_row(Rule("中文", characters="─", align="left", style="on blue"))
+
+    console = _make_console(width=40)
+    console.print(table)
+    plain_lines = console.export_text(clear=False, styles=False).splitlines()
+    styled = console.export_text(styles=True)
+
+    assert "│ 中文 🌟🌟🌟  │" in plain_lines
+    assert "│  🌟 中文 🌟  │" in plain_lines
+    assert "│  🌟🌟🌟 中文 │" in plain_lines
+    assert "│ 中文 🇨🇳🇨🇳🇨🇳  │" in plain_lines
+    assert "│ 中文 中中中  │" in plain_lines
+    assert "│ 中文 ─────── │" in plain_lines
+    assert "\x1b[44m🌟🌟🌟 \x1b[0m" in styled
+    assert "\x1b[44m 🌟 \x1b[0m中文\x1b[44m 🌟 \x1b[0m" in styled
+    assert "\x1b[44m🇨🇳🇨🇳🇨🇳 \x1b[0m" in styled
+    assert "\x1b[44m中中中 \x1b[0m" in styled
+
+    odd_table = Table()
+    odd_table.add_column("Odd", width=11, justify=col_justify)
+    odd_table.add_column("Min", width=3, justify=col_justify)
+    odd_table.add_row(
+        Rule(characters="🌟", style="on blue"),
+        Rule("中文", characters="🌟", align="center", style="on blue"),
+    )
+    odd_console = _make_console(width=40)
+    odd_console.print(odd_table)
+    odd_plain = odd_console.export_text(clear=False, styles=False).splitlines()
+    odd_styled = odd_console.export_text(styles=True)
+    assert any("│ 🌟🌟🌟🌟🌟  │ 🌟  │" == line for line in odd_plain)
+    assert "\x1b[44m🌟🌟🌟🌟🌟 \x1b[0m" in odd_styled
+    assert "\x1b[44m🌟 \x1b[0m" in odd_styled
+
+    panel_console = _make_console(width=16)
+    panel_console.print(
+        Panel(Rule("中文", characters="🌟", align="left", style="on blue"), width=16),
+        justify=col_justify,
+    )
+    panel_plain = panel_console.export_text(clear=False, styles=False).splitlines()
+    panel_styled = panel_console.export_text(styles=True)
+    assert panel_plain[1] == "│ 中文 🌟🌟🌟  │"
+    assert "\x1b[44m🌟🌟🌟 \x1b[0m" in panel_styled
