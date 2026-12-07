@@ -11,6 +11,11 @@ BEGIN_BLOCK_ELEMENTS = ["█", "█", "█", "▐", "▐", "▐", "▕", "▕"]
 END_BLOCK_ELEMENTS = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
 FULL_BLOCK = "█"
 
+# ASCII fallbacks round sub-cell edges at half a cell (>= 4/8 filled -> "#").
+ASCII_BEGIN_BLOCK_ELEMENTS = ["#", "#", "#", "#", "#", " ", " ", " "]
+ASCII_END_BLOCK_ELEMENTS = [" ", " ", " ", " ", "#", "#", "#", "#"]
+ASCII_FULL_BLOCK = "#"
+
 
 class Bar(JupyterMixin):
     """Renders a solid block bar.
@@ -68,13 +73,22 @@ class Bar(JupyterMixin):
         # a symbol that's "center-aligned", but there is no good symbol in Unicode.
         # In this case, we fall back to right-aligned block symbol for simplicity.
 
+        if options.legacy_windows or options.ascii_only:
+            begin_elements = ASCII_BEGIN_BLOCK_ELEMENTS
+            end_elements = ASCII_END_BLOCK_ELEMENTS
+            full_block = ASCII_FULL_BLOCK
+        else:
+            begin_elements = BEGIN_BLOCK_ELEMENTS
+            end_elements = END_BLOCK_ELEMENTS
+            full_block = FULL_BLOCK
+
         prefix = " " * prefix_bar_count
         if prefix_eights_count:
-            prefix += BEGIN_BLOCK_ELEMENTS[prefix_eights_count]
+            prefix += begin_elements[prefix_eights_count]
 
-        body = FULL_BLOCK * body_bar_count
+        body = full_block * body_bar_count
         if body_eights_count:
-            body += END_BLOCK_ELEMENTS[body_eights_count]
+            body += end_elements[body_eights_count]
 
         suffix = " " * (width - len(body))
 
