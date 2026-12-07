@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import re
 
 import pytest
 
@@ -13,9 +14,11 @@ from rich.cells import cell_len
 from rich.console import Console, JustifyMethod
 from rich.panel import Panel
 from rich.rule import Rule
+from rich.segment import Segment
 from rich.style import Style
 from rich.table import Table
 from rich.text import Span, Text
+from rich.theme import Theme
 
 
 def _make_console(width: int) -> Console:
@@ -964,3 +967,419 @@ def test_rule_in_justified_table_columns_and_panel_preserves_alignment_and_style
     panel_styled = panel_console.export_text(styles=True)
     assert panel_plain[1] == "│ 中文 🌟🌟🌟  │"
     assert "\x1b[44m🌟🌟🌟 \x1b[0m" in panel_styled
+
+
+_OSC8_RE = re.compile(r"\x1b\]8;id=([^;]*);([^\x1b]*)\x1b\\")
+
+
+def _linked_segments(segments: list[Segment], url: str | None = None) -> list[Segment]:
+    return [
+        seg
+        for seg in segments
+        if seg.text
+        and seg.style is not None
+        and seg.style._link
+        and (url is None or seg.style._link == url)
+    ]
+
+
+@pytest.mark.parametrize(
+    "style",
+    [
+        "link https://example.com",
+        "bold cyan link https://example.com",
+        Style(color="cyan", bold=True, link="https://example.com"),
+    ],
+)
+def test_rule_center_linked_unifies_link_id_and_fresh_across_renders(
+    style: str | Style,
+) -> None:
+    """Center-aligned linked Rule unifies OSC-8 _link_id across both halves and mints fresh IDs per render."""
+    url = "https://example.com"
+    original_id = style._link_id if isinstance(style, Style) else None
+    rule = Rule("中文标题", style=style, align="center")
+
+    console = _make_console(width=24)
+    first_segments = list(console.render(rule, console.options))
+    second_segments = list(console.render(rule, console.options))
+
+    for segments in (first_segments, second_segments):
+        plain_line = "".join(seg.text for seg in segments).rstrip("\n")
+        assert plain_line == "─────── 中文标题 ───────"
+        assert cell_len(plain_line) == 24
+
+        linked = _linked_segments(segments, url)
+        assert len(linked) == 2
+        assert linked[0].text == "─────── "
+        assert linked[1].text == " ───────"
+        assert linked[0].style is not None and linked[1].style is not None
+        assert linked[0].style._link_id != ""
+        assert linked[0].style._link_id == linked[1].style._link_id
+
+        title_segs = [seg for seg in segments if "中文标题" in seg.text]
+        assert len(title_segs) == 1
+        assert title_segs[0].style is None or not title_segs[0].style._link
+
+    first_id = _linked_segments(first_segments, url)[0].style
+    second_id = _linked_segments(second_segments, url)[0].style
+    assert first_id is not None and second_id is not None
+    assert first_id._link_id != second_id._link_id
+    if isinstance(style, Style):
+        assert style._link_id == original_id
+        assert first_id._link_id != original_id
+
+    ansi_console = _make_console(width=24)
+    ansi_console.print(rule)
+    styled = ansi_console.export_text(styles=True)
+    matches = _OSC8_RE.findall(styled)
+    assert len(matches) == 2
+    assert matches[0] == matches[1]
+    assert matches[0][1] == url
+    assert matches[0][0] != ""
+
+
+def test_rule_center_linked_theme_styles_and_rule_text_default() -> None:
+    """Theme-defined linked rule.line unifies both halves while title keeps theme rule.text style."""
+    url = "https://docs.example.com"
+    theme = Theme({"rule.line": f"cyan link {url}", "rule.text": "bold yellow"})
+    for highlight in (False, True):
+        console = Console(
+            file=io.StringIO(),
+            width=24,
+            height=25,
+            record=True,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            theme=theme,
+            highlight=highlight,
+            _environ={},
+        )
+        segments = list(
+            console.render(Rule("中文标题", align="center"), console.options)
+        )
+        linked = _linked_segments(segments, url)
+        assert len(linked) == 2
+        assert linked[0].style is not None and linked[1].style is not None
+        assert linked[0].style._link_id == linked[1].style._link_id
+        assert linked[0].style.color == Style.parse("cyan").color
+
+        title_segs = [seg for seg in segments if seg.text == "中文标题"]
+        assert len(title_segs) == 1
+        if not highlight:
+            assert title_segs[0].style == Style.parse("bold yellow")
+            assert not title_segs[0].style._link
+        else:
+            assert title_segs[0].style is None or not title_segs[0].style._link
+
+
+@pytest.mark.parametrize(
+    "inner_url",
+    [
+        "https://inner.example.com",
+        "https://outer.example.com",
+    ],
+)
+def test_rule_center_linked_keeps_title_inner_link_independent(
+    inner_url: str,
+) -> None:
+    """Title links stay independent from the unified outer rule link, even when URLs match."""
+    outer_url = "https://outer.example.com"
+    console = _make_console(width=28)
+
+    markup_rule = Rule(
+        f"[bold]前[/][link={inner_url}]中文[/link][italic]后[/]",
+        style=f"link {outer_url}",
+        align="center",
+    )
+    markup_segs = list(console.render(markup_rule, console.options))
+    outer_segs = [
+        seg
+        for seg in markup_segs
+        if seg.text.strip() and set(seg.text.strip()) == {"─"}
+    ]
+    assert len(outer_segs) == 2
+    assert outer_segs[0].style is not None and outer_segs[1].style is not None
+    outer_id = outer_segs[0].style._link_id
+    assert outer_id != ""
+    assert outer_segs[1].style._link_id == outer_id
+    assert outer_segs[0].style._link == outer_url
+    assert outer_segs[1].style._link == outer_url
+
+    inner_segs = [seg for seg in markup_segs if seg.text == "中文"]
+    assert len(inner_segs) == 1
+    assert inner_segs[0].style is not None
+    assert inner_segs[0].style._link == inner_url
+    assert inner_segs[0].style._link_id != ""
+    assert inner_segs[0].style._link_id != outer_id
+
+    for plain_piece in ("前", "后"):
+        piece_segs = [seg for seg in markup_segs if seg.text == plain_piece]
+        assert len(piece_segs) == 1
+        assert piece_segs[0].style is not None
+        assert not piece_segs[0].style._link
+
+    # Text title carrying a direct Style(link=...) also stays independent
+    text_rule = Rule(
+        Text("中文", style=Style(link=inner_url)),
+        style=Style(link=outer_url),
+        align="center",
+    )
+    text_segs = list(console.render(text_rule, console.options))
+    text_outer = [
+        seg for seg in text_segs if seg.text.strip() and set(seg.text.strip()) == {"─"}
+    ]
+    text_inner = [seg for seg in text_segs if seg.text == "中文"]
+    assert len(text_outer) == 2 and len(text_inner) == 1
+    assert text_outer[0].style is not None and text_outer[1].style is not None
+    assert text_inner[0].style is not None
+    assert text_outer[0].style._link_id == text_outer[1].style._link_id
+    assert text_inner[0].style._link_id != text_outer[0].style._link_id
+
+
+def test_rule_center_linked_cjk_pairs_zwj_and_zero_width_titles() -> None:
+    """Linked center Rule handles inline CJK/pairs/ZWJ emoji, truncation, and zero-width titles."""
+    url = "https://example.com"
+    console = _make_console(width=30)
+
+    rich_title = (
+        "[bold red]系统——[/][link=https://inner]中文👨‍👩‍👧‍👦[/link][italic]……告警[/]"
+    )
+    segs = list(
+        console.render(
+            Rule(rich_title, style=f"cyan link {url}", align="center"),
+            console.options,
+        )
+    )
+    plain_line = "".join(seg.text for seg in segs).rstrip("\n")
+    assert cell_len(plain_line) == 30
+    outer_segs = _linked_segments(segs, url)
+    assert len(outer_segs) == 2
+    assert outer_segs[0].style is not None and outer_segs[1].style is not None
+    assert outer_segs[0].style._link_id == outer_segs[1].style._link_id
+    inner_segs = _linked_segments(segs, "https://inner")
+    assert len(inner_segs) == 1
+    assert inner_segs[0].style is not None
+    assert inner_segs[0].style._link_id != outer_segs[0].style._link_id
+
+    # Truncated CJK em-dash pair stays intact with unified outer link
+    trunc_console = _make_console(width=14)
+    trunc_segs = list(
+        trunc_console.render(
+            Rule("系统监控——东京", style=f"link {url}", align="center"),
+            trunc_console.options,
+        )
+    )
+    trunc_plain = "".join(seg.text for seg in trunc_segs).rstrip("\n")
+    assert trunc_plain == "─ 系统监控… ──"
+    assert cell_len(trunc_plain) == 14
+    trunc_linked = _linked_segments(trunc_segs, url)
+    assert len(trunc_linked) == 2
+    assert trunc_linked[0].style is not None and trunc_linked[1].style is not None
+    assert trunc_linked[0].style._link_id == trunc_linked[1].style._link_id
+
+    # Zero-width / empty-markup titles do not break width or link unification
+    for empty_title in ("[bold][/bold]", "\u200d"):
+        z_console = _make_console(width=12)
+        z_segs = list(
+            z_console.render(
+                Rule(empty_title, style=f"link {url}", align="center"),
+                z_console.options,
+            )
+        )
+        z_plain = "".join(seg.text for seg in z_segs).rstrip("\n")
+        assert cell_len(z_plain) == 12
+        z_linked = _linked_segments(z_segs, url)
+        assert len(z_linked) == 2
+        assert z_linked[0].style is not None and z_linked[1].style is not None
+        assert z_linked[0].style._link_id == z_linked[1].style._link_id
+
+
+@pytest.mark.parametrize("characters", ["🌟", "🇨🇳", "—", "─"])
+@pytest.mark.parametrize("justify", ["left", "center", "right", "full"])
+def test_rule_center_linked_wide_chars_under_options_justify_and_table(
+    characters: str, justify: JustifyMethod
+) -> None:
+    """Linked center Rule with wide fill chars keeps exact alignment and unified _link_id under justify and Table."""
+    url = "https://example.com"
+    rule = Rule(
+        "中文", characters=characters, style=f"on blue link {url}", align="center"
+    )
+    console = _make_console(width=12)
+    base_opts = dataclasses.replace(console.options, max_width=12, justify=None)
+    just_opts = dataclasses.replace(console.options, max_width=12, justify=justify)
+
+    base_segs = list(console.render(rule, base_opts))
+    just_segs = list(console.render(rule, just_opts))
+
+    base_plain = "".join(seg.text for seg in base_segs)
+    just_plain = "".join(seg.text for seg in just_segs)
+    assert just_plain == base_plain
+    assert cell_len(just_plain.rstrip("\n")) == 12
+
+    linked = _linked_segments(just_segs, url)
+    assert len(linked) == 2
+    assert linked[0].style is not None and linked[1].style is not None
+    assert linked[0].style._link_id == linked[1].style._link_id
+
+    table = Table()
+    table.add_column("Col", width=12, justify=justify)
+    table.add_row(rule)
+    table_console = _make_console(width=20)
+    table_segs = list(table_console.render(table, table_console.options))
+    table_linked = _linked_segments(table_segs, url)
+    assert len(table_linked) == 2
+    assert table_linked[0].style is not None and table_linked[1].style is not None
+    assert table_linked[0].style._link_id == table_linked[1].style._link_id
+
+    panel_console = _make_console(width=16)
+    panel_segs = list(
+        panel_console.render(
+            Panel(rule, width=16, style="on black"),
+            dataclasses.replace(panel_console.options, justify=justify),
+        )
+    )
+    panel_linked = _linked_segments(panel_segs, url)
+    assert len(panel_linked) == 2
+    assert panel_linked[0].style is not None and panel_linked[1].style is not None
+    assert panel_linked[0].style._link_id == panel_linked[1].style._link_id
+
+
+def test_rule_center_linked_end_crop_html_ascii_and_fallbacks() -> None:
+    """Linked center Rule handles end='', crop=False, export_html, ascii_only, empty/invalid style, and narrow widths."""
+    url = "https://example.com"
+
+    # end="" vs end="\n" and crop=False keep end unstyled
+    for end in ("", "\n", "\n\n"):
+        for crop in (True, False):
+            c = _make_console(width=20)
+            c.print(
+                Rule("中文", style=f"link {url}", align="center", end=end),
+                crop=crop,
+            )
+            plain = c.export_text(clear=False, styles=False)
+            styled = c.export_text(styles=True)
+            assert plain == f"─────── 中文 ───────{end}"
+            matches = _OSC8_RE.findall(styled)
+            assert len(matches) == 2
+            assert matches[0] == matches[1] == (matches[0][0], url)
+            if end:
+                assert styled.endswith(f"\x1b]8;;\x1b\\{end}")
+            else:
+                assert styled.endswith("\x1b]8;;\x1b\\")
+
+    # export_html emits valid anchor tags for both halves without wrapping title
+    html_console = _make_console(width=20)
+    html_console.print(
+        Rule(
+            "[link=https://inner.example]中文[/link]",
+            style=f"link {url}",
+            align="center",
+        )
+    )
+    html = html_console.export_html()
+    assert html.count(f'href="{url}"') == 2
+    assert html.count('href="https://inner.example"') == 1
+
+    # options.ascii_only falls back to '-' with unified link_id
+    ascii_console = _make_console(width=16)
+    ascii_opts = dataclasses.replace(
+        ascii_console.options, encoding="ascii", max_width=16
+    )
+    ascii_segs = list(
+        ascii_console.render(
+            Rule("中文", characters="🌟", style=f"link {url}", align="center"),
+            ascii_opts,
+        )
+    )
+    ascii_plain = "".join(seg.text for seg in ascii_segs).rstrip("\n")
+    assert ascii_plain == "----- 中文 -----"
+    ascii_linked = _linked_segments(ascii_segs, url)
+    assert len(ascii_linked) == 2
+    assert ascii_linked[0].style is not None and ascii_linked[1].style is not None
+    assert ascii_linked[0].style._link_id == ascii_linked[1].style._link_id
+
+    # Style(link="") takes the non-link path with no OSC-8 codes
+    empty_link_console = _make_console(width=16)
+    empty_link_console.print(Rule("中文", style=Style(link=""), align="center"))
+    empty_link_plain = empty_link_console.export_text(clear=False, styles=False)
+    empty_link_styled = empty_link_console.export_text(styles=True)
+    assert empty_link_plain == "───── 中文 ─────\n"
+    assert "\x1b]8;" not in empty_link_styled
+
+    # Invalid style string falls back to Style.null() without raising MissingStyle
+    invalid_console = _make_console(width=16)
+    invalid_console.print(Rule("中文", style="not_a_style", align="center"))
+    invalid_plain = invalid_console.export_text(clear=False, styles=False)
+    invalid_styled = invalid_console.export_text(styles=True)
+    assert invalid_plain == "───── 中文 ─────\n"
+    assert invalid_styled == "───── 中文 ─────\n"
+
+    # Narrow widths: < 4 and 4 fall back to single linked _rule_line; 5 and 6 unify both halves
+    for width in (1, 2, 3, 4):
+        nw_console = _make_console(width=width)
+        nw_segs = list(
+            nw_console.render(
+                Rule("中文标题", style=f"link {url}", align="center"),
+                nw_console.options,
+            )
+        )
+        assert "".join(seg.text for seg in nw_segs) == f"{'─' * width}\n"
+        nw_linked = _linked_segments(nw_segs, url)
+        assert len(nw_linked) == 1
+        assert nw_linked[0].style is not None and nw_linked[0].style._link_id != ""
+
+    for width, expected in ((5, "─ … ─"), (6, "─ … ──")):
+        nw_console = _make_console(width=width)
+        nw_segs = list(
+            nw_console.render(
+                Rule("中文标题", style=f"link {url}", align="center"),
+                nw_console.options,
+            )
+        )
+        assert "".join(seg.text for seg in nw_segs).rstrip("\n") == expected
+        nw_linked = _linked_segments(nw_segs, url)
+        assert len(nw_linked) == 2
+        assert nw_linked[0].style is not None and nw_linked[1].style is not None
+        assert nw_linked[0].style._link_id == nw_linked[1].style._link_id
+
+
+@pytest.mark.parametrize("align", ["left", "right"])
+def test_rule_left_right_linked_stays_single_unified_link(
+    align: AlignMethod,
+) -> None:
+    """Left- and right-aligned linked Rules emit a single unified link segment distinct from title links."""
+    outer_url = "https://outer.example.com"
+    inner_url = "https://inner.example.com"
+    rule = Rule(
+        f"[link={inner_url}]中文[/link]",
+        style=f"link {outer_url}",
+        align=align,
+    )
+    console = _make_console(width=20)
+    first_segs = list(console.render(rule, console.options))
+    second_segs = list(console.render(rule, console.options))
+
+    first_outer = _linked_segments(first_segs, outer_url)
+    first_inner = _linked_segments(first_segs, inner_url)
+    second_outer = _linked_segments(second_segs, outer_url)
+    assert len(first_outer) == 1
+    assert len(first_inner) == 1
+    assert len(second_outer) == 1
+    assert first_outer[0].style is not None
+    assert first_inner[0].style is not None
+    assert second_outer[0].style is not None
+    assert first_outer[0].style._link_id != first_inner[0].style._link_id
+    assert first_outer[0].style._link_id != second_outer[0].style._link_id
+    assert cell_len("".join(seg.text for seg in first_segs).rstrip("\n")) == 20
+
+
+def test_rule_center_non_link_output_unchanged() -> None:
+    """Non-linked center Rule preserves exact segment and ANSI output."""
+    console = _make_console(width=20)
+    console.print(Rule("中文标题", style="bold cyan", align="center"))
+    plain = console.export_text(clear=False, styles=False)
+    styled = console.export_text(styles=True)
+    assert plain == "───── 中文标题 ─────\n"
+    assert styled == "\x1b[1;36m───── \x1b[0m中文标题\x1b[1;36m ─────\x1b[0m\n"
+    assert "\x1b]8;" not in styled

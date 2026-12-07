@@ -9,6 +9,7 @@ from .cells import (
 from .console import Console, ConsoleOptions, RenderResult
 from .jupyter import JupyterMixin
 from .measure import Measurement
+from .segment import Segment
 from .style import Style
 from .text import Text
 
@@ -141,6 +142,19 @@ class Rule(JupyterMixin):
             right_length = width - cell_len(left_plain) - cell_len(title_text.plain) - 2
             right = Text(characters * (right_length // chars_len + 1))
             right.plain = set_cell_size(right.plain, right_length)
+            line_style = console.get_style(self.style, default=Style.null())
+            if line_style._link:
+                line_style = line_style.copy()
+                title_text.end = ""
+                title_text.justify = "default"
+                title_text.overflow = "ignore"
+                title_text.no_wrap = True
+                yield Segment(left_plain + " ", line_style)
+                yield from console.render(title_text, options)
+                yield Segment(" " + right.plain, line_style)
+                if self.end:
+                    yield Segment(self.end)
+                return
             rule_text.append(left_plain + " ", self.style)
             rule_text.append(title_text)
             rule_text.append(" " + right.plain, self.style)
