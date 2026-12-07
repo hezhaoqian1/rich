@@ -2,7 +2,7 @@ from typing import TYPE_CHECKING
 
 from .align import AlignMethod
 from .box import ROUNDED, Box
-from .cells import cell_len, split_text
+from .cells import _is_split_cjk_pair, cell_len, split_text
 from .jupyter import JupyterMixin
 from .measure import Measurement, measure_renderables
 from .padding import Padding, PaddingDimensions
@@ -51,23 +51,6 @@ def _has_visible_content(text: str, known_cell_len: int | None = None) -> bool:
     if stripped.isascii() and stripped.isprintable():
         return True
     return cell_len(stripped) > 0
-
-
-def _is_split_cjk_pair(source: str, prefix: str) -> bool:
-    """Return True if prefix splits an exact 2-char '——' or '……' pair in source."""
-    if not prefix:
-        return False
-    ch = prefix[-1]
-    if ch not in ("—", "…"):
-        return False
-    prefix_len = len(prefix)
-    return (
-        prefix_len < len(source)
-        and source.startswith(prefix)
-        and source[prefix_len] == ch
-        and (prefix_len < 2 or (prefix[-2] != ch and prefix[-2] != "\u200d"))
-        and (prefix_len + 1 >= len(source) or source[prefix_len + 1] != ch)
-    )
 
 
 class Panel(JupyterMixin):
