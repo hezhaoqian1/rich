@@ -11,6 +11,8 @@ from .style import Style, StyleType
 from .text import Span, Text, TextType
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
     from .console import Console, ConsoleOptions, RenderableType, RenderResult
 
 
@@ -51,6 +53,24 @@ def _has_visible_content(text: str, known_cell_len: int | None = None) -> bool:
     if stripped.isascii() and stripped.isprintable():
         return True
     return cell_len(stripped) > 0
+
+
+def _apply_linked_style(
+    segments: "Iterable[Segment]", base_style: Style
+) -> "Iterable[Segment]":
+    """Apply a linked base style using its pre-minted ``_link_id`` while preserving inner links."""
+    link_id = base_style._link_id
+    for text, seg_style, control in segments:
+        if control is not None:
+            yield Segment(text, None, control)
+        else:
+            applied = base_style + seg_style
+            applied._link_id = (
+                seg_style._link_id
+                if seg_style is not None and seg_style._link
+                else link_id
+            )
+            yield Segment(text, applied, None)
 
 
 class Panel(JupyterMixin):
@@ -200,7 +220,10 @@ class Panel(JupyterMixin):
             Padding(self.renderable, _padding) if any(_padding) else self.renderable
         )
         style = console.get_style(self.style)
-        border_style = style + console.get_style(self.border_style)
+        raw_border_style = console.get_style(self.border_style)
+        border_style = style + raw_border_style
+        has_style_link = bool(style._link)
+        has_border_link = bool(border_style._link)
         width = (
             options.max_width
             if self.width is None
@@ -383,64 +406,81 @@ class Panel(JupyterMixin):
         child_options = options.update(
             width=child_width, height=child_height, highlight=self.highlight
         )
-        lines = console.render_lines(renderable, child_options, style=style)
+        lines = console.render_lines(
+            renderable, child_options, style=None if has_style_link else style
+        )
+
+        label_style = (
+            border_style.update_link(None) if has_border_link else border_style
+        )
+        body_style: Style | None = None
+        if has_style_link:
+            body_style = style.copy()
+            if not raw_border_style._link:
+                body_style._link_id = border_style._link_id
 
         line_start = Segment(box.mid_left, border_style)
         line_end = Segment(f"{box.mid_right}", border_style)
         new_line = Segment.line()
-        if title_text is None or width <= 4:
-            yield Segment(box.get_top([width - 2]), border_style)
-        else:
-            aligned_title = align_text(
-                title_text,
-                width - 4,
-                self.title_align,
-                box.top,
-                border_style,
-                title_length,
-            )
-            if aligned_title is None:
-                yield Segment(box.get_top([width - 2]), border_style)
-            else:
-                yield Segment(box.top_left + box.top, border_style)
-                yield from console.render(
-                    aligned_title,
-                    child_options.update(
-                        width=width - 4, justify="default", overflow="crop"
-                    ),
-                )
-                yield Segment(box.top + box.top_right, border_style)
 
+        def _render_label_bar(
+            label: Text | None,
+            label_align: str,
+            label_length: int | None,
+            get_solid: "Callable[[Iterable[int]], str]",
+            left_cap: str,
+            fill_char: str,
+            right_cap: str,
+        ) -> "Iterable[Segment]":
+            if label is None or width <= 4:
+                yield Segment(get_solid([width - 2]), border_style)
+                return
+            aligned = align_text(
+                label, width - 4, label_align, fill_char, label_style, label_length
+            )
+            if aligned is None:
+                yield Segment(get_solid([width - 2]), border_style)
+                return
+            yield Segment(left_cap, border_style)
+            rendered = console.render(
+                aligned,
+                child_options.update(
+                    width=width - 4, justify="default", overflow="crop"
+                ),
+            )
+            if has_border_link:
+                yield from _apply_linked_style(rendered, border_style)
+            else:
+                yield from rendered
+            yield Segment(right_cap, border_style)
+
+        yield from _render_label_bar(
+            title_text,
+            self.title_align,
+            title_length,
+            box.get_top,
+            box.top_left + box.top,
+            box.top,
+            box.top + box.top_right,
+        )
         yield new_line
         for line in lines:
             yield line_start
-            yield from line
+            if body_style is not None:
+                yield from _apply_linked_style(line, body_style)
+            else:
+                yield from line
             yield line_end
             yield new_line
-
-        if subtitle_text is None or width <= 4:
-            yield Segment(box.get_bottom([width - 2]), border_style)
-        else:
-            aligned_subtitle = align_text(
-                subtitle_text,
-                width - 4,
-                self.subtitle_align,
-                box.bottom,
-                border_style,
-                subtitle_length,
-            )
-            if aligned_subtitle is None:
-                yield Segment(box.get_bottom([width - 2]), border_style)
-            else:
-                yield Segment(box.bottom_left + box.bottom, border_style)
-                yield from console.render(
-                    aligned_subtitle,
-                    child_options.update(
-                        width=width - 4, justify="default", overflow="crop"
-                    ),
-                )
-                yield Segment(box.bottom + box.bottom_right, border_style)
-
+        yield from _render_label_bar(
+            subtitle_text,
+            self.subtitle_align,
+            subtitle_length,
+            box.get_bottom,
+            box.bottom_left + box.bottom,
+            box.bottom,
+            box.bottom + box.bottom_right,
+        )
         yield new_line
 
     def __rich_measure__(

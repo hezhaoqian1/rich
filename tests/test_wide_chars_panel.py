@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 import functools
 import io
+import re
 
 import pytest
 
@@ -17,12 +18,13 @@ from rich.console import (
     ConsoleOptions,
     OverflowMethod,
     RenderableType,
+    RenderResult,
 )
 from rich.measure import Measurement
-from rich.padding import PaddingDimensions
+from rich.padding import Padding, PaddingDimensions
 from rich.panel import Panel
-from rich.segment import Segment
-from rich.style import Style
+from rich.segment import ControlType, Segment
+from rich.style import Style, StyleType
 from rich.table import Table
 from rich.text import Span, Text
 
@@ -3592,3 +3594,605 @@ def test_console_log_locals_panel_title_renders_italic_when_markup_disabled() ->
     assert "[i]locals" not in top_no_markup
     assert "\x1b[34m \x1b[0m\x1b[3;34mlocals\x1b[0m\x1b[34m \x1b[0m" in top_no_markup
     assert top_no_markup == top_ref
+
+
+_OSC8_RE = re.compile(
+    r"\x1b\]8;id=([^;]+);([^\x1b]+)\x1b\\(.*?)\x1b\]8;;\x1b\\",
+    re.DOTALL,
+)
+_HTML_A_RE = re.compile(r'<a href="([^"]+)">(.*?)</a>', re.DOTALL)
+
+
+def _make_osc8_console(
+    *,
+    width: int = 36,
+    height: int = 25,
+    no_color: bool = False,
+    markup: bool = True,
+) -> tuple[Console, io.StringIO]:
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        width=width,
+        height=height,
+        record=True,
+        no_color=no_color,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=markup,
+        highlight=False,
+        _environ={},
+    )
+    return console, buf
+
+
+def _raw_panel_segments(
+    panel: Panel, console: Console, options: ConsoleOptions | None = None
+) -> list[Segment]:
+    items = list(panel.__rich_console__(console, options or console.options))
+    segments: list[Segment] = []
+    for item in items:
+        assert isinstance(item, Segment)
+        segments.append(item)
+    return segments
+
+
+def _render_panel_osc8(
+    panel: Panel,
+    *,
+    width: int = 36,
+    height: int = 25,
+    no_color: bool = False,
+    crop: bool = True,
+    markup: bool = True,
+) -> tuple[str, list[tuple[str, str, str]], Console]:
+    console, buf = _make_osc8_console(
+        width=width, height=height, no_color=no_color, markup=markup
+    )
+    console.print(panel, crop=crop)
+    raw = buf.getvalue()
+    return raw, _OSC8_RE.findall(raw), console
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize("expand", [True, False])
+@pytest.mark.parametrize("padding", [(0, 0), (1, 2)])
+def test_panel_linked_style_single_osc8_link_id_across_borders_labels_padding_and_body(
+    align: AlignMethod,
+    expand: bool,
+    padding: PaddingDimensions,
+) -> None:
+    """Panel(..., style='link ...') unifies OSC-8 _link_id across borders, labels, padding, and body."""
+    panel = Panel(
+        Text.from_markup("内容第一行[b]高亮[/b]\n第二行"),
+        title="中文标题",
+        title_align=align,
+        subtitle="中文副标题",
+        subtitle_align=align,
+        expand=expand,
+        padding=padding,
+        style="link https://example.com",
+    )
+    _, links, console = _render_panel_osc8(panel, width=32)
+    assert len(links) >= 3
+    assert all(url == "https://example.com" for _, url, _ in links)
+    ids = {lid for lid, _, _ in links}
+    assert len(ids) == 1 and next(iter(ids)) != ""
+
+    top, _, bottom, _ = Padding.unpack(padding)
+    expected_lines = 2 + top + 2 + bottom
+    html = console.export_html(inline_styles=True)
+    anchors = _HTML_A_RE.findall(html)
+    assert all(url == "https://example.com" for url, _ in anchors)
+    assert all("\n" not in payload for _, payload in anchors)
+    assert len(anchors) >= expected_lines
+
+
+@pytest.mark.parametrize("no_color", [False, True])
+def test_panel_linked_style_fit_cjk_fullwidth_zwj_emoji_and_no_color(
+    no_color: bool,
+) -> None:
+    """Panel.fit with CJK, fullwidth ——/……, and ZWJ emoji shares one _link_id with intact cell widths."""
+    panel = Panel.fit(
+        Text.from_markup("👨‍👩‍👧‍👦中文——内容……\n👩🏽‍💻[bold]第二行[/bold]"),
+        title="🚀 标题——测试……",
+        subtitle="👨‍👩‍👧‍👦 副题……完成",
+        padding=(1, 2),
+        style="red on blue link https://example.com",
+    )
+    _, links, console = _render_panel_osc8(panel, width=44, no_color=no_color)
+    assert len(links) >= 5
+    assert all(url == "https://example.com" for _, url, _ in links)
+    ids = {lid for lid, _, _ in links}
+    assert len(ids) == 1 and next(iter(ids)) != ""
+
+    plain_lines = console.export_text(styles=False).splitlines()
+    assert len(plain_lines) == 6
+    line_width = cell_len(plain_lines[0])
+    assert line_width < 44
+    assert [cell_len(line) for line in plain_lines] == [line_width] * 6
+    assert "🚀 标题——测试……" in plain_lines[0]
+    assert "👨‍👩‍👧‍👦中文——内容……" in plain_lines[2]
+    assert "👩🏽‍💻第二行" in plain_lines[3]
+    assert "👨‍👩‍👧‍👦 副题……完成" in plain_lines[5]
+
+
+def test_panel_linked_style_preserves_border_style_and_label_precedence() -> None:
+    """border_style color/bgcolor/not-bold and title/subtitle styles win over Panel style while unifying _link_id."""
+    panel = Panel(
+        Text.from_markup("正文[not bold]细体[/not bold]"),
+        title=Text("标题", style="red"),
+        subtitle=Text("副题", style="italic"),
+        width=24,
+        padding=(0, 1),
+        style="bold green on blue link https://outer.example",
+        border_style="not bold yellow",
+    )
+    console, _ = _make_osc8_console(width=32)
+    segments = _raw_panel_segments(panel, console)
+
+    non_newline = [seg for seg in segments if seg.control is None and seg.text != "\n"]
+    link_ids = {seg.style._link_id for seg in non_newline if seg.style is not None}
+    assert len(link_ids) == 1 and next(iter(link_ids)) != ""
+    assert all(
+        seg.style is not None and seg.style._link == "https://outer.example"
+        for seg in non_newline
+    )
+
+    by_text = {seg.text: seg.style for seg in non_newline}
+    border_seg = by_text["╭─"]
+    assert border_seg is not None
+    assert border_seg == Style.parse(
+        "not bold yellow on blue link https://outer.example"
+    )
+    assert by_text["│"] == border_seg
+    assert by_text["─╮"] == border_seg
+    assert by_text["╰─"] == border_seg
+    assert by_text["─╯"] == border_seg
+
+    title_seg = by_text[" 标题 "]
+    assert title_seg == Style.parse("not bold red on blue link https://outer.example")
+    subtitle_seg = by_text[" 副题 "]
+    assert subtitle_seg == Style.parse(
+        "not bold italic yellow on blue link https://outer.example"
+    )
+    assert by_text["正文"] == Style.parse(
+        "bold green on blue link https://outer.example"
+    )
+    assert by_text["细体"] == Style.parse(
+        "not bold green on blue link https://outer.example"
+    )
+
+
+def test_panel_linked_style_preserves_inner_title_subtitle_and_body_links() -> None:
+    """Inner links in title, subtitle, and body keep distinct _link_ids for both distinct and same URLs."""
+    # 1. Distinct URLs in title, subtitle, and body
+    diff_panel = Panel(
+        Text.from_markup("外体[link=https://body.example]体[b]链[/b][/link]尾"),
+        title="头[link=https://title.example]标[b]题[/b][/link]",
+        subtitle="底[link=https://sub.example]副[i]题[/i][/link]",
+        width=36,
+        style="on blue link https://outer.example",
+        border_style="yellow",
+    )
+    _, diff_links, _ = _render_panel_osc8(diff_panel, width=40)
+    outer_ids = {lid for lid, url, _ in diff_links if url == "https://outer.example"}
+    title_ids = {lid for lid, url, _ in diff_links if url == "https://title.example"}
+    sub_ids = {lid for lid, url, _ in diff_links if url == "https://sub.example"}
+    body_ids = {lid for lid, url, _ in diff_links if url == "https://body.example"}
+    assert len(outer_ids) == 1
+    assert len(title_ids) == 1
+    assert len(sub_ids) == 1
+    assert len(body_ids) == 1
+    assert len(outer_ids | title_ids | sub_ids | body_ids) == 4
+
+    # 2. Identical URL as outer Panel style in title, subtitle, and body
+    same_url = "https://same.example"
+    same_panel = Panel(
+        Text.from_markup(f"外[link={same_url}]体[b]链[/b][/link]尾"),
+        title=f"头[link={same_url}]标[b]签[/b][/link]",
+        subtitle=f"底[link={same_url}]副[i]注[/i][/link]",
+        width=36,
+        style=f"link {same_url}",
+    )
+    console, _ = _make_osc8_console(width=40)
+    segs = [
+        seg
+        for seg in _raw_panel_segments(same_panel, console)
+        if seg.control is None and seg.text != "\n"
+    ]
+    title_inner_ids = {
+        seg.style._link_id
+        for seg in segs
+        if seg.text in ("标", "签") and seg.style is not None
+    }
+    sub_inner_ids = {
+        seg.style._link_id
+        for seg in segs
+        if seg.text in ("副", "注") and seg.style is not None
+    }
+    body_inner_ids = {
+        seg.style._link_id
+        for seg in segs
+        if seg.text in ("体", "链") and seg.style is not None
+    }
+    outer_seg_ids = {
+        seg.style._link_id
+        for seg in segs
+        if seg.text in ("╭─", "─╮", "│", "╰─", "─╯", "外", "尾")
+        and seg.style is not None
+    }
+    assert len(outer_seg_ids) == 1
+    assert len(title_inner_ids) == 1
+    assert len(sub_inner_ids) == 1
+    assert len(body_inner_ids) == 1
+    assert len(outer_seg_ids | title_inner_ids | sub_inner_ids | body_inner_ids) == 4
+
+
+def test_panel_linked_border_style_only_unifies_border_chrome_and_preserves_inner_links() -> (
+    None
+):
+    """border_style='link ...' alone unifies border + label chrome on one _link_id without linking body."""
+    panel = Panel(
+        Text("主体中文内容"),
+        title=Text.from_markup("前[link=https://inner.example]内[b]链[/b][/link]后"),
+        subtitle=Text("副标题", style="magenta"),
+        width=34,
+        padding=(1, 2),
+        style="on blue",
+        border_style="yellow link https://border.example",
+    )
+    console, _ = _make_osc8_console(width=40)
+    segments = _raw_panel_segments(panel, console)
+
+    border_ids: set[str] = set()
+    inner_ids: set[str] = set()
+    body_checked = 0
+    for seg in segments:
+        if seg.control is not None or seg.text == "\n":
+            continue
+        assert seg.style is not None
+        if seg.text in ("内", "链"):
+            assert seg.style._link == "https://inner.example"
+            assert seg.style == Style.parse(
+                "yellow on blue link https://inner.example"
+            ) or seg.style == Style.parse(
+                "bold yellow on blue link https://inner.example"
+            )
+            inner_ids.add(seg.style._link_id)
+        elif seg.text == "主体中文内容":
+            assert seg.style._link is None
+            assert seg.style == Style.parse("on blue")
+            body_checked += 1
+        elif seg.style._link == "https://border.example":
+            border_ids.add(seg.style._link_id)
+        else:
+            # Body padding spaces are unlinked with panel style
+            assert seg.text.strip() == ""
+            assert seg.style._link is None
+            assert seg.style == Style.parse("on blue")
+
+    assert body_checked == 1
+    assert len(border_ids) == 1 and next(iter(border_ids)) != ""
+    assert len(inner_ids) == 1 and inner_ids != border_ids
+
+    # Check magenta subtitle inherited border_link_id and magenta on blue style
+    sub_segs = [seg for seg in segments if seg.text == " 副标题 "]
+    assert len(sub_segs) == 1
+    assert sub_segs[0].style == Style.parse(
+        "magenta on blue link https://border.example"
+    )
+    assert sub_segs[0].style is not None
+    assert sub_segs[0].style._link_id in border_ids
+
+    # Also verify same-URL inner link inside linked border_style stays distinct
+    same_url = "https://border.example"
+    same_border_panel = Panel(
+        "内容",
+        title=f"前[link={same_url}]内[/link]后",
+        width=28,
+        border_style=f"yellow link {same_url}",
+    )
+    same_segs = _raw_panel_segments(same_border_panel, console)
+    same_inner = [seg for seg in same_segs if seg.text == "内"]
+    same_chrome = [
+        seg for seg in same_segs if seg.text in ("╭─", "─╮", "│", "╰─", "─╯")
+    ]
+    assert len(same_inner) == 1 and same_inner[0].style is not None
+    chrome_ids = {seg.style._link_id for seg in same_chrome if seg.style is not None}
+    assert len(chrome_ids) == 1
+    assert same_inner[0].style._link_id not in chrome_ids
+
+
+def test_panel_linked_style_and_linked_border_style_both_unified_separately() -> None:
+    """When both style and border_style carry links, border chrome and body+padding each unify on one fresh _link_id."""
+    panel = Panel(
+        Text.from_markup("正文[link=https://body-inner.example]体链[/link]尾"),
+        title="头[link=https://title-inner.example]标链[/link]",
+        subtitle="中文副标题",
+        width=36,
+        height=6,
+        padding=(1, 2),
+        style="bold green on blue link https://panel.example",
+        border_style="not bold yellow link https://border.example",
+    )
+    _, links, console = _render_panel_osc8(panel, width=40, crop=False)
+    assert all("\n" not in payload for _, _, payload in links)
+
+    border_ids = {lid for lid, url, _ in links if url == "https://border.example"}
+    panel_ids = {lid for lid, url, _ in links if url == "https://panel.example"}
+    title_inner_ids = {
+        lid for lid, url, _ in links if url == "https://title-inner.example"
+    }
+    body_inner_ids = {
+        lid for lid, url, _ in links if url == "https://body-inner.example"
+    }
+    assert len(border_ids) == 1
+    assert len(panel_ids) == 1
+    assert len(title_inner_ids) == 1
+    assert len(body_inner_ids) == 1
+    assert len(border_ids | panel_ids | title_inner_ids | body_inner_ids) == 4
+
+    # Verify visual style precedence on raw segments (border is not bold yellow on blue; body is bold green on blue)
+    raw_segs = _raw_panel_segments(panel, console)
+    by_text = {
+        seg.text: seg.style
+        for seg in raw_segs
+        if seg.control is None and seg.text != "\n"
+    }
+    assert by_text["╭─"] == Style.parse(
+        "not bold yellow on blue link https://border.example"
+    )
+    assert by_text[" 中文副标题 "] == Style.parse(
+        "not bold yellow on blue link https://border.example"
+    )
+    assert by_text["正文"] == Style.parse(
+        "bold green on blue link https://panel.example"
+    )
+
+    # Identical URL on both style and border_style yields 2 distinct unified IDs (border vs body)
+    same_url = "https://same.example"
+    same_panel = Panel(
+        "内容",
+        title="标题",
+        subtitle="副题",
+        padding=(1, 1),
+        width=20,
+        style=f"link {same_url}",
+        border_style=f"yellow link {same_url}",
+    )
+    _, same_links, _ = _render_panel_osc8(same_panel, width=24)
+    assert all(url == same_url for _, url, _ in same_links)
+    assert len({lid for lid, _, _ in same_links}) == 2
+
+
+def test_panel_linked_reused_style_and_panel_mint_fresh_ids_without_mutation() -> None:
+    """Reusing Style(link=...) or Panel across renders mints distinct fresh _link_ids and never mutates Style."""
+    shared_style = Style(bgcolor="blue", link="https://panel.example")
+    shared_border = Style(color="yellow", link="https://border.example")
+    orig_style_id = shared_style._link_id
+    orig_border_id = shared_border._link_id
+
+    # Case B: reused panel style
+    panel_b = Panel("中文", title="标题", subtitle="副题", width=22, style=shared_style)
+    _, b1_links, _ = _render_panel_osc8(panel_b, width=26)
+    _, b2_links, _ = _render_panel_osc8(panel_b, width=26)
+    b1_ids = {lid for lid, _, _ in b1_links}
+    b2_ids = {lid for lid, _, _ in b2_links}
+    assert len(b1_ids) == 1 and len(b2_ids) == 1
+    assert b1_ids != b2_ids
+    assert orig_style_id not in (b1_ids | b2_ids)
+    assert shared_style._link_id == orig_style_id
+
+    # Case C1: reused border style
+    panel_c1 = Panel(
+        "中文", title="标题", subtitle="副题", width=22, border_style=shared_border
+    )
+    _, c1a_links, _ = _render_panel_osc8(panel_c1, width=26)
+    _, c1b_links, _ = _render_panel_osc8(panel_c1, width=26)
+    c1a_ids = {lid for lid, _, _ in c1a_links}
+    c1b_ids = {lid for lid, _, _ in c1b_links}
+    assert len(c1a_ids) == 1 and len(c1b_ids) == 1
+    assert c1a_ids != c1b_ids
+    assert orig_border_id not in (c1a_ids | c1b_ids)
+    assert shared_border._link_id == orig_border_id
+
+    # Case C2: both reused
+    panel_c2 = Panel(
+        "中文",
+        title="标题",
+        subtitle="副题",
+        width=22,
+        style=shared_style,
+        border_style=shared_border,
+    )
+    _, c2a_links, _ = _render_panel_osc8(panel_c2, width=26)
+    _, c2b_links, _ = _render_panel_osc8(panel_c2, width=26)
+    c2a_ids = {lid for lid, _, _ in c2a_links}
+    c2b_ids = {lid for lid, _, _ in c2b_links}
+    assert len(c2a_ids) == 2 and len(c2b_ids) == 2
+    assert c2a_ids.isdisjoint(c2b_ids)
+    assert orig_style_id not in (c2a_ids | c2b_ids)
+    assert orig_border_id not in (c2a_ids | c2b_ids)
+    assert shared_style._link_id == orig_style_id
+    assert shared_border._link_id == orig_border_id
+
+    # Console.get_style is called once per style field per render
+    class _CountingConsole(Console):
+        def __init__(self) -> None:
+            super().__init__(
+                file=io.StringIO(),
+                width=26,
+                force_terminal=True,
+                color_system="truecolor",
+                legacy_windows=False,
+                _environ={},
+            )
+            self.style_calls = 0
+            self.border_calls = 0
+
+        def get_style(
+            self, name: StyleType, *, default: StyleType | None = None
+        ) -> Style:
+            if name == "link https://count-panel.example":
+                self.style_calls += 1
+            elif name == "link https://count-border.example":
+                self.border_calls += 1
+            return super().get_style(name, default=default)
+
+    counting = _CountingConsole()
+    list(
+        counting.render(
+            Panel(
+                "中文",
+                title="标题",
+                subtitle="副题",
+                style="link https://count-panel.example",
+                border_style="link https://count-border.example",
+            ),
+            counting.options,
+        )
+    )
+    assert counting.style_calls == 1
+    assert counting.border_calls == 1
+
+
+@pytest.mark.parametrize(
+    "panel_style,border_style,expected_id_count",
+    [
+        ("on blue link https://panel.example", "none", 1),
+        ("on blue", "yellow link https://border.example", 1),
+        (
+            "on blue link https://panel.example",
+            "yellow link https://border.example",
+            2,
+        ),
+    ],
+)
+def test_panel_linked_newlines_unstyled_height_narrow_and_control_segments(
+    panel_style: str,
+    border_style: str,
+    expected_id_count: int,
+) -> None:
+    """Linked Panels keep newlines unstyled under crop=False/HTML, handle height/narrow widths, and preserve control segments."""
+    # 1. Multiline with height clipping & expansion + crop=False + export_html
+    for height, expected_newlines in ((3, 3), (6, 6), (2, 2)):
+        panel = Panel(
+            "第一行\n第二行\n第三行",
+            title="中文标题",
+            subtitle="中文副题",
+            width=22,
+            height=height,
+            style=panel_style,
+            border_style=border_style,
+        )
+        console, _ = _make_osc8_console(width=26, height=10)
+        raw_segs = _raw_panel_segments(panel, console)
+        newlines = [seg for seg in raw_segs if seg.control is None and "\n" in seg.text]
+        assert newlines == [Segment("\n", None)] * expected_newlines
+
+        _, links, html_console = _render_panel_osc8(
+            panel, width=26, height=10, crop=False
+        )
+        assert all("\n" not in payload for _, _, payload in links)
+        expected_ids = 1 if height == 2 else expected_id_count
+        assert len({lid for lid, _, _ in links}) == expected_ids
+
+        html = html_console.export_html(inline_styles=True)
+        for _, payload in _HTML_A_RE.findall(html):
+            assert "\n" not in payload
+
+    # 2. Narrow widths: width=4 (no title), width=5 (CJK solid fallback), width=6 (CJK unpad)
+    for narrow_width in (4, 5, 6):
+        narrow = Panel(
+            "中",
+            box=box.SQUARE,
+            title="中文",
+            subtitle="副题",
+            width=narrow_width,
+            padding=0,
+            style=panel_style,
+            border_style=border_style,
+        )
+        _, narrow_links, narrow_con = _render_panel_osc8(narrow, width=20, crop=False)
+        assert all("\n" not in payload for _, _, payload in narrow_links)
+        assert len({lid for lid, _, _ in narrow_links}) == expected_id_count
+        narrow_lines = narrow_con.export_text(styles=False).splitlines()
+        assert [cell_len(line) for line in narrow_lines] == [narrow_width] * 3
+
+    # 3. Control segments inside body remain unstyled with control payload preserved
+    class _WithControl:
+        def __rich_console__(
+            self, _console: Console, _options: ConsoleOptions
+        ) -> RenderResult:
+            yield Segment("中文")
+            yield Segment("\x07", None, ((ControlType.BELL,),))
+            yield Segment("\n", None, ((ControlType.HOME,),))
+
+    ctrl_panel = Panel(
+        _WithControl(),
+        title="标题",
+        width=16,
+        style=panel_style,
+        border_style=border_style,
+    )
+    ctrl_console, _ = _make_osc8_console(width=20)
+    ctrl_segs = _raw_panel_segments(ctrl_panel, ctrl_console)
+    control_only = [seg for seg in ctrl_segs if seg.control is not None]
+    assert control_only == [
+        Segment("\x07", None, ((ControlType.BELL,),)),
+        Segment("\n", None, ((ControlType.HOME,),)),
+    ]
+    plain_newlines = [
+        seg for seg in ctrl_segs if seg.control is None and "\n" in seg.text
+    ]
+    assert plain_newlines == [Segment("\n", None)] * 3
+
+
+def test_panel_unlinked_styles_segment_for_segment_identity() -> None:
+    """Unlinked Panels emit exact unchanged segments with zero OSC-8 links."""
+    console, _ = _make_osc8_console(width=20)
+    panel = Panel(
+        "Hello",
+        box=box.SQUARE,
+        title=Text("Hi", style="red"),
+        subtitle=Text("Lo", style="magenta bold"),
+        width=14,
+        style="on blue",
+        border_style="yellow",
+    )
+    segments = _raw_panel_segments(panel, console)
+    border = Style.parse("yellow on blue")
+    body = Style.parse("on blue")
+    expected = [
+        Segment("┌─", border),
+        Segment("───", border),
+        Segment(" Hi ", Style.parse("red on blue")),
+        Segment("───", border),
+        Segment("─┐", border),
+        Segment("\n"),
+        Segment("│", border),
+        Segment(" ", body),
+        Segment("Hello", body),
+        Segment("     ", body),
+        Segment(" ", body),
+        Segment("│", border),
+        Segment("\n"),
+        Segment("└─", border),
+        Segment("───", border),
+        Segment(" Lo ", Style.parse("magenta bold on blue")),
+        Segment("───", border),
+        Segment("─┘", border),
+        Segment("\n"),
+    ]
+    assert segments == expected
+
+    # Null/empty styles emit zero OSC-8 escapes
+    null_styles: tuple[StyleType, ...] = ("", "none", Style.null())
+    for null_style in null_styles:
+        _, links, _ = _render_panel_osc8(
+            Panel("中文", title="标题", style=null_style, border_style=null_style),
+            width=20,
+        )
+        assert links == []
