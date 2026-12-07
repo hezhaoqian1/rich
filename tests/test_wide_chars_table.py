@@ -909,8 +909,14 @@ def test_table_vertical_align_exact_linked_style_matches_slow_path_and_fresh_lin
     non_fill_ids = {
         seg.style._link_id for seg in non_fill_segs if seg.style is not None
     }
-    assert all(fill_ids)
-    assert fill_ids.isdisjoint(non_fill_ids)
+    assert len(fill_ids) == 1
+    assert "" not in fill_ids
+    assert exact_style._link_id not in non_fill_ids
+    if style_slot.startswith("column."):
+        assert non_fill_ids == fill_ids
+    else:
+        assert fill_ids < non_fill_ids
+        assert len(non_fill_ids) == 2
 
 
 def test_table_vertical_align_link_style_mixed_operands_and_overrides() -> None:
@@ -4525,3 +4531,401 @@ def test_columns_items_and_title_honor_options_markup_and_highlight() -> None:
     con_no_emoji = _make_markup_console(40, markup=True, emoji=False)
     con_no_emoji.print(Columns([f":smile: {bad_path}"]), markup=False)
     assert f":smile: {bad_path}" in con_no_emoji.export_text(styles=False)
+
+
+_OSC8_SPAN_RE = re.compile(
+    r"\x1b\]8;id=([^;]+);([^\x1b]+)\x1b\\(.*?)\x1b\]8;;\x1b\\",
+    re.DOTALL,
+)
+
+
+def _split_table_row_cells(
+    segments: list[Segment], border_char: str = "│"
+) -> list[list[list[Segment]]]:
+    """Extract cell segment slices per rendered content row for a bordered table."""
+    rows: list[list[list[Segment]]] = []
+    for line in Segment.split_lines(segments):
+        if not line or line[0].text != border_char:
+            continue
+        cells: list[list[Segment]] = []
+        current: list[Segment] = []
+        for seg in line[1:]:
+            if seg.text == border_char:
+                cells.append(current)
+                current = []
+            else:
+                current.append(seg)
+        rows.append(cells)
+    return rows
+
+
+@pytest.mark.parametrize("vertical", ["top", "middle", "bottom"])
+@pytest.mark.parametrize("padding", [(0, 0), (0, 1), (1, 2)])
+def test_table_osc8_linked_cell_unifies_content_padding_and_vertical_align_cjk(
+    vertical: VerticalAlignMethod,
+    padding: tuple[int, int],
+) -> None:
+    """Linked column cells unify one _link_id across content, padding, and vertical filler lines."""
+    url = "https://example.com/cjk-cell"
+    col_style = Style(color="cyan", link=url)
+    orig_id = col_style._link_id
+
+    def _populate(tbl: Table) -> None:
+        tbl.add_column("名称", style=col_style, vertical=vertical, width=10)
+        tbl.add_column("中文说明", width=12, overflow="fold")
+        tbl.add_row("状态OK", "北京节点部署成功：中英文混排超长描述自动折行测试🚀")
+        tbl.add_row(
+            Text.assemble(("热", "bold"), " 节点"),
+            "上海集群高可用同步状态监控报告：多行中文内容展示",
+        )
+        tbl.add_row(
+            Panel.fit("徽章", box=box.DOUBLE, padding=(0, 0)),
+            "广州节点多行说明第一段第二段第三段第四段第五段第六段",
+        )
+        tbl.add_row(
+            Padding("内距", (0, 1)),
+            "深圳节点多行中文描述确保触发垂直对齐补齐空行逻辑",
+        )
+
+    fast_tbl = Table(box=box.SQUARE, padding=padding, show_header=True)
+    slow_tbl = _SlowPathTable(box=box.SQUARE, padding=padding, show_header=True)
+    _populate(fast_tbl)
+    _populate(slow_tbl)
+
+    # 1. Exact Console fast path matches _SlowPathTable AND _ForcedSlowTableConsole fallback
+    con_fast = _make_console(width=34)
+    con_slow = _make_slow_table_console(width=34, markup=False, emoji=True)
+    fast_segs = list(con_fast.render(fast_tbl))
+    slow_con_segs = list(con_slow.render(fast_tbl))
+    _assert_fast_matches_slow_segments_and_ansi(fast_tbl, slow_tbl, width=34)
+    assert fast_segs == slow_con_segs
+    assert _canonical_segment_link_ids(fast_segs) == _canonical_segment_link_ids(
+        slow_con_segs
+    )
+
+    # 2. Borders and newlines never carry any OSC-8 link
+    for seg in fast_segs:
+        if seg.text in ("│", "┌", "┬", "┐", "├", "┼", "┤", "└", "┴", "┘", "\n") or (
+            seg.text and set(seg.text) <= set("┌┬┐├┼┤└┴┘─")
+        ):
+            assert seg.style is None or seg.style.link is None
+
+    # 3. Group body lines per logical data row and verify ONE fresh _link_id per linked cell
+    all_rows = _split_table_row_cells(fast_segs)
+    # Header row is lines until the separator; verify every body line has col0 linked & col1 unlinked
+    # Header has 1 content line + top/bottom padding lines = 1 + 2 * padding[0]
+    header_height = 1 + 2 * padding[0]
+    body_rows = all_rows[header_height:]
+    assert len(body_rows) >= 8
+
+    # Col 1 is never linked on any body line; col 0 is linked on EVERY segment of EVERY body line
+    for row_cells in body_rows:
+        assert len(row_cells) == 2
+        assert all(seg.style is None or seg.style.link is None for seg in row_cells[1])
+        assert row_cells[0]
+        for seg in row_cells[0]:
+            assert seg.style is not None
+            assert seg.style.link == url
+            assert seg.style._link_id != ""
+            assert seg.style._link_id != orig_id
+
+    # Partition body lines into contiguous runs by col0 _link_id: must be exactly 4 cells (one ID each!)
+    run_ids: list[str] = []
+    for row_cells in body_rows:
+        line_ids = {
+            seg.style._link_id
+            for seg in row_cells[0]
+            if seg.style is not None and seg.style.link == url
+        }
+        assert len(line_ids) == 1
+        lid = next(iter(line_ids))
+        if not run_ids or run_ids[-1] != lid:
+            run_ids.append(lid)
+    assert len(run_ids) == 4
+    assert len(set(run_ids)) == 4
+    assert col_style._link_id == orig_id
+
+
+@pytest.mark.parametrize("table_box", [box.SQUARE, box.SIMPLE, None])
+@pytest.mark.parametrize("vertical", ["top", "middle", "bottom"])
+@pytest.mark.parametrize("padding", [(0, 0), (0, 1)])
+def test_table_osc8_linked_header_footer_and_row_styles_unify_per_cell_without_bleed(
+    table_box: box.Box | None,
+    vertical: VerticalAlignMethod,
+    padding: tuple[int, int],
+) -> None:
+    """Linked header/footer/row_styles/row.style unify one _link_id per cell without border bleed."""
+    hdr_link = Style(color="cyan", link="https://example.com/header")
+    ftr_link = Style(color="magenta", link="https://example.com/footer")
+    row_link = Style(color="yellow", bgcolor="black", link="https://example.com/row")
+    row_override_link = Style(color="green", link="https://example.com/row-override")
+
+    table = Table(
+        box=table_box,
+        padding=padding,
+        show_header=True,
+        show_footer=True,
+        header_style=hdr_link,
+        footer_style=ftr_link,
+        row_styles=[row_link, ""],
+    )
+    table.add_column(
+        "标题",
+        footer="页脚",
+        vertical=vertical,
+        width=8,
+        header_style=Style(bold=True),
+        footer_style=Style(italic=True),
+    )
+    table.add_column(
+        "详细\n说明",
+        footer="汇总\n两行",
+        vertical=vertical,
+        width=10,
+        overflow="fold",
+    )
+    table.add_row("短格", "中文长文本自动换行到多行测试")
+    table.add_row("次行", "第二行中文多行内容覆盖行样式", style=row_override_link)
+
+    # Fast vs _ForcedSlowTableConsole exact parity
+    fast_segs, _ = _assert_console_fast_vs_slow_sha256_parity(
+        table, width=32, markup=False, canonicalize_links=True
+    )
+
+    # Verify exact number of distinct _link_ids per URL:
+    # header: 2 cells -> 2 IDs; row 0: 2 cells -> 2 IDs; row 1: 2 cells -> 2 IDs; footer: 2 cells -> 2 IDs
+    ids_by_url: dict[str, set[str]] = {}
+    for seg in fast_segs:
+        if seg.text == "\n":
+            assert seg.style is None
+            continue
+        if seg.text in ("│", "┌", "┬", "┐", "├", "┼", "┤", "└", "┴", "┘") or (
+            seg.text and set(seg.text) <= set("┌┬┐├┼┤└┴┘─")
+        ):
+            assert seg.style is None or seg.style.link is None
+            continue
+        if seg.style is not None and seg.style.link:
+            ids_by_url.setdefault(seg.style.link, set()).add(seg.style._link_id)
+
+    assert len(ids_by_url["https://example.com/header"]) == 2
+    assert len(ids_by_url["https://example.com/row"]) == 2
+    assert len(ids_by_url["https://example.com/row-override"]) == 2
+    assert len(ids_by_url["https://example.com/footer"]) == 2
+    all_ids = set().union(*ids_by_url.values())
+    assert len(all_ids) == 8
+
+    # For box.SIMPLE, column divider spaces must NOT carry any row/header/footer link
+    if table_box is box.SIMPLE:
+        for line in Segment.split_lines(fast_segs):
+            # In box.SIMPLE with 2 columns, a single unlinked space separates col0 and col1
+            if any(seg.style and seg.style.link for seg in line):
+                unlinked_spaces = [
+                    seg
+                    for seg in line
+                    if seg.text == " " and (seg.style is None or seg.style.link is None)
+                ]
+                assert len(unlinked_spaces) >= 1
+
+
+@pytest.mark.parametrize("padding", [(0, 0), (0, 1), (1, 1)])
+@pytest.mark.parametrize("vertical", ["top", "middle", "bottom"])
+def test_table_osc8_inner_links_distinct_and_same_url_preserved_in_linked_cell(
+    padding: tuple[int, int],
+    vertical: VerticalAlignMethod,
+) -> None:
+    """Inner distinct/same-URL links and control segments stay intact inside a unified linked cell."""
+    outer_url = "https://example.com/outer"
+    inner_url = "https://example.com/inner"
+    outer_style = Style(color="cyan", link=outer_url)
+
+    class _ControlAndVerticalCell:
+        vertical: VerticalAlignMethod = "bottom"
+
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            yield Segment("前")
+            yield Segment("", control=[(ControlType.BELL,)])
+            yield Segment("后")
+
+        def __rich_measure__(
+            self, console: Console, options: ConsoleOptions
+        ) -> Measurement:
+            return Measurement(4, 4)
+
+    inner_distinct_style = Style(bold=True, link=inner_url)
+    inner_same_style = Style(bold=True, link=outer_url)
+    distinct_text = Text.assemble("外", ("内链", inner_distinct_style), "尾")
+    distinct_text.stylize(
+        "italic", 2, 3
+    )  # splits inner link into 2 segments: "内", "链"
+    same_url_text = Text.assemble("外", ("同链", inner_same_style), "尾")
+    same_url_text.stylize("italic", 2, 3)  # splits same-URL inner link into 2 segments
+
+    table = Table(box=box.SQUARE, padding=padding, show_header=False)
+    table.add_column("A", style=outer_style, vertical=vertical, width=12)
+    table.add_column("B", width=8, overflow="fold")
+    table.add_row(distinct_text, "中文多行描述撑高本行")
+    table.add_row(same_url_text, "中文多行描述撑高本行")
+    table.add_row(
+        f"[bold]粗[/bold][link={inner_url}]标[/link]尾",
+        "中文多行描述撑高本行",
+    )
+    table.add_row(_ControlAndVerticalCell(), "中文多行描述撑高本行")
+
+    fast_segs, _ = _assert_console_fast_vs_slow_sha256_parity(
+        table, width=30, markup=True, canonicalize_links=True
+    )
+
+    body_rows = _split_table_row_cells(fast_segs)
+    # 4 logical rows; each row has height = len(col1 wrapped lines) + 2 * padding[0]
+    row_h = len(body_rows) // 4
+    assert len(body_rows) == 4 * row_h
+    assert row_h >= 3
+
+    # Row 0: distinct inner URL keeps ONE inner _link_id across its 2 styled segments,
+    # while all outer segments + padding + align fill unify under ONE distinct outer _link_id
+    r0_segs = [seg for row in body_rows[0:row_h] for seg in row[0]]
+    r0_inner = [seg for seg in r0_segs if seg.style and seg.style.link == inner_url]
+    r0_outer = [seg for seg in r0_segs if seg.style and seg.style.link == outer_url]
+    assert len(r0_inner) == 2
+    assert "".join(seg.text for seg in r0_inner) == "内链"
+    r0_inner_ids = {seg.style._link_id for seg in r0_inner if seg.style}
+    assert len(r0_inner_ids) == 1 and "" not in r0_inner_ids
+    r0_outer_ids = {seg.style._link_id for seg in r0_outer if seg.style}
+    assert len(r0_outer_ids) == 1 and "" not in r0_outer_ids
+    assert r0_outer_ids != r0_inner_ids
+    assert outer_style._link_id not in r0_outer_ids
+
+    # Row 1: same-URL inner link keeps ONE inner _link_id across its 2 styled segments,
+    # distinct from the unified outer cell _link_id across outer content + padding + align fill
+    r1_segs = [seg for row in body_rows[row_h : 2 * row_h] for seg in row[0]]
+    r1_same = [seg for seg in r1_segs if seg.text in ("同", "链")]
+    r1_other = [seg for seg in r1_segs if seg.text not in ("同", "链")]
+    assert len(r1_same) == 2
+    assert "".join(seg.text for seg in r1_same) == "同链"
+    r1_same_ids = {
+        seg.style._link_id
+        for seg in r1_same
+        if seg.style is not None and seg.style.link == outer_url
+    }
+    assert len(r1_same_ids) == 1 and "" not in r1_same_ids
+    r1_other_ids = {
+        seg.style._link_id
+        for seg in r1_other
+        if seg.style is not None and seg.style.link == outer_url
+    }
+    assert len(r1_other_ids) == 1 and "" not in r1_other_ids
+    assert r1_other_ids != r1_same_ids
+
+    # Row 2: markup styled-but-unlinked [bold]粗[/bold] unifies with outer pad/fill; inner markup link is distinct
+    r2_segs = [seg for row in body_rows[2 * row_h : 3 * row_h] for seg in row[0]]
+    r2_inner = [seg for seg in r2_segs if seg.style and seg.style.link == inner_url]
+    r2_outer = [seg for seg in r2_segs if seg.style and seg.style.link == outer_url]
+    assert "".join(seg.text for seg in r2_inner) == "标"
+    assert len({seg.style._link_id for seg in r2_inner if seg.style}) == 1
+    r2_outer_ids = {seg.style._link_id for seg in r2_outer if seg.style}
+    assert len(r2_outer_ids) == 1
+    assert any("粗" in seg.text and seg.style and seg.style.bold for seg in r2_outer)
+
+    # Row 3: control segment stays unstyled with control intact; all text + padding + align fill unify
+    r3_segs = [seg for row in body_rows[3 * row_h : 4 * row_h] for seg in row[0]]
+    ctrl_segs = [seg for seg in r3_segs if seg.control is not None]
+    assert ctrl_segs == [Segment("", None, [(ControlType.BELL,)])]
+    r3_non_ctrl = [seg for seg in r3_segs if seg.control is None]
+    r3_ids = {
+        seg.style._link_id
+        for seg in r3_non_ctrl
+        if seg.style is not None and seg.style.link == outer_url
+    }
+    assert len(r3_ids) == 1
+
+
+def test_table_osc8_reused_style_repeated_print_export_html_and_unlinked_parity() -> (
+    None
+):
+    """Reused Style(link=...) mints fresh IDs across prints, groups export_html cleanly, and keeps unlinked parity."""
+    url = "https://example.com/reused"
+    shared = Style(color="cyan", link=url)
+    orig_id = shared._link_id
+    # Prime Style._add cache before rendering to ensure cache entries are never mutated
+    cached_combo = shared._add(Style(bold=True))
+    orig_cached_id = cached_combo._link_id
+
+    for pad in ((0, 0), (0, 1)):
+        tbl = Table(box=box.SQUARE, padding=pad, show_header=False)
+        tbl.add_column("A", style=shared, vertical="middle", width=10)
+        tbl.add_column("B", width=8, overflow="fold")
+        tbl.add_row(Text.assemble(("中", "bold"), "文"), "超长中文描述触发多行换行")
+        tbl.add_row("OK", "第二行中文折行触发垂直填充")
+
+        con1 = _make_console(width=28)
+        con2 = _make_console(width=28)
+        con1.print(tbl)
+        con2.print(tbl)
+
+        raw1 = cast(io.StringIO, con1.file).getvalue()
+        raw2 = cast(io.StringIO, con2.file).getvalue()
+        links1 = _OSC8_SPAN_RE.findall(raw1)
+        links2 = _OSC8_SPAN_RE.findall(raw2)
+        ids1 = {lid for lid, u, _ in links1 if u == url}
+        ids2 = {lid for lid, u, _ in links2 if u == url}
+        assert len(ids1) == 2
+        assert len(ids2) == 2
+        assert ids1.isdisjoint(ids2)
+        assert orig_id not in ids1 and orig_id not in ids2
+
+        # export_html groups content + padding on each cell line into ONE <a> tag; borders stay outside <a>
+        html = con1.export_html(inline_styles=True)
+        body_row_count = len(
+            _split_table_row_cells(list(_make_console(28).render(tbl)))
+        )
+        assert html.count(f'<a href="{url}">') == body_row_count
+        assert f'<a href="{url}">│' not in html
+        assert "│</a>" not in html
+
+    assert shared._link_id == orig_id
+    assert cached_combo._link_id == orig_cached_id
+
+    # Exact segment identity & parity for unlinked cells (plain str, Text, wrapped CJK, vertical align)
+    unlinked = Table(
+        box=box.SQUARE,
+        padding=(0, 1),
+        show_header=True,
+        show_footer=True,
+        row_styles=["", "dim"],
+    )
+    unlinked.add_column("名称", footer="合计", style="cyan", vertical="middle", width=8)
+    unlinked.add_column("说明", footer="结束", style="white", width=10, overflow="fold")
+    unlinked.add_row("节点A", "中文长说明自动换行验证未链接单元格零回归")
+    unlinked.add_row(Text("节点B", style="bold"), "第二行中文折行测试")
+    unlinked_segs, _ = _assert_console_fast_vs_slow_sha256_parity(
+        unlinked, width=28, markup=False, canonicalize_links=False
+    )
+    assert all(seg.style is None or seg.style.link is None for seg in unlinked_segs)
+
+    # Zero-height renderable across all columns in a linked row still yields unstyled blank (no link bleed)
+    class _ZeroLine:
+        def __rich_console__(
+            self, console: Console, options: ConsoleOptions
+        ) -> RenderResult:
+            if False:
+                yield Segment("")
+
+        def __rich_measure__(
+            self, console: Console, options: ConsoleOptions
+        ) -> Measurement:
+            return Measurement(0, 0)
+
+    zero_fast = Table(box=box.SQUARE, padding=0, row_styles=[shared], show_header=False)
+    zero_slow = _SlowPathTable(
+        box=box.SQUARE, padding=0, row_styles=[shared], show_header=False
+    )
+    for zt in (zero_fast, zero_slow):
+        zt.add_column("A", style=shared, width=4)
+        zt.add_column("B", width=4)
+        zt.add_row(_ZeroLine(), _ZeroLine())
+    zero_segs, _ = _assert_fast_matches_slow_segments_and_ansi(
+        zero_fast, zero_slow, width=20
+    )
+    assert all(seg.style is None or seg.style.link is None for seg in zero_segs)

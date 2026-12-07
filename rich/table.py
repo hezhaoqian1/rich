@@ -235,6 +235,21 @@ def _align_cell(
     return Segment.align_bottom(cell, width, height, style)
 
 
+def _apply_linked_cell_style(
+    lines: list[list[Segment]], style: Style
+) -> list[list[Segment]]:
+    """Apply a linked style to all lines of a cell under one shared _link_id."""
+    if not lines:
+        return lines
+    styled = iter(
+        Segment.apply_style(
+            (segment for line in lines for segment in line),
+            style,
+        )
+    )
+    return [[next(styled) for _ in line] for line in lines]
+
+
 class Table(JupyterMixin):
     """A console renderable to draw a table.
 
@@ -1572,6 +1587,7 @@ class Table(JupyterMixin):
                     cells = []
                     row_height = 0
 
+                linked_cell_styles: dict[int, Style] | None = None
                 for col_index in range(start_col, num_columns):
                     spec = col_specs[col_index]
                     if is_data_row:
@@ -1585,25 +1601,38 @@ class Table(JupyterMixin):
                         base_style = spec.footer_style
 
                     combined_style = (
-                        base_style + row_style
-                        if (has_row_style or base_style._link)
-                        else base_style
+                        base_style + row_style if has_row_style else base_style
                     )
+                    has_link = bool(combined_style._link)
+                    if has_link:
+                        if linked_cell_styles is None:
+                            linked_cell_styles = {}
+                        linked_cell_styles[col_index] = combined_style
 
                     width = spec.width
                     if width < 1:
                         lines: list[list[Segment]] = []
-                    elif combined_style._link and any_padding:
-                        pad_left = len(spec.left_seg.text) if spec.left_seg else 0
-                        pad_right = len(spec.right_seg.text) if spec.right_seg else 0
-                        lines = render_lines(
-                            Padding(
+                    elif has_link:
+                        if any_padding:
+                            pad_left = len(spec.left_seg.text) if spec.left_seg else 0
+                            pad_right = (
+                                len(spec.right_seg.text) if spec.right_seg else 0
+                            )
+                            lines = render_lines(
+                                Padding(
+                                    renderable,
+                                    (pad_top, pad_right, pad_bottom, pad_left),
+                                ),
+                                spec.options.update_width(width),
+                                style=None,
+                            )
+                        else:
+                            lines = render_lines(
                                 renderable,
-                                (pad_top, pad_right, pad_bottom, pad_left),
-                            ),
-                            spec.options.update_width(width),
-                            style=combined_style,
-                        )
+                                spec.options,
+                                style=None,
+                                pad=True,
+                            )
                     else:
                         use_spec_segs = (
                             use_default_segs and combined_style is base_style
@@ -1630,7 +1659,6 @@ class Table(JupyterMixin):
                         elif (
                             type(renderable) is str
                             and spec.can_plain_str
-                            and not combined_style._link
                             and (
                                 not markup_enabled
                                 or "[" not in renderable
@@ -1726,6 +1754,11 @@ class Table(JupyterMixin):
                 else:
                     for col_index in range(num_columns):
                         cell = cells[col_index]
+                        linked_style = (
+                            linked_cell_styles.get(col_index)
+                            if linked_cell_styles is not None
+                            else None
+                        )
                         if len(cell) != row_height:
                             spec = col_specs[col_index]
                             if header_row:
@@ -1741,15 +1774,25 @@ class Table(JupyterMixin):
                                 )
                                 align_base = spec.cell_style
                             align_style = (
-                                align_base + row_style
-                                if (has_row_style or align_base._link)
-                                else align_base
+                                null_style
+                                if linked_style is not None
+                                else (
+                                    align_base + row_style
+                                    if has_row_style
+                                    else align_base
+                                )
                             )
-                            cells[col_index] = _align_cell(
+                            cell = _align_cell(
                                 cell, vertical, spec.width, row_height, align_style
+                            )
+                            cells[col_index] = cell
+                        if linked_style is not None:
+                            cells[col_index] = _apply_linked_cell_style(
+                                cell, linked_style
                             )
             else:
                 cells = []
+                cell_styles: list[Style] = []
                 row_cell = row_cells[index]
                 for width, _cell, column in zip(widths, row_cell, columns):
                     render_options = options.update(
@@ -1760,27 +1803,34 @@ class Table(JupyterMixin):
                         height=None,
                         highlight=column.highlight,
                     )
+                    cell_style = get_style(_cell.style) + row_style
                     lines = render_lines(
                         _cell.renderable,
                         render_options,
-                        style=get_style(_cell.style) + row_style,
+                        style=None if cell_style._link else cell_style,
                     )
                     max_height = max(max_height, len(lines))
                     cells.append(lines)
+                    cell_styles.append(cell_style)
 
                 row_height = max(len(cell) for cell in cells)
-                for col_index, (width, _cell, cell) in enumerate(
-                    zip(widths, row_cell, cells)
+                for col_index, (width, _cell, cell, cell_style) in enumerate(
+                    zip(widths, row_cell, cells, cell_styles)
                 ):
                     vertical = (
                         "bottom"
                         if header_row
                         else ("top" if footer_row else _cell.vertical)
                     )
-                    align_style = get_style(_cell.style) + row_style
                     aligned = _align_cell(
-                        cell, vertical, width, row_height, align_style
+                        cell,
+                        vertical,
+                        width,
+                        row_height,
+                        null_style if cell_style._link else cell_style,
                     )
+                    if cell_style._link:
+                        aligned = _apply_linked_cell_style(aligned, cell_style)
                     cells[col_index] = set_shape(aligned, width, max_height)
 
             if (
