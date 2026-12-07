@@ -235,21 +235,6 @@ def _align_cell(
     return Segment.align_bottom(cell, width, height, style)
 
 
-def _apply_linked_cell_style(
-    lines: list[list[Segment]], style: Style
-) -> list[list[Segment]]:
-    """Apply a linked style to all lines of a cell under one shared _link_id."""
-    if not lines:
-        return lines
-    styled = iter(
-        Segment.apply_style(
-            (segment for line in lines for segment in line),
-            style,
-        )
-    )
-    return [[next(styled) for _ in line] for line in lines]
-
-
 class Table(JupyterMixin):
     """A console renderable to draw a table.
 
@@ -1786,10 +1771,12 @@ class Table(JupyterMixin):
                                 cell, vertical, spec.width, row_height, align_style
                             )
                             cells[col_index] = cell
-                        if linked_style is not None:
-                            cells[col_index] = _apply_linked_cell_style(
-                                cell, linked_style
-                            )
+                        if linked_style is not None and cell:
+                            linked_base = linked_style.copy()
+                            cells[col_index] = [
+                                list(_Segment._apply_linked_style(line, linked_base))
+                                for line in cell
+                            ]
             else:
                 cells = []
                 cell_styles: list[Style] = []
@@ -1829,8 +1816,12 @@ class Table(JupyterMixin):
                         row_height,
                         null_style if cell_style._link else cell_style,
                     )
-                    if cell_style._link:
-                        aligned = _apply_linked_cell_style(aligned, cell_style)
+                    if cell_style._link and aligned:
+                        linked_base = cell_style.copy()
+                        aligned = [
+                            list(_Segment._apply_linked_style(line, linked_base))
+                            for line in aligned
+                        ]
                     cells[col_index] = set_shape(aligned, width, max_height)
 
             if (

@@ -5,8 +5,6 @@ from .segment import Segment
 from .style import StyleType
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-
     from .console import Console, ConsoleOptions, RenderResult, RenderableType
 
 
@@ -29,18 +27,7 @@ class Styled:
         rendered_segments = console.render(self.renderable, options)
         if not style._link:
             return Segment.apply_style(rendered_segments, style)
-        new_line = Segment.line()
-
-        def _iter_lines() -> "Iterable[Segment]":
-            for line, add_new_line in Segment.split_lines_terminator(rendered_segments):
-                yield from line
-                if add_new_line:
-                    yield new_line
-
-        return (
-            new_line if segment.text == "\n" and segment.control is None else segment
-            for segment in Segment.apply_style(_iter_lines(), style)
-        )
+        return Segment._apply_linked_style(rendered_segments, style.copy())
 
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"

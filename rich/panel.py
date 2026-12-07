@@ -55,24 +55,6 @@ def _has_visible_content(text: str, known_cell_len: int | None = None) -> bool:
     return cell_len(stripped) > 0
 
 
-def _apply_linked_style(
-    segments: "Iterable[Segment]", base_style: Style
-) -> "Iterable[Segment]":
-    """Apply a linked base style using its pre-minted ``_link_id`` while preserving inner links."""
-    link_id = base_style._link_id
-    for text, seg_style, control in segments:
-        if control is not None:
-            yield Segment(text, None, control)
-        else:
-            applied = base_style + seg_style
-            applied._link_id = (
-                seg_style._link_id
-                if seg_style is not None and seg_style._link
-                else link_id
-            )
-            yield Segment(text, applied, None)
-
-
 class Panel(JupyterMixin):
     """A console renderable that draws a border around its contents.
 
@@ -449,7 +431,7 @@ class Panel(JupyterMixin):
                 ),
             )
             if has_border_link:
-                yield from _apply_linked_style(rendered, border_style)
+                yield from Segment._apply_linked_style(rendered, border_style)
             else:
                 yield from rendered
             yield Segment(right_cap, border_style)
@@ -467,7 +449,7 @@ class Panel(JupyterMixin):
         for line in lines:
             yield line_start
             if body_style is not None:
-                yield from _apply_linked_style(line, body_style)
+                yield from Segment._apply_linked_style(line, body_style)
             else:
                 yield from line
             yield line_end

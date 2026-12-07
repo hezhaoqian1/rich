@@ -409,6 +409,31 @@ class Segment(NamedTuple):
         return _apply()
 
     @classmethod
+    def _apply_linked_style(
+        cls, segments: Iterable["Segment"], style: Style
+    ) -> Iterable["Segment"]:
+        """Apply a linked style using its ``_link_id``, leaving newlines unstyled."""
+        link_id, apply, new_line = style._link_id, style.__add__, cls("\n")
+        for text, seg_style, control in segments:
+            if control is not None:
+                yield cls(text, None, control)
+            elif text == "\n":
+                yield new_line
+            else:
+                applied = apply(seg_style)
+                applied._link_id = (
+                    seg_style._link_id if seg_style and seg_style._link else link_id
+                )
+                if "\n" not in text:
+                    yield cls(text, applied, None)
+                else:
+                    for idx, part in enumerate(text.split("\n")):
+                        if idx:
+                            yield new_line
+                        if part:
+                            yield cls(part, applied, None)
+
+    @classmethod
     def filter_control(
         cls, segments: Iterable["Segment"], is_control: bool = False
     ) -> Iterable["Segment"]:

@@ -1816,32 +1816,11 @@ class Console:
                     ]
                     lines.extend(pad_line * extra_lines)
 
-            if has_link and lines:
-                line_end_nl = [
-                    new_lines
-                    and bool(line)
-                    and line[-1].text == "\n"
-                    and line[-1].control is None
-                    for line in lines
-                ]
-                styled = iter(
-                    Segment.apply_style(
-                        (
-                            seg
-                            for line, has_nl in zip(lines, line_end_nl)
-                            for seg in (line[:-1] if has_nl else line)
-                        ),
-                        style,
-                    )
-                )
-                nl = Segment("\n")
+            if style is not None and has_link and lines:
+                linked_style = style.copy()
                 return [
-                    (
-                        [*islice(styled, len(line) - 1), nl]
-                        if has_nl
-                        else list(islice(styled, len(line)))
-                    )
-                    for line, has_nl in zip(lines, line_end_nl)
+                    list(Segment._apply_linked_style(line, linked_style))
+                    for line in lines
                 ]
 
             return lines
@@ -2247,25 +2226,16 @@ class Console:
                     extend(render(renderable, render_options))
             else:
                 render_style = self.get_style(style)
-                new_line = Segment.line()
                 if render_style._link:
-                    lines = [
-                        line_pair
-                        for renderable in renderables
-                        for line_pair in Segment.split_lines_terminator(
-                            render(renderable, render_options)
+                    linked_style = render_style.copy()
+                    for renderable in renderables:
+                        extend(
+                            Segment._apply_linked_style(
+                                render(renderable, render_options), linked_style
+                            )
                         )
-                    ]
-                    styled = iter(
-                        Segment.apply_style(
-                            (seg for line, _ in lines for seg in line), render_style
-                        )
-                    )
-                    for line, add_new_line in lines:
-                        extend(islice(styled, len(line)))
-                        if add_new_line:
-                            new_segments.append(new_line)
                 else:
+                    new_line = Segment.line()
                     for renderable in renderables:
                         for line, add_new_line in Segment.split_lines_terminator(
                             render(renderable, render_options)
