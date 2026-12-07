@@ -1970,3 +1970,403 @@ def test_traceback_syntax_error_caret_ascii_only_and_utf8(
     utf8_output = utf8_raw.getvalue().decode("utf-8")
     assert "\u25b2" in utf8_output
     assert "SyntaxError" in utf8_output
+
+
+@pytest.mark.parametrize("pair", ["——", "……"], ids=["em_dash_pair", "ellipsis_pair"])
+@pytest.mark.parametrize(
+    "theme,background_color,expected_bgcolor",
+    [
+        ("monokai", None, "#272822"),
+        ("monokai", "blue", "blue"),
+        ("ansi_dark", None, None),
+        ("monokai", "default", None),
+    ],
+    ids=[
+        "monokai_opaque",
+        "monokai_blue_bg",
+        "ansi_dark_transparent",
+        "monokai_default_transparent",
+    ],
+)
+@pytest.mark.parametrize(
+    "line_numbers,line_range",
+    [
+        (True, None),
+        (False, (1, 1)),
+        (True, (1, 1)),
+    ],
+    ids=["line_numbers", "line_range_only", "line_numbers_and_range"],
+)
+def test_syntax_no_word_wrap_crop_preserves_cjk_pairs_and_matches_simple_path(
+    pair: str,
+    theme: str,
+    background_color: str | None,
+    expected_bgcolor: str | None,
+    line_numbers: bool,
+    line_range: tuple[int, int] | None,
+) -> None:
+    """Syntax(word_wrap=False) with line_numbers or line_range does not split —— / ……."""
+    code = f"中文{pair}测试"
+    expected_code = "中文 " if expected_bgcolor is not None else "中文"
+    expected_gutter = "  1 " if line_numbers else ""
+
+    simple_syntax = Syntax(
+        code,
+        "text",
+        theme=theme,
+        background_color=background_color,
+        line_numbers=False,
+        word_wrap=False,
+        code_width=5,
+    )
+    simple_console = _make_console(width=30)
+    simple_console.print(simple_syntax)
+    simple_lines = simple_console.export_text(styles=False).splitlines()
+    assert simple_lines == [expected_code]
+
+    syntax = Syntax(
+        code,
+        "text",
+        theme=theme,
+        background_color=background_color,
+        line_numbers=line_numbers,
+        line_range=line_range,
+        word_wrap=False,
+        code_width=5,
+    )
+    console = _make_console(width=30)
+    segments = list(console.render(syntax))
+    console.print(syntax)
+    lines = console.export_text(styles=False).splitlines()
+
+    assert lines == [f"{expected_gutter}{expected_code}"]
+    assert pair[0] not in lines[0]
+    assert lines[0][len(expected_gutter) :] == simple_lines[0]
+
+    non_nl = [seg for seg in segments if seg.text != "\n"]
+    if expected_bgcolor is not None:
+        expected_bg = Color.parse(expected_bgcolor)
+        assert non_nl[-1].text == " "
+        assert all(
+            seg.style is not None and seg.style.bgcolor == expected_bg for seg in non_nl
+        )
+    else:
+        assert not lines[0].endswith(" ")
+
+    # Exact-fit code_width=6 keeps the complete 2-char pair intact
+    fit_syntax = Syntax(
+        code,
+        "text",
+        theme=theme,
+        background_color=background_color,
+        line_numbers=line_numbers,
+        line_range=line_range,
+        word_wrap=False,
+        code_width=6,
+    )
+    fit_console = _make_console(width=30)
+    fit_console.print(fit_syntax)
+    assert fit_console.export_text(styles=False).splitlines() == [
+        f"{expected_gutter}中文{pair}"
+    ]
+
+
+@pytest.mark.parametrize("indent_guides", [False, True])
+@pytest.mark.parametrize("theme", ["monokai", "ansi_dark"])
+def test_syntax_no_word_wrap_cjk_pairs_indent_guides_highlight_and_stylize_range(
+    indent_guides: bool,
+    theme: str,
+) -> None:
+    """indent_guides, highlight_lines, stylize_range, and soft_wrap preserve CJK pair cropping parity."""
+    code = "def run():\n    # 中文——测试\n    # 中文……说明\n"
+    is_opaque = theme == "monokai"
+    prefix = "│   " if indent_guides else "    "
+    pad = " " if is_opaque else ""
+
+    simple_console = _make_console(width=40)
+    simple_syntax = Syntax(
+        code,
+        "python",
+        theme=theme,
+        line_numbers=False,
+        word_wrap=False,
+        indent_guides=indent_guides,
+        code_width=11,
+    )
+    simple_console.print(simple_syntax)
+    simple_lines = simple_console.export_text(styles=False).splitlines()
+
+    numbered_console = _make_console(width=40)
+    numbered_syntax = Syntax(
+        code,
+        "python",
+        theme=theme,
+        line_numbers=True,
+        line_range=(2, 3),
+        highlight_lines={2},
+        word_wrap=False,
+        indent_guides=indent_guides,
+        code_width=11,
+    )
+    numbered_console.print(numbered_syntax)
+    numbered_lines = numbered_console.export_text(styles=False).splitlines()
+
+    assert numbered_lines == [
+        f"❱ 2 {prefix}# 中文{pad}",
+        f"  3 {prefix}# 中文{pad}",
+    ]
+    assert [line[4:] for line in numbered_lines] == simple_lines[1:3]
+
+    # stylize_range covering the cropped pair trims style before background padding
+    styled_simple = Syntax(
+        "中文——测试", "text", theme=theme, line_numbers=False, code_width=5
+    )
+    styled_simple.stylize_range("underline", (1, 0), (1, 6))
+    styled_numbered = Syntax(
+        "中文——测试", "text", theme=theme, line_numbers=True, code_width=5
+    )
+    styled_numbered.stylize_range("underline", (1, 0), (1, 6))
+    styled_console = _make_console(width=30)
+    simple_segs = [
+        seg for seg in styled_console.render(styled_simple) if seg.text != "\n"
+    ]
+    numbered_segs = [
+        seg for seg in styled_console.render(styled_numbered) if seg.text != "\n"
+    ]
+    # Drop the two line-number gutter segments ("  ", "1 ")
+    assert numbered_segs[2:] == simple_segs
+    if is_opaque:
+        assert numbered_segs[-1].text == " "
+        assert numbered_segs[-1].style is not None
+        assert not numbered_segs[-1].style.underline
+
+    # soft_wrap=True (options.no_wrap=True) preserves full uncropped pairs
+    soft_console = _make_console(width=15)
+    soft_console.print(numbered_syntax, soft_wrap=True)
+    soft_lines = soft_console.export_text(styles=False).splitlines()
+    assert soft_lines == [
+        f"❱ 2 {prefix}# 中文——测试",
+        f"  3 {prefix}# 中文……说明",
+    ]
+
+
+@pytest.mark.parametrize("theme", ["monokai", "ansi_dark"])
+@pytest.mark.parametrize(
+    "line_numbers,line_range",
+    [(True, None), (False, (1, 1))],
+    ids=["line_numbers", "line_range"],
+)
+@pytest.mark.parametrize(
+    "code,code_width,expected_opaque,expected_transparent",
+    [
+        ("中文———测试", 5, "中文—", "中文—"),
+        ("中文———测试", 6, "中文——", "中文——"),
+        ("中文………测试", 5, "中文…", "中文…"),
+        ("中文………测试", 6, "中文……", "中文……"),
+        ("中文—测试", 5, "中文—", "中文—"),
+        ("中文…测试", 5, "中文…", "中文…"),
+        ("——测试", 1, " ", ""),
+        ("……测试", 1, " ", ""),
+    ],
+    ids=[
+        "triple_em_dash_w5",
+        "triple_em_dash_w6",
+        "triple_ellipsis_w5",
+        "triple_ellipsis_w6",
+        "single_em_dash",
+        "single_ellipsis",
+        "leading_em_dash_pair",
+        "leading_ellipsis_pair",
+    ],
+)
+def test_syntax_no_word_wrap_cjk_pair_controls_and_leading_pair_parity(
+    theme: str,
+    line_numbers: bool,
+    line_range: tuple[int, int] | None,
+    code: str,
+    code_width: int,
+    expected_opaque: str,
+    expected_transparent: str,
+) -> None:
+    """3+ repeated —/…, single —/…, and leading pairs match line_numbers=False exactly."""
+    expected = expected_opaque if theme == "monokai" else expected_transparent
+    gutter = "  1 " if line_numbers else ""
+
+    simple_console = _make_console(width=30)
+    simple_console.print(
+        Syntax(code, "text", theme=theme, line_numbers=False, code_width=code_width)
+    )
+    simple_line = simple_console.export_text(styles=False).splitlines()[0]
+    assert simple_line == expected
+
+    console = _make_console(width=30)
+    console.print(
+        Syntax(
+            code,
+            "text",
+            theme=theme,
+            line_numbers=line_numbers,
+            line_range=line_range,
+            code_width=code_width,
+        )
+    )
+    rendered_line = console.export_text(styles=False).splitlines()[0]
+    assert rendered_line == f"{gutter}{expected}"
+    assert rendered_line[len(gutter) :] == simple_line
+
+
+@pytest.mark.parametrize("theme", ["monokai", "ansi_dark"])
+@pytest.mark.parametrize(
+    "line_numbers,line_range",
+    [(True, None), (False, (1, 1))],
+    ids=["line_numbers", "line_range"],
+)
+def test_syntax_no_word_wrap_crop_emoji_and_cjk_pair_boundary_parity(
+    theme: str,
+    line_numbers: bool,
+    line_range: tuple[int, int] | None,
+) -> None:
+    """Multi-codepoint emoji at or before the crop boundary stay intact with no split pair."""
+    gutter = "  1 " if line_numbers else ""
+    pad = " " if theme == "monokai" else ""
+
+    # 1. Crop directly through keycap 1️⃣ (cells 5..7) at code_width=6
+    keycap_code = "echo 1\ufe0f\u20e3 安装 2\ufe0f\u20e3 启动"
+    simple_keycap_console = _make_console(width=30)
+    simple_keycap_console.print(
+        Syntax(keycap_code, "bash", theme=theme, line_numbers=False, code_width=6)
+    )
+    simple_keycap_line = simple_keycap_console.export_text(styles=False).splitlines()[0]
+
+    keycap_syntax = Syntax(
+        keycap_code,
+        "bash",
+        theme=theme,
+        line_numbers=line_numbers,
+        line_range=line_range,
+        code_width=6,
+    )
+    keycap_console = _make_console(width=30)
+    _assert_no_mid_grapheme_segments(list(keycap_console.render(keycap_syntax)))
+    keycap_console.print(keycap_syntax)
+    keycap_line = keycap_console.export_text(styles=False).splitlines()[0]
+    assert keycap_line == f"{gutter}echo  "
+    assert keycap_line[len(gutter) :] == simple_keycap_line
+
+    # 2. ZWJ family emoji immediately before paired —— / …… cropped at code_width=3
+    family = "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466"
+    for pair in ("——", "……"):
+        emoji_pair_code = f"{family}{pair}测试"
+        simple_ep_console = _make_console(width=30)
+        simple_ep_console.print(
+            Syntax(
+                emoji_pair_code, "text", theme=theme, line_numbers=False, code_width=3
+            )
+        )
+        simple_ep_line = simple_ep_console.export_text(styles=False).splitlines()[0]
+
+        ep_syntax = Syntax(
+            emoji_pair_code,
+            "text",
+            theme=theme,
+            line_numbers=line_numbers,
+            line_range=line_range,
+            code_width=3,
+        )
+        ep_console = _make_console(width=30)
+        _assert_no_mid_grapheme_segments(list(ep_console.render(ep_syntax)), (family,))
+        ep_console.print(ep_syntax)
+        ep_line = ep_console.export_text(styles=False).splitlines()[0]
+        assert ep_line == f"{gutter}{family}{pad}"
+        assert pair[0] not in ep_line
+        assert ep_line[len(gutter) :] == simple_ep_line
+
+
+@pytest.mark.parametrize(
+    "tb_width,code_width",
+    [(30, 18), (26, None)],
+    ids=["explicit_code_width", "auto_available_code_width"],
+)
+def test_traceback_default_word_wrap_false_does_not_split_cjk_pairs(
+    tmp_path: Path,
+    tb_width: int,
+    code_width: int | None,
+) -> None:
+    """Default Traceback(word_wrap=False) source frames do not split —— or …… at crop boundary."""
+    source = "x = 1 + 2  # 中文——测试\ny = 1 / 0  # 中文……说明\n"
+    script_path = tmp_path / "cjk_pair_tb.py"
+    script_path.write_text(source, encoding="utf-8")
+    path_str = str(script_path)
+    linecache.cache.pop(path_str, None)
+
+    try:
+        code_obj = compile(source, path_str, "exec")
+        try:
+            exec(code_obj, {})
+        except ZeroDivisionError as exc:
+            exc_tb = exc.__traceback__
+            assert exc_tb is not None
+            inner_tb = exc_tb.tb_next if exc_tb.tb_next is not None else exc_tb
+            rich_tb = Traceback.from_exception(
+                type(exc),
+                exc,
+                inner_tb,
+                width=tb_width,
+                code_width=code_width,
+                extra_lines=1,
+            )
+            assert rich_tb.word_wrap is False
+        else:
+            pytest.fail("Expected ZeroDivisionError")
+
+        console = _make_console(width=tb_width)
+        console.print(rich_tb)
+        rendered_lines = console.export_text(styles=False).splitlines()
+
+        source_line_1 = next(line for line in rendered_lines if "x = 1 + 2" in line)
+        source_line_2 = next(line for line in rendered_lines if "y = 1 / 0" in line)
+
+        assert "—" not in source_line_1
+        assert "…" not in source_line_2
+        assert "  1 x = 1 + 2  # 中文 " in source_line_1
+        assert "❱ 2 y = 1 / 0  # 中文 " in source_line_2
+        assert cell_len(source_line_1) == tb_width
+        assert cell_len(source_line_2) == tb_width
+    finally:
+        linecache.cache.pop(path_str, None)
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_syntax_no_word_wrap_cjk_pairs_all_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    unicode_version: str,
+) -> None:
+    """Syntax(word_wrap=False) CJK pair cropping matches line_numbers=False across all 21 Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    for pair in ("——", "……"):
+        code = f"中文{pair}测试"
+        for theme, expected in (("monokai", "中文 "), ("ansi_dark", "中文")):
+            simple_console = _make_console(width=30)
+            simple_console.print(
+                Syntax(code, "text", theme=theme, line_numbers=False, code_width=5)
+            )
+            simple_line = simple_console.export_text(styles=False).splitlines()[0]
+            assert simple_line == expected
+
+            for line_numbers, line_range in ((True, None), (False, (1, 1))):
+                gutter = "  1 " if line_numbers else ""
+                console = _make_console(width=30)
+                console.print(
+                    Syntax(
+                        code,
+                        "text",
+                        theme=theme,
+                        line_numbers=line_numbers,
+                        line_range=line_range,
+                        code_width=5,
+                    )
+                )
+                rendered_line = console.export_text(styles=False).splitlines()[0]
+                assert rendered_line == f"{gutter}{expected}"
+                assert pair[0] not in rendered_line
+                assert rendered_line[len(gutter) :] == simple_line

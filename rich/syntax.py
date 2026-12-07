@@ -776,13 +776,13 @@ class Syntax(JupyterMixin):
                     pad=not transparent_background,
                 )
             else:
-                segments = list(line.render(console, end=""))
                 if options.no_wrap:
-                    wrapped_lines = [segments]
+                    wrapped_lines = [list(line.render(console, end=""))]
                 else:
+                    line.truncate(render_options.max_width, overflow="crop", pad=False)
                     wrapped_lines = [
                         _Segment.adjust_line_length(
-                            segments,
+                            list(line.render(console, end="")),
                             render_options.max_width,
                             style=background_style,
                             pad=not transparent_background,
