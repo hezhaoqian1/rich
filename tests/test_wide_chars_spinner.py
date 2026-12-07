@@ -1330,6 +1330,10 @@ def test_spinner_utf8_and_legacy_windows_utf8_preserve_unicode_frames() -> None:
         def encoding(self) -> str:
             return "cp65001"
 
+        @encoding.setter
+        def encoding(self, value: str) -> None:
+            del value
+
     cp_buf = _CP65001StringIO()
     cp65001_console = Console(
         file=cp_buf,
@@ -1366,3 +1370,305 @@ def test_spinner_utf8_and_legacy_windows_utf8_preserve_unicode_frames() -> None:
     assert legacy_gbk_console.options.ascii_only is True
     legacy_gbk_console.print(Spinner("dots", "正在加载..."))
     assert _read_encoded(lg_raw, lg_stream, "gbk") == "- 正在加载...\n"
+
+
+def test_spinner_and_status_preserve_text_no_wrap_and_overflow_truncation() -> None:
+    """Spinner and Status preserve Text no_wrap/overflow across CJK, pairs, ZWJ emoji, and styles."""
+    long_cjk = "正在下载超长的中文模型权重文件"
+
+    # 1. Status with no_wrap=True, overflow="ellipsis" truncates cleanly to 1 line at width 15.
+    console, buf = _make_console(width=15)
+    status = Status(
+        Text(long_cjk, no_wrap=True, overflow="ellipsis"),
+        console=console,
+    )
+    console.print(status)
+    assert buf.getvalue() == "⠋ 正在下载超长…\n"
+    assert cell_len(buf.getvalue().rstrip("\n")) == 15
+    rendered_lines = console.render_lines(status, console.options, pad=False)
+    assert len(rendered_lines) == 1
+    assert "".join(seg.text for seg in rendered_lines[0]) == "⠋ 正在下载超长…"
+
+    # 2. status.update preserves overflow="crop" and survives spinner swap.
+    buf.seek(0)
+    buf.truncate(0)
+    status.update(status=Text(long_cjk, no_wrap=True, overflow="crop"))
+    console.print(status)
+    assert buf.getvalue() == "⠋ 正在下载超长 \n"
+    assert cell_len(buf.getvalue().rstrip("\n")) == 15
+
+    buf.seek(0)
+    buf.truncate(0)
+    status.update(spinner="line")
+    console.print(status)
+    assert buf.getvalue() == "- 正在下载超长 \n"
+
+    # 3. Mixed CJK/English, indivisible "——" / "……" pairs, and ZWJ emoji truncation.
+    cases: tuple[tuple[str, int, Literal["ellipsis", "crop"], str], ...] = (
+        ("API接口同步Model权重v2.0", 16, "ellipsis", "⠋ API接口同步Mo…\n"),
+        ("API接口同步Model权重v2.0", 16, "crop", "⠋ API接口同步Mod\n"),
+        ("中文——说明文字", 8, "ellipsis", "⠋ 中文…\n"),
+        ("中文——说明文字", 9, "ellipsis", "⠋ 中文——…\n"),
+        ("中文——说明文字", 9, "crop", "⠋ 中文—— \n"),
+        ("中文……说明文字", 8, "ellipsis", "⠋ 中文…\n"),
+        ("中文……说明文字", 9, "ellipsis", "⠋ 中文………\n"),
+        ("中文……说明文字", 9, "crop", "⠋ 中文…… \n"),
+        ("同步👨‍👩‍👧‍👦家庭相册", 10, "ellipsis", "⠋ 同步👨‍👩‍👧‍👦 …\n"),
+        ("同步👨‍👩‍👧‍👦家庭相册", 9, "ellipsis", "⠋ 同步👨‍👩‍👧‍👦…\n"),
+        ("同步👨‍👩‍👧‍👦家庭相册", 8, "ellipsis", "⠋ 同步 …\n"),
+        ("同步👨‍👩‍👧‍👦家庭相册", 9, "crop", "⠋ 同步👨‍👩‍👧‍👦 \n"),
+        ("同步👨‍👩‍👧‍👦家庭相册", 7, "crop", "⠋ 同步 \n"),
+    )
+    for label, width, overflow, expected in cases:
+        case_console, case_buf = _make_console(width=width)
+        spinner = Spinner("dots", Text(label, no_wrap=True, overflow=overflow))
+        case_console.print(spinner)
+        out = case_buf.getvalue()
+        assert out == expected, (label, width, overflow, out)
+        assert out.count("\n") == 1
+        assert cell_len(out.rstrip("\n")) <= width
+
+    # 4. Base style on Text does not leak onto spinner frame/separator and inline spans survive.
+    styled_text = Text(long_cjk, style="cyan", no_wrap=True, overflow="ellipsis")
+    styled_text.stylize("bold red", 0, 2)
+    styled_spinner = Spinner("dots", styled_text, style="green")
+    composed = styled_spinner.render(0.0)
+    assert isinstance(composed, Text)
+    assert composed.style == ""
+    assert composed.no_wrap is True
+    assert composed.overflow == "ellipsis"
+    color_console, color_buf = _make_console(width=15, color_system="truecolor")
+    color_console.print(styled_spinner)
+    assert (
+        color_buf.getvalue()
+        == "\x1b[32m⠋\x1b[0m \x1b[1;31m正在\x1b[0m\x1b[36m下载超长…\x1b[0m\n"
+    )
+
+    # 5. Explicit no_wrap=False overrides console.print(..., no_wrap=True).
+    wrap_console, wrap_buf = _make_console(width=10)
+    wrap_spinner = Spinner("dots", Text("正在 下载 中文", no_wrap=False))
+    wrap_console.print(wrap_spinner, no_wrap=True)
+    assert wrap_buf.getvalue().count("\n") > 1
+
+
+def test_spinner_preserves_text_truncation_under_gbk_ascii_only() -> None:
+    """GBK (ascii_only=True) Status/Spinner combine ASCII fallback frames with Text truncation."""
+    long_cjk = "正在下载超长的中文模型权重文件"
+    console, raw, stream = _make_encoded_console("gbk", width=15)
+    assert console.options.ascii_only is True
+
+    status = Status(
+        Text(long_cjk, no_wrap=True, overflow="ellipsis"),
+        console=console,
+    )
+    console.print(status)
+    out = _read_encoded(raw, stream, "gbk")
+    assert out == "- 正在下载超长…\n"
+    assert cell_len(out.rstrip("\n")) == 15
+
+    status.update(status=Text(long_cjk, no_wrap=True, overflow="crop"))
+    console.print(status)
+    out_crop = _read_encoded(raw, stream, "gbk")
+    assert out_crop == "- 正在下载超长 \n"
+    assert cell_len(out_crop.rstrip("\n")) == 15
+
+    # Wide emoji spinner falls back to 1-cell "-" on GBK before truncating.
+    earth = Spinner("earth", Text(long_cjk, no_wrap=True, overflow="ellipsis"))
+    console.print(earth)
+    assert _read_encoded(raw, stream, "gbk") == "- 正在下载超长…\n"
+
+    # Indivisible "——" / "……" pairs also truncate cleanly on GBK without splitting or errors.
+    for label, width, expected in (
+        ("中文——说明文字", 8, "- 中文…\n"),
+        ("中文——说明文字", 9, "- 中文——…\n"),
+        ("中文……说明文字", 8, "- 中文…\n"),
+        ("中文……说明文字", 9, "- 中文………\n"),
+    ):
+        pair_console, pair_raw, pair_stream = _make_encoded_console("gbk", width=width)
+        pair_console.print(
+            Spinner("dots", Text(label, no_wrap=True, overflow="ellipsis"))
+        )
+        assert _read_encoded(pair_raw, pair_stream, "gbk") == expected
+
+
+def test_spinner_preserves_text_justify_methods() -> None:
+    """Spinner preserves Text justify ('right', 'center', 'left', 'full') on UTF-8 and GBK."""
+    console, buf = _make_console(width=15)
+
+    console.print(Spinner("dots", Text("正在加载", justify="right")))
+    assert buf.getvalue() == "     ⠋ 正在加载\n"
+    assert cell_len(buf.getvalue().rstrip("\n")) == 15
+
+    buf.seek(0)
+    buf.truncate(0)
+    console.print(Spinner("dots", Text("正在加载", justify="center")))
+    expected_center = "".join(
+        seg.text
+        for seg in console.render(Text("⠋ 正在加载", justify="center"), console.options)
+    )
+    assert buf.getvalue() == expected_center
+    assert buf.getvalue().startswith("  ⠋ 正在加载")
+
+    # Explicit justify="left" overrides ConsoleOptions(justify="right") during render().
+    right_options = console.options.update(justify="right")
+    left_spinner = Spinner("dots", Text("正在加载", justify="left"))
+    left_rendered = "".join(
+        seg.text for seg in console.render(left_spinner, right_options)
+    )
+    expected_left = "".join(
+        seg.text
+        for seg in console.render(Text("⠋ 正在加载", justify="left"), right_options)
+    )
+    assert left_rendered == expected_left
+    assert left_rendered == "⠋ 正在加载     \n"
+
+    # justify="full" matches Text("⠋ ...", justify="full") on wrapped lines.
+    full_console, full_buf = _make_console(width=10)
+    full_console.print(Spinner("dots", Text("正在 加载 中文", justify="full")))
+    expected_full = "".join(
+        seg.text
+        for seg in full_console.render(
+            Text("⠋ 正在 加载 中文", justify="full"), full_console.options
+        )
+    )
+    assert full_buf.getvalue() == expected_full
+
+    # justify="right" combined with no_wrap=True, overflow="ellipsis" stays 1 line matching Text.
+    narrow_console, narrow_buf = _make_console(width=14)
+    narrow_console.print(
+        Spinner(
+            "dots",
+            Text("正在下载超长的", justify="right", no_wrap=True, overflow="ellipsis"),
+        )
+    )
+    assert narrow_buf.getvalue() == "⠋ 正在下载超 …\n"
+    assert cell_len(narrow_buf.getvalue().rstrip("\n")) == 14
+
+    pair_right_console, pair_right_buf = _make_console(width=8)
+    pair_right_console.print(
+        Spinner(
+            "dots",
+            Text("中文——说明文字", justify="right", no_wrap=True, overflow="ellipsis"),
+        )
+    )
+    assert pair_right_buf.getvalue() == " ⠋ 中文…\n"
+    assert cell_len(pair_right_buf.getvalue().rstrip("\n")) == 8
+
+    # GBK ascii_only preserves justify="right" with ASCII fallback frame.
+    gbk_console, gbk_raw, gbk_stream = _make_encoded_console("gbk", width=15)
+    gbk_console.print(Spinner("dots", Text("正在加载", justify="right")))
+    assert _read_encoded(gbk_raw, gbk_stream, "gbk") == "     - 正在加载\n"
+
+
+def test_spinner_preserves_text_tab_size_and_measurement_parity() -> None:
+    """Spinner preserves explicit Text tab_size (including 0) and keeps __rich_measure__ exact."""
+    console, buf = _make_console(width=40)
+    tab_cases: tuple[tuple[str, int, str, int], ...] = (
+        ("a\tb", 0, "⠋ ab\n", 4),
+        ("a\tb", 2, "⠋ a b\n", 5),
+        ("a\tb", 4, "⠋ a b\n", 5),
+        ("a\tb", 8, "⠋ a     b\n", 9),
+        ("中\t结", 0, "⠋ 中结\n", 6),
+        ("中\t结", 2, "⠋ 中  结\n", 8),
+        ("中\t结", 4, "⠋ 中    结\n", 10),
+    )
+    for label, tab_size, expected_render, expected_width in tab_cases:
+        spinner = Spinner("dots", Text(label, tab_size=tab_size))
+        composed = spinner.render(0.0)
+        assert isinstance(composed, Text)
+        assert composed.tab_size == tab_size
+
+        measurement = Measurement.get(console, console.options, spinner)
+        assert measurement.maximum == expected_width, (label, tab_size, measurement)
+
+        buf.seek(0)
+        buf.truncate(0)
+        console.print(spinner)
+        rendered = buf.getvalue()
+        assert rendered == expected_render, (label, tab_size, rendered)
+        assert cell_len(rendered.rstrip("\n")) == measurement.maximum
+
+    # Panel.fit sizes directly to the tab_size=2 composed width.
+    local_ascii_box = box.Box("+--+\n| ||\n|-+|\n| ||\n|-+|\n|-+|\n| ||\n+--+\n")
+    buf.seek(0)
+    buf.truncate(0)
+    console.print(
+        Panel.fit(Spinner("dots", Text("a\tb", tab_size=2)), box=local_ascii_box)
+    )
+    panel_lines = buf.getvalue().splitlines()
+    assert panel_lines[1] == "| ⠋ a b |"
+    assert all(cell_len(line) == 9 for line in panel_lines)
+
+    # no_wrap=True measurement matches directly constructed Text.
+    nowrap_spinner = Spinner(
+        "dots", Text("正在 加载", no_wrap=True, overflow="ellipsis")
+    )
+    assert Measurement.get(console, console.options, nowrap_spinner) == Measurement.get(
+        console,
+        console.options,
+        Text("⠋ 正在 加载", no_wrap=True, overflow="ellipsis"),
+    )
+
+    # GBK ascii_only measurement matches rendered width with tab_size=2 on wide emoji spinner.
+    gbk_console, gbk_raw, gbk_stream = _make_encoded_console("gbk", width=40)
+    gbk_spinner = Spinner("earth", Text("a\tb", tab_size=2))
+    assert Measurement.get(gbk_console, gbk_console.options, gbk_spinner).maximum == 5
+    gbk_console.print(gbk_spinner)
+    assert _read_encoded(gbk_raw, gbk_stream, "gbk") == "- a b\n"
+
+
+def test_spinner_default_text_end_and_raw_str_parity() -> None:
+    """Default Text attributes, end='\\n', raw str self.text, and empty Text remain unchanged."""
+    default_composed = Spinner("dots", Text("hello")).render(0.0)
+    assert isinstance(default_composed, Text)
+    assert default_composed.plain == "⠋ hello"
+    assert default_composed.style == ""
+    assert default_composed.justify is None
+    assert default_composed.overflow is None
+    assert default_composed.no_wrap is None
+    assert default_composed.tab_size == 8
+    assert default_composed.end == "\n"
+
+    # end="" / custom end on self.text must NOT override assembled end="\n".
+    for custom_end in ("", "!"):
+        spinner = Spinner(
+            "dots",
+            Text("hello", end=custom_end, no_wrap=True, overflow="ellipsis"),
+        )
+        composed = spinner.render(0.0)
+        assert isinstance(composed, Text)
+        assert composed.end == "\n"
+        assert composed.no_wrap is True
+        assert composed.overflow == "ellipsis"
+        console, buf = _make_console(width=20)
+        console.print(spinner)
+        assert buf.getvalue() == "⠋ hello\n"
+
+    # Directly assigned raw str keeps Text.assemble(frame, " ", self.text) parity.
+    raw_spinner = Spinner("dots")
+    raw_spinner.text = "hello"
+    raw_composed = raw_spinner.render(0.0)
+    assert isinstance(raw_composed, Text)
+    assert raw_composed.plain == "⠋ hello"
+    assert raw_composed.justify is None
+    assert raw_composed.overflow is None
+    assert raw_composed.no_wrap is None
+    assert raw_composed.tab_size == 8
+    assert raw_composed.end == "\n"
+
+    # Empty Text still renders bare frame without trailing space.
+    empty_spinner = Spinner(
+        "dots", Text("", justify="right", no_wrap=True, overflow="ellipsis")
+    )
+    empty_composed = empty_spinner.render(0.0)
+    assert isinstance(empty_composed, Text)
+    assert empty_composed.plain == "⠋"
+
+    # Default Text (no_wrap=None) still honors console.print(..., no_wrap=True, overflow="ellipsis").
+    opt_console, opt_buf = _make_console(width=15)
+    opt_console.print(
+        Spinner("dots", Text("正在下载超长的中文模型权重文件")),
+        no_wrap=True,
+        overflow="ellipsis",
+    )
+    assert opt_buf.getvalue() == "⠋ 正在下载超长…\n"

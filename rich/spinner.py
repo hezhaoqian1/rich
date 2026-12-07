@@ -88,7 +88,17 @@ class Spinner:
         frame = Text(frame_text, style=self.style or "")
         if not self.text:
             return frame
-        elif isinstance(self.text, (str, Text)):
+        elif isinstance(self.text, Text):
+            return Text.assemble(
+                frame,
+                " ",
+                self.text,
+                justify=self.text.justify,
+                overflow=self.text.overflow,
+                no_wrap=self.text.no_wrap,
+                tab_size=8 if self.text.tab_size is None else self.text.tab_size,
+            )
+        elif isinstance(self.text, str):
             return Text.assemble(frame, " ", self.text)
         else:
             table = Table.grid(padding=1)
