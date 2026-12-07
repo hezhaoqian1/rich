@@ -33,7 +33,10 @@ class FileProxy(io.TextIOBase):
         while text:
             line, new_line, text = text.partition("\n")
             if new_line:
-                lines.append("".join(buffer) + line)
+                full_line = "".join(buffer) + line
+                if full_line.endswith("\r"):
+                    full_line = full_line[:-1]
+                lines.append(full_line)
                 buffer.clear()
             else:
                 buffer.append(line)
