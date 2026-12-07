@@ -11,11 +11,11 @@ from rich import box
 from rich.align import Align, AlignMethod, VerticalAlignMethod, VerticalCenter
 from rich.cells import cell_len
 from rich.columns import Columns
-from rich.console import Console, RenderableType
+from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
 from rich.measure import Measurement
 from rich.panel import Panel
 from rich.pretty import Pretty
-from rich.segment import Segment
+from rich.segment import ControlType, Segment
 from rich.style import Style, StyleType
 from rich.table import Table
 from rich.text import Text
@@ -482,7 +482,23 @@ def test_vertical_center_height_zero_does_not_fallback_to_console_height() -> No
     ]
 
 
-_OSC8_RE = re.compile(r"\x1b\]8;id=([^;]+);([^\x1b]+)\x1b\\(.*?)\x1b\]8;;\x1b\\")
+_OSC8_RE = re.compile(
+    r"\x1b\]8;id=([^;]+);([^\x1b]+)\x1b\\(.*?)\x1b\]8;;\x1b\\",
+    re.DOTALL,
+)
+
+
+def _raw_align_segments(
+    aligned: Align,
+    console: Console,
+    options: ConsoleOptions | None = None,
+) -> list[Segment]:
+    items = list(aligned.__rich_console__(console, options or console.options))
+    segments: list[Segment] = []
+    for item in items:
+        assert isinstance(item, Segment)
+        segments.append(item)
+    return segments
 
 
 def _render_align_osc8(
@@ -491,6 +507,7 @@ def _render_align_osc8(
     width: int = 20,
     height: int = 25,
     no_color: bool = False,
+    crop: bool = True,
 ) -> tuple[str, list[tuple[str, str, str]], Console]:
     buf = io.StringIO()
     console = Console(
@@ -506,7 +523,7 @@ def _render_align_osc8(
         highlight=False,
         _environ={},
     )
-    console.print(aligned)
+    console.print(aligned, crop=crop)
     raw = buf.getvalue()
     return raw, _OSC8_RE.findall(raw), console
 
@@ -628,3 +645,276 @@ def test_align_linked_style_vertical_bold_nested_and_separate_renders(
         )
     )
     assert counting.align_style_calls == 1
+
+
+_HTML_A_RE = re.compile(r'<a href="([^"]+)">(.*?)</a>', re.DOTALL)
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize("vertical", [None, "top", "middle", "bottom"])
+@pytest.mark.parametrize("pad", [True, False])
+def test_align_linked_style_newlines_stay_unstyled_matrix(
+    align: AlignMethod,
+    vertical: VerticalAlignMethod | None,
+    pad: bool,
+) -> None:
+    """Newline segments emitted by linked Align stay unstyled across align/vertical/pad/crop=False/HTML."""
+    content = Text.from_markup("👨‍👩‍👧‍👦中文[bold]按钮[/bold]\n👩🏽‍💻第二行")
+    aligned = Align(
+        content,
+        align=align,
+        vertical=vertical,
+        height=5 if vertical is not None else None,
+        pad=pad,
+        style="red on blue link https://example.com",
+    )
+
+    # 1. Direct __rich_console__ and console.render emit unstyled Segment("\n", None)
+    console = _make_console(width=20, height=5)
+    for segments in (
+        _raw_align_segments(aligned, console),
+        list(console.render(aligned, console.options)),
+    ):
+        link_ids: set[str] = set()
+        newline_count = 0
+        for seg in segments:
+            if seg.control is not None:
+                continue
+            if "\n" in seg.text:
+                assert seg == Segment("\n", None)
+                newline_count += 1
+            else:
+                assert seg.text != ""
+                assert seg.style is not None
+                assert seg.style._link == "https://example.com"
+                assert seg.style._link_id != ""
+                link_ids.add(seg.style._link_id)
+        assert newline_count == (5 if vertical is not None else 2)
+        assert len(link_ids) == 1
+
+    # 2. console.print(..., crop=False) keeps "\n" outside OSC-8 escapes and HTML <a> tags
+    _, links, html_console = _render_align_osc8(aligned, width=20, height=5, crop=False)
+    assert len(links) >= 2
+    assert all(url == "https://example.com" for _, url, _ in links)
+    assert all("\n" not in payload for _, _, payload in links)
+    assert len({lid for lid, _, _ in links}) == 1
+
+    html = html_console.export_html(inline_styles=True)
+    anchors = _HTML_A_RE.findall(html)
+    assert len(anchors) >= 2
+    assert all(href == "https://example.com" for href, _ in anchors)
+    assert all("\n" not in inner for _, inner in anchors)
+
+
+def test_align_linked_style_zero_and_narrow_widths_and_html_blanks() -> None:
+    """Zero max_width, width=0, narrow wrapping with CJK+ZWJ emoji, and HTML blank lines stay valid."""
+    shared = Style(link="https://example.com")
+    console = _make_console(width=12, height=5)
+
+    # 1. options.max_width == 0 skips empty linked blank segment for both pad=True and pad=False
+    for pad in (True, False):
+        zero_max_aligned = Align(
+            Text("中文"),
+            align="center",
+            vertical="middle",
+            height=3,
+            pad=pad,
+            style=shared,
+        )
+        zero_max_segs = _raw_align_segments(
+            zero_max_aligned, console, console.options.update_width(0)
+        )
+        assert zero_max_segs == [Segment("\n", None)] * 3
+
+    # 2. width=0 with options.max_width=12 emits padded linked blanks (pad=True) or bare newlines (pad=False)
+    w0_pad = Align(
+        Text("中文"),
+        align="center",
+        vertical="middle",
+        width=0,
+        height=3,
+        pad=True,
+        style=shared,
+    )
+    w0_pad_segs = _raw_align_segments(w0_pad, console)
+    assert len(w0_pad_segs) == 6
+    assert [seg for seg in w0_pad_segs[1::2]] == [Segment("\n", None)] * 3
+    w0_space_segs = w0_pad_segs[0::2]
+    assert [seg.text for seg in w0_space_segs] == [" " * 12] * 3
+    w0_ids = {seg.style._link_id for seg in w0_space_segs if seg.style is not None}
+    assert len(w0_ids) == 1
+    assert next(iter(w0_ids)) not in ("", shared._link_id)
+
+    w0_nopad = Align(
+        Text("中文"),
+        align="center",
+        vertical="middle",
+        width=0,
+        height=3,
+        pad=False,
+        style=shared,
+    )
+    assert _raw_align_segments(w0_nopad, console) == [Segment("\n", None)] * 3
+
+    # 3. Narrow width wrapping CJK + ZWJ emoji with top/bottom blank lines, crop=False, and HTML
+    narrow_aligned = Align(
+        Text("👨‍👩‍👧‍👦中文测试\n👩🏽‍💻示例"),
+        align="center",
+        vertical="middle",
+        width=6,
+        height=6,
+        pad=True,
+        style="link https://example.com",
+    )
+    _, narrow_links, narrow_console = _render_align_osc8(
+        narrow_aligned, width=8, height=6, crop=False
+    )
+    assert all(url == "https://example.com" for _, url, _ in narrow_links)
+    assert all("\n" not in payload for _, _, payload in narrow_links)
+    assert len({lid for lid, _, _ in narrow_links}) == 1
+    plain_lines = narrow_console.export_text(clear=False).splitlines()
+    assert len(plain_lines) == 6
+    assert all(cell_len(line) == 8 for line in plain_lines)
+    narrow_html = narrow_console.export_html(inline_styles=True)
+    narrow_anchors = _HTML_A_RE.findall(narrow_html)
+    assert len(narrow_anchors) == 6
+    assert all(href == "https://example.com" for href, _ in narrow_anchors)
+    assert all("\n" not in inner for _, inner in narrow_anchors)
+
+
+def test_align_linked_style_inner_links_reused_style_and_control_segments() -> None:
+    """Linked Align preserves inner links (distinct/same URL), reused Style, and control segments."""
+    # 1. Distinct inner URL under crop=False with vertical blank lines
+    diff_aligned = Align(
+        Text.from_markup("外层[link=https://inner.example]内层[/link]尾"),
+        align="center",
+        vertical="middle",
+        height=4,
+        style="link https://outer.example",
+    )
+    _, diff_links, _ = _render_align_osc8(diff_aligned, width=20, height=4, crop=False)
+    assert all("\n" not in payload for _, _, payload in diff_links)
+    outer_ids = {lid for lid, url, _ in diff_links if url == "https://outer.example"}
+    inner_ids = {lid for lid, url, _ in diff_links if url == "https://inner.example"}
+    assert len(outer_ids) == 1 and len(inner_ids) == 1
+    assert outer_ids != inner_ids
+
+    # 2. Identical inner URL retains distinct inner _link_id while outer blanks/padding/text share one id
+    same_url = "https://example.com"
+    same_aligned = Align(
+        Text.from_markup(f"外[link={same_url}]内[bold]粗[/bold][/link]尾"),
+        align="center",
+        vertical="middle",
+        height=3,
+        style=f"link {same_url}",
+    )
+    console = _make_console(width=18, height=3)
+    same_raw = _raw_align_segments(same_aligned, console)
+    assert [seg for seg in same_raw if "\n" in seg.text] == [Segment("\n", None)] * 3
+    same_non_nl = [seg for seg in same_raw if seg.text != "\n" and seg.control is None]
+    inner_segs = [seg for seg in same_non_nl if seg.text in ("内", "粗")]
+    outer_segs = [seg for seg in same_non_nl if seg.text not in ("内", "粗")]
+    assert len(inner_segs) == 2
+    assert len(outer_segs) >= 6
+    same_inner_ids = {seg.style._link_id for seg in inner_segs if seg.style is not None}
+    same_outer_ids = {seg.style._link_id for seg in outer_segs if seg.style is not None}
+    assert len(same_inner_ids) == 1 and len(same_outer_ids) == 1
+    assert same_inner_ids != same_outer_ids
+
+    # 3. Reused Style(link=...) under crop=False mints fresh ids per render without mutation
+    reused = Style(link="https://example.com", bgcolor="blue")
+    orig_id = reused._link_id
+    reused_aligned = Align(
+        Text("中文\n第二行"),
+        align="center",
+        vertical="middle",
+        height=4,
+        style=reused,
+    )
+    _, r1_links, _ = _render_align_osc8(reused_aligned, width=16, height=4, crop=False)
+    _, r2_links, _ = _render_align_osc8(reused_aligned, width=16, height=4, crop=False)
+    assert all("\n" not in payload for _, _, payload in r1_links)
+    assert all("\n" not in payload for _, _, payload in r2_links)
+    r1_ids = {lid for lid, _, _ in r1_links}
+    r2_ids = {lid for lid, _, _ in r2_links}
+    assert len(r1_ids) == 1 and len(r2_ids) == 1
+    assert r1_ids != r2_ids
+    assert orig_id not in (r1_ids | r2_ids)
+    assert reused._link_id == orig_id
+
+    # 4. Control segments (including one with text == "\n") stay intact while real newlines stay unstyled
+    class _WithControls:
+        def __rich_console__(
+            self, _console: Console, _options: ConsoleOptions
+        ) -> RenderResult:
+            yield Segment("中文")
+            yield Segment("\x07", None, ((ControlType.BELL,),))
+            yield Segment("\n", None, ((ControlType.CARRIAGE_RETURN,),))
+
+    ctrl_aligned = Align(
+        _WithControls(),
+        align="center",
+        vertical="middle",
+        height=3,
+        style=reused,
+    )
+    ctrl_segs = _raw_align_segments(ctrl_aligned, console)
+    control_segs = [seg for seg in ctrl_segs if seg.control is not None]
+    assert control_segs == [
+        Segment("\x07", None, ((ControlType.BELL,),)),
+        Segment("\n", None, ((ControlType.CARRIAGE_RETURN,),)),
+    ]
+    plain_newlines = [
+        seg for seg in ctrl_segs if seg.control is None and "\n" in seg.text
+    ]
+    assert plain_newlines == [Segment("\n", None)] * 3
+    text_ids = {
+        seg.style._link_id
+        for seg in ctrl_segs
+        if seg.control is None and seg.text != "\n" and seg.style is not None
+    }
+    assert len(text_ids) == 1
+    assert next(iter(text_ids)) not in ("", orig_id)
+
+
+@pytest.mark.parametrize(
+    "unlinked_style",
+    [None, "", "none", Style.null(), "on blue", Style(color="red")],
+)
+@pytest.mark.parametrize("vertical", [None, "middle"])
+@pytest.mark.parametrize("pad", [True, False])
+def test_align_unlinked_styles_segment_identity_unchanged(
+    unlinked_style: StyleType | None,
+    vertical: VerticalAlignMethod | None,
+    pad: bool,
+) -> None:
+    """Unlinked styles keep exact segment-for-segment output identical to upstream."""
+    aligned = Align(
+        Text("中文"),
+        align="center",
+        vertical=vertical,
+        height=3 if vertical is not None else None,
+        pad=pad,
+        style=unlinked_style,
+    )
+    console = _make_console(width=10, height=3)
+    resolved = console.get_style(unlinked_style) if unlinked_style is not None else None
+    expected_nl = Segment("\n", resolved) if resolved else Segment("\n", None)
+    expected_blank = Segment(" " * 10 + "\n", resolved) if pad else expected_nl
+    expected_content: list[Segment] = [
+        Segment("   ", resolved),
+        Segment("中文", resolved if resolved else None),
+    ]
+    if pad:
+        expected_content.append(Segment("   ", resolved))
+    expected_content.append(expected_nl)
+
+    expected: list[Segment] = (
+        [expected_blank, *expected_content, expected_blank]
+        if vertical is not None
+        else expected_content
+    )
+    assert _raw_align_segments(aligned, console) == expected
+
+    _, links, _ = _render_align_osc8(aligned, width=10, height=3, crop=False)
+    assert links == []

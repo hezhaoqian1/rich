@@ -165,6 +165,7 @@ class Align(JupyterMixin):
         excess_space = options.max_width - width
         style = console.get_style(self.style) if self.style is not None else None
         pad_style = None if style else style
+        has_link = bool(style and style._link)
 
         def generate_segments() -> Iterable[Segment]:
             if excess_space <= 0:
@@ -207,16 +208,21 @@ class Align(JupyterMixin):
                     yield from line
                     yield new_line
 
-        blank_line = (
-            Segment(f"{' ' * options.max_width}\n", pad_style)
-            if self.pad
-            else Segment("\n")
-        )
+        if has_link:
+            blank_segments: tuple[Segment, ...] = (
+                (Segment(" " * options.max_width), new_line)
+                if self.pad and options.max_width > 0
+                else (new_line,)
+            )
+        elif self.pad:
+            blank_segments = (Segment(f"{' ' * options.max_width}\n", pad_style),)
+        else:
+            blank_segments = (new_line,)
 
         def blank_lines(count: int) -> Iterable[Segment]:
             if count > 0:
                 for _ in range(count):
-                    yield blank_line
+                    yield from blank_segments
 
         vertical_height = options.height if self.height is None else self.height
         iter_segments: Iterable[Segment]
@@ -239,6 +245,14 @@ class Align(JupyterMixin):
             iter_segments = generate_segments()
         if style:
             iter_segments = Segment.apply_style(iter_segments, style)
+            if has_link:
+                for segment in iter_segments:
+                    yield (
+                        new_line
+                        if segment.text == "\n" and segment.control is None
+                        else segment
+                    )
+                return
         yield from iter_segments
 
     def __rich_measure__(
