@@ -5,7 +5,8 @@ from __future__ import annotations
 import io
 import re
 import sys
-from typing import Literal
+from collections.abc import Callable
+from typing import Literal, cast
 
 import pytest
 
@@ -683,3 +684,136 @@ def test_file_proxy_flush_linear_on_long_escape_payloads() -> None:
     assert buf_osc.getvalue() == ""
     proxy_osc.write("\\文档\x1b]8;;\x1b\\\n")
     assert f"{long_url}\x1b\\文档\x1b]8;;\x1b\\" in buf_osc.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_len", "expected_output"),
+    [
+        ("", 0, ""),
+        ("你好", 2, ""),
+        ("你好世界\n", 5, "你好世界\n"),
+        ("\n", 1, "\n"),
+        ("你好\r\n", 4, "你好\n"),
+        ("\r\n", 2, "\n"),
+        (
+            "第一行\r\n第二行\n第三行\r\n待续",
+            16,
+            "第一行\n第二行\n第三行\n",
+        ),
+        ("下载 50%\r下载 100%\r\n", 16, "下载 100%\n"),
+        ("🚀", 1, ""),
+        ("👨‍👩‍👧‍👦", 7, ""),
+        ("🇨🇳", 2, ""),
+        ("你好 👨‍👩‍👧‍👦 🇨🇳 e\u0301\n", 17, "你好 👨‍👩‍👧‍👦 🇨🇳 e\u0301\n"),
+    ],
+)
+def test_file_proxy_write_returns_original_length(
+    payload: str, expected_len: int, expected_output: str
+) -> None:
+    """FileProxy.write returns original len(text) matching io.TextIOBase.write."""
+    buf, proxy = _make_proxy()
+    written = proxy.write(payload)
+    assert written == expected_len
+    assert written == len(payload)
+    assert written == io.StringIO().write(payload)
+    assert buf.getvalue() == expected_output
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_output"),
+    [
+        ("\x1b[31m", ""),
+        ("\x1b[32m状态正常\x1b[0m\n", "\x1b[32m状态正常\x1b[0m\n"),
+        ("\x1b[32m状态正常\x1b[0m\r\n", "\x1b[32m状态正常\x1b[0m\n"),
+        ("\x1b]8;;https://example.com\x1b", ""),
+        (
+            "\x1b]8;;https://example.com\x1b\\中文\x1b]8;;\x1b\\\n",
+            "\x1b]8;id=ID;https://example.com\x1b\\中文\x1b]8;;\x1b\\\n",
+        ),
+    ],
+)
+def test_file_proxy_write_returns_original_length_for_ansi_payloads(
+    payload: str, expected_output: str
+) -> None:
+    """FileProxy.write returns full str codepoint length including ANSI/OSC-8 escapes."""
+    buf, proxy = _make_proxy(color_system="truecolor", force_terminal=True)
+    written = proxy.write(payload)
+    assert written == len(payload)
+    assert _normalize_osc8_ids(buf.getvalue()) == expected_output
+
+
+def test_file_proxy_write_returns_chunk_lengths_for_split_crlf_and_live() -> None:
+    """Split writes and Live(redirect_stdout=True) each report exact consumed lengths."""
+    buf, proxy = _make_proxy()
+    chunks = ("你好", "世界\r", "\n")
+    counts = [proxy.write(chunk) for chunk in chunks]
+    assert counts == [2, 3, 1]
+    assert buf.getvalue() == "你好世界\n"
+
+    live_buf = io.StringIO()
+    console = Console(
+        file=live_buf,
+        width=60,
+        height=10,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=None,
+        _environ={},
+    )
+    with Live(
+        Panel("中文实时面板"),
+        console=console,
+        auto_refresh=False,
+        redirect_stdout=True,
+        redirect_stderr=False,
+    ):
+        assert isinstance(sys.stdout, FileProxy)
+        assert sys.stdout.write("你好世界\n") == 5
+        assert sys.stdout.write("完成\r\n") == 4
+        assert sys.stdout.write("待续") == 2
+        assert sys.stdout.write("") == 0
+
+    output = live_buf.getvalue()
+    assert "你好世界" in output
+    assert "完成" in output
+    assert "待续" in output
+
+
+def test_file_proxy_write_count_loop_and_writelines() -> None:
+    """Callers checking write() return counts advance cleanly and writelines() succeeds."""
+    for payload in (
+        "你好世界\n",
+        "第一行\r\n第二行",
+        "家庭: 👨‍👩‍👧‍👦\n",
+        "\x1b[32m状态\x1b[0m\r\n",
+    ):
+        buf, proxy = _make_proxy(color_system="truecolor", force_terminal=True)
+        offset = 0
+        iterations = 0
+        while offset < len(payload):
+            n = proxy.write(payload[offset:])
+            assert n > 0
+            offset += n
+            iterations += 1
+            assert iterations <= len(payload)
+        assert offset == len(payload)
+        assert iterations == 1
+        proxy.flush()
+        assert buf.getvalue() != ""
+
+    buf_lines, proxy_lines = _make_proxy()
+    assert isinstance(proxy_lines, io.TextIOBase)
+    proxy_lines.writelines(["第一行\n", "第二行\r\n", "👨‍👩‍👧‍👦", "\n", "待续"])
+    assert buf_lines.getvalue() == "第一行\n第二行\n👨‍👩‍👧‍👦\n"
+    proxy_lines.flush()
+    assert buf_lines.getvalue() == "第一行\n第二行\n👨‍👩‍👧‍👦\n待续\n"
+
+
+@pytest.mark.parametrize("bad_value", [b"", b"foo", 123, None])
+def test_file_proxy_write_rejects_non_str(bad_value: object) -> None:
+    """Non-str arguments still raise TypeError before length computation."""
+    buf, proxy = _make_proxy()
+    raw_write = cast(Callable[[object], int], proxy.write)
+    with pytest.raises(TypeError, match=r"write\(\) argument must be str"):
+        raw_write(bad_value)
+    assert buf.getvalue() == ""
