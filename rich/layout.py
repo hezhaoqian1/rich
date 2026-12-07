@@ -83,6 +83,9 @@ class _Placeholder:
 
 
 _ASCII_TREE_ICONS = str.maketrans({"⬌": "-", "⬍": "|"})
+_ROW_TREE_ICON = "[layout.tree.row]⬌"
+_COLUMN_TREE_ICON = "[layout.tree.column]⬍"
+_BUILTIN_TREE_ICONS: frozenset[str] = frozenset((_ROW_TREE_ICON, _COLUMN_TREE_ICON))
 
 
 class _TreeIcon:
@@ -94,7 +97,8 @@ class _TreeIcon:
         self._icon = icon
 
     def _resolve(self, console: Console, options: ConsoleOptions) -> Text:
-        text = console.render_str(self._icon, markup=True, highlight=False)
+        markup = True if self._icon in _BUILTIN_TREE_ICONS else options.markup
+        text = console.render_str(self._icon, markup=markup, highlight=False)
         if options.ascii_only:
             plain = text.plain
             ascii_plain = plain.translate(_ASCII_TREE_ICONS)
@@ -140,7 +144,7 @@ class RowSplitter(Splitter):
     name = "row"
 
     def get_tree_icon(self) -> str:
-        return "[layout.tree.row]⬌"
+        return _ROW_TREE_ICON
 
     def divide(
         self, children: Sequence["Layout"], region: Region
@@ -160,7 +164,7 @@ class ColumnSplitter(Splitter):
     name = "column"
 
     def get_tree_icon(self) -> str:
-        return "[layout.tree.column]⬍"
+        return _COLUMN_TREE_ICON
 
     def divide(
         self, children: Sequence["Layout"], region: Region

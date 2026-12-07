@@ -2082,7 +2082,7 @@ def test_layout_tree_custom_splitter_backwards_compatible() -> None:
         def get_tree_icon(self) -> str:
             return "[green]:rocket:[/green]"
 
-    # Custom markup icon works under markup=False and GBK
+    # Custom markup icon parses under default Console(markup=True) and GBK
     star_layout = Layout(name="主面板")
     star_layout.split(Layout(name="a"), splitter=_StarSplitter())
     star_buf = io.BytesIO()
@@ -2093,7 +2093,7 @@ def test_layout_tree_custom_splitter_backwards_compatible() -> None:
         force_terminal=True,
         legacy_windows=False,
         color_system="truecolor",
-        markup=False,
+        markup=True,
         _environ={},
     ).print(star_layout.tree)
     star_wrapper.flush()
@@ -2111,7 +2111,7 @@ def test_layout_tree_custom_splitter_backwards_compatible() -> None:
         force_terminal=True,
         legacy_windows=False,
         color_system="truecolor",
-        markup=False,
+        markup=True,
         _environ={},
     ).print(dual_layout.tree)
     assert "\x1b[1;31m⬌\x1b[0m\x1b[3;34m⬍\x1b[0m " in dual_utf8.getvalue()
@@ -2124,7 +2124,7 @@ def test_layout_tree_custom_splitter_backwards_compatible() -> None:
         force_terminal=True,
         legacy_windows=False,
         color_system="truecolor",
-        markup=False,
+        markup=True,
         _environ={},
     )
     dual_tree = dual_layout.tree
@@ -2159,7 +2159,7 @@ def test_layout_tree_custom_splitter_backwards_compatible() -> None:
         width=60,
         color_system=None,
         emoji=False,
-        markup=False,
+        markup=True,
         _environ={},
     ).print(emoji_layout.tree)
     em_gbk_wrapper.flush()
@@ -2171,7 +2171,110 @@ def test_layout_tree_custom_splitter_backwards_compatible() -> None:
         width=60,
         color_system=None,
         emoji=True,
-        markup=False,
+        markup=True,
         _environ={},
     ).print(emoji_layout.tree)
     assert em_utf8.getvalue().startswith("🚀 Layout(name='em')")
+
+
+@pytest.mark.parametrize("raw_icon", ["[/中文]", "[row] X"])
+@pytest.mark.parametrize(
+    ("console_markup", "call_markup"),
+    [(False, None), (True, False)],
+)
+def test_layout_tree_custom_splitter_literal_under_markup_false(
+    raw_icon: str, console_markup: bool, call_markup: bool | None
+) -> None:
+    """Custom Splitter.get_tree_icon() stays literal without MarkupError/MissingStyle when markup=False."""
+    from rich.layout import RowSplitter
+
+    class _LiteralIconSplitter(RowSplitter):
+        def get_tree_icon(self) -> str:
+            return raw_icon
+
+    layout = Layout(name="主面板")
+    child_row = Layout(name="bar")
+    child_row.split_row(Layout(name="leaf"))
+    layout.split(child_row, splitter=_LiteralIconSplitter())
+    tree = layout.tree
+
+    ansi_stream = io.StringIO()
+    ansi_console = Console(
+        file=ansi_stream,
+        width=80,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system="truecolor",
+        markup=console_markup,
+        _environ={},
+    )
+    ansi_console.print(tree, markup=call_markup)
+    ansi_out = ansi_stream.getvalue()
+    assert ansi_out.startswith(f"{raw_icon} ")
+    # Built-in child splitters still parse their theme markup even when markup=False
+    assert "\x1b[31m⬌\x1b[0m" in ansi_out
+    assert "\x1b[34m⬍\x1b[0m" in ansi_out
+    assert "[layout.tree." not in ansi_out
+
+    plain_stream = io.StringIO()
+    plain_console = Console(
+        file=plain_stream,
+        width=80,
+        color_system=None,
+        markup=console_markup,
+        _environ={},
+    )
+    plain_console.print(tree, markup=call_markup)
+    plain_lines = plain_stream.getvalue().splitlines()
+    assert plain_lines[0] == f"{raw_icon} Layout(name='主面板')"
+    measure_options = (
+        plain_console.options
+        if call_markup is None
+        else plain_console.options.update(markup=call_markup)
+    )
+    measured = tree.__rich_measure__(plain_console, measure_options)
+    assert measured.maximum == max(cell_len(line) for line in plain_lines)
+
+
+def test_layout_tree_custom_splitter_markup_toggling() -> None:
+    """Custom Splitter.get_tree_icon() honors Console(markup=...) and per-call markup overrides."""
+    from rich.layout import RowSplitter
+
+    class _RedXSplitter(RowSplitter):
+        def get_tree_icon(self) -> str:
+            return "[red]X[/red]"
+
+    layout = Layout(name="root")
+    layout.split(Layout(name="a"), splitter=_RedXSplitter())
+    tree = layout.tree
+
+    def _render(console_markup: bool, call_markup: bool | None = None) -> str:
+        stream = io.StringIO()
+        Console(
+            file=stream,
+            width=60,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system="truecolor",
+            markup=console_markup,
+            _environ={},
+        ).print(tree, markup=call_markup)
+        return stream.getvalue()
+
+    default_true = _render(True)
+    assert default_true.startswith("\x1b[31mX\x1b[0m ")
+    assert "[red]" not in default_true
+
+    console_false = _render(False)
+    assert console_false.startswith("[red]X[/red] ")
+    assert "\x1b[31mX\x1b[0m" not in console_false
+    assert "\x1b[34m⬍\x1b[0m" in console_false
+
+    call_false = _render(True, False)
+    assert call_false.startswith("[red]X[/red] ")
+    assert "\x1b[31mX\x1b[0m" not in call_false
+    assert "\x1b[34m⬍\x1b[0m" in call_false
+
+    call_true = _render(False, True)
+    assert call_true.startswith("\x1b[31mX\x1b[0m ")
+    assert "[red]" not in call_true
