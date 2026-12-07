@@ -141,7 +141,9 @@ class TextElement(MarkdownElement):
             isinstance(child, ImageItem)
             and type(child).__rich_console__ is ImageItem.__rich_console__
         ):
-            self.text.append_text(child._build_text())
+            self.text.append_text(
+                child._build_text(ascii_only=context.options.ascii_only)
+            )
             return False
         return True
 
@@ -262,7 +264,7 @@ class BlockQuote(TextElement):
         lines = console.render_lines(self.elements, render_options, style=self.style)
         style = self.style
         new_line = Segment("\n")
-        padding = Segment("▌ ", style)
+        padding = Segment("| " if options.ascii_only else "▌ ", style)
         for line in lines:
             yield padding
             yield from line
@@ -413,7 +415,9 @@ class TableDataElement(MarkdownElement):
             isinstance(child, ImageItem)
             and type(child).__rich_console__ is ImageItem.__rich_console__
         ):
-            self.content.append_text(child._build_text())
+            self.content.append_text(
+                child._build_text(ascii_only=context.options.ascii_only)
+            )
             return False
         return True
 
@@ -492,7 +496,7 @@ class ListItem(TextElement):
         lines = console.render_lines(self.elements, render_options, style=self.style)
         bullet_style = console.get_style("markdown.item.bullet", default="none")
 
-        bullet = Segment(" • ", bullet_style)
+        bullet = Segment(" * " if options.ascii_only else " • ", bullet_style)
         padding = Segment(" " * 3, bullet_style)
         new_line = Segment("\n")
         for first, line in loop_first(lines):
@@ -557,7 +561,7 @@ class ImageItem(TextElement):
         self.text = Text(justify="left")
         super().on_enter(context)
 
-    def _build_text(self) -> Text:
+    def _build_text(self, ascii_only: bool = False) -> Text:
         link_style = Style(link=self.link or self.destination or None)
         title = (
             self.text.copy()
@@ -566,17 +570,20 @@ class ImageItem(TextElement):
         )
         if self.hyperlinks:
             title.stylize(link_style)
-        return Text.assemble("🌆 ", title, " ", end="")
+        prefix = "[image] " if ascii_only else "🌆 "
+        return Text.assemble(prefix, title, " ", end="")
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
-        yield self._build_text()
+        yield self._build_text(ascii_only=options.ascii_only)
 
     def __rich_measure__(
         self, console: Console, options: ConsoleOptions
     ) -> Measurement:
-        return Measurement.get(console, options, self._build_text())
+        return Measurement.get(
+            console, options, self._build_text(ascii_only=options.ascii_only)
+        )
 
 
 class MarkdownContext:

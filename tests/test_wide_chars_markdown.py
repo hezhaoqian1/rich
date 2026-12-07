@@ -1646,3 +1646,304 @@ def test_markdown_adjacent_same_url_links_and_edge_cases_keep_distinct_link_ids(
         Markdown("[点击 **这里**]() 与 [](https://a.com) 结尾"), width=80
     )
     assert "点击 这里" in edge_plain and "结尾" in edge_plain
+
+
+def _make_encoded_console(
+    encoding: str,
+    *,
+    width: int = 80,
+) -> tuple[Console, io.BytesIO, io.TextIOWrapper]:
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding, newline="\n")
+    console = Console(
+        file=stream,
+        width=width,
+        color_system=None,
+        legacy_windows=False,
+        _environ={},
+    )
+    return console, raw, stream
+
+
+def _render_encoded(
+    renderable: RenderableType,
+    *,
+    encoding: str,
+    width: int = 80,
+) -> str:
+    console, raw, stream = _make_encoded_console(encoding, width=width)
+    console.print(renderable)
+    stream.flush()
+    return raw.getvalue().decode(encoding)
+
+
+@pytest.mark.parametrize("encoding", ["gbk", "cp936"])
+def test_markdown_gbk_chinese_elements_render_without_unicode_encode_error(
+    encoding: str,
+) -> None:
+    """Chinese Markdown elements must respect options.ascii_only on GBK/cp936 streams."""
+    markup = (
+        "# 中文主标题\n\n"
+        "## 二级标题\n\n"
+        "- 第一项\n"
+        "  - 嵌套子项\n"
+        "- 这是一段用于验证多行自动换行缩进对齐效果的中文无序列表条目\n\n"
+        "1. 有序一\n"
+        "2. 有序二\n\n"
+        "> 中文引用段落\n"
+        ">\n"
+        "> > 嵌套中文引用\n\n"
+        "---\n\n"
+        "![中文图片](https://example.com/chart.png)\n\n"
+        "![](https://example.com/ok.svg)\n\n"
+        "![]()\n\n"
+        "点击 ![图标](a.png) 查看详情\n\n"
+        "| 服务 | 状态 |\n"
+        "|---|---|\n"
+        "| 订单中心 | ![正常](https://example.com/ok.svg) |\n"
+        "| 支付网关 | ![](https://example.com/pay.svg) |\n\n"
+        "```python\n"
+        "msg = '你好'\n"
+        "```\n"
+    )
+    rendered = _render_encoded(Markdown(markup), encoding=encoding, width=40)
+
+    # Non-ASCII markdown chrome must never appear when options.ascii_only is True.
+    assert "•" not in rendered
+    assert "▌" not in rendered
+    assert "🌆" not in rendered
+
+    lines = rendered.splitlines()
+    assert any("中文主标题" in line for line in lines)
+    assert any("二级标题" in line for line in lines)
+    assert any(line.startswith(" * 第一项") for line in lines)
+    assert any(line.startswith("    * 嵌套子项") for line in lines)
+
+    wrapped_idx = next(
+        idx for idx, line in enumerate(lines) if line.startswith(" * 这是一段")
+    )
+    assert lines[wrapped_idx + 1].startswith("   ")
+    assert not lines[wrapped_idx + 1].startswith(" * ")
+
+    assert any(line.startswith("| 中文引用段落") for line in lines)
+    assert any(line.startswith("| | 嵌套中文引用") for line in lines)
+    assert any("[image] 中文图片" in line for line in lines)
+    assert any("[image] ok.svg" in line for line in lines)
+    assert any("点击 [image] 图标  查看详情" in line for line in lines)
+    assert any("订单中心" in line and "[image] 正常" in line for line in lines)
+    assert any("支付网关" in line and "[image] pay.svg" in line for line in lines)
+    assert any("msg = '你好'" in line for line in lines)
+
+    # Linked image in both hyperlink modes must also encode cleanly on GBK/cp936.
+    for hyperlinks in (True, False):
+        linked_rendered = _render_encoded(
+            Markdown(
+                "构建：[![构建通过](ok.svg)](https://ci.example.com) 完成",
+                hyperlinks=hyperlinks,
+            ),
+            encoding=encoding,
+            width=80,
+        )
+        assert "🌆" not in linked_rendered
+        assert "构建：[image] 构建通过 " in linked_rendered
+        assert "完成" in linked_rendered
+        if not hyperlinks:
+            assert "(https://ci.example.com)" in linked_rendered
+
+
+@pytest.mark.parametrize("encoding", ["cp1252", "ascii"])
+def test_markdown_cp1252_and_ascii_render_without_unicode_encode_error(
+    encoding: str,
+) -> None:
+    """BlockQuote, ListItem bullets, and ImageItem must emit pure ASCII on cp1252 and ascii."""
+    markup = (
+        "# Heading\n\n"
+        "- item one\n"
+        "  - nested item\n"
+        "- image item ![badge](ok.svg)\n\n"
+        "1. first\n"
+        "2. second\n\n"
+        "> quoted line\n"
+        ">\n"
+        "> > nested quote ![pic](q.png)\n\n"
+        "---\n\n"
+        "![standalone](https://example.com/a.png)\n\n"
+        "![](https://example.com/empty_alt.png)\n\n"
+        "![]()\n\n"
+        "inline ![icon](i.png) text\n\n"
+        "| Name | Status |\n"
+        "|---|---|\n"
+        "| api | ![ok](https://example.com/ok.svg) |\n"
+        "| web | ![](https://example.com/web.svg) |\n\n"
+        "[![build](b.svg)](https://ci.example.com)\n"
+    )
+    rendered = _render_encoded(Markdown(markup), encoding=encoding, width=60)
+    assert rendered.isascii()
+    assert "•" not in rendered
+    assert "▌" not in rendered
+    assert "🌆" not in rendered
+
+    lines = rendered.splitlines()
+    assert any(line.startswith(" * item one") for line in lines)
+    assert any(line.startswith("    * nested item") for line in lines)
+    assert any(line.startswith(" * image item [image] badge ") for line in lines)
+    assert any(line.startswith("| quoted line") for line in lines)
+    assert any(line.startswith("| | nested quote [image] pic ") for line in lines)
+    assert any("[image] standalone" in line for line in lines)
+    assert any("[image] empty_alt.png" in line for line in lines)
+    assert any("inline [image] icon  text" in line for line in lines)
+    assert any("api" in line and "[image] ok" in line for line in lines)
+    assert any("web" in line and "[image] web.svg" in line for line in lines)
+    assert any("[image] build" in line for line in lines)
+
+    # Standalone ImageItem rendered directly must also honor options.ascii_only.
+    standalone_image = ImageItem("https://example.com/direct.png", hyperlinks=False)
+    standalone_image.text = Text("direct")
+    direct_out = _render_encoded(standalone_image, encoding=encoding, width=40)
+    assert direct_out.isascii()
+    assert "[image] direct " in direct_out
+
+
+def test_markdown_ascii_only_measure_matches_render_and_panel_fit() -> None:
+    """Markdown and ImageItem measurements must agree with ASCII fallback rendering."""
+    # Inline image: "press [image] icon  now" -> 23 cells (min word "[image]" = 7 cells).
+    inline_img_md = Markdown("press ![icon](x.png) now")
+    ascii_console, _, _ = _make_encoded_console("ascii", width=80)
+    assert ascii_console.options.ascii_only is True
+    assert Measurement.get(
+        ascii_console, ascii_console.options, inline_img_md
+    ) == Measurement(7, 23)
+
+    fitted_img = _render_encoded(Panel.fit(inline_img_md), encoding="ascii", width=80)
+    fitted_img_lines = fitted_img.splitlines()
+    assert {cell_len(line) for line in fitted_img_lines} == {27}
+    assert any("press [image] icon  now" in line for line in fitted_img_lines)
+
+    # BlockQuote and bullet list retain exact 2-cell and 3-cell prefix widths on GBK.
+    gbk_console, _, _ = _make_encoded_console("gbk", width=80)
+    assert gbk_console.options.ascii_only is True
+
+    quote_md = Markdown("> 中文引用")
+    assert Measurement.get(gbk_console, gbk_console.options, quote_md) == Measurement(
+        12, 12
+    )
+    fitted_quote = _render_encoded(Panel.fit(quote_md), encoding="gbk", width=80)
+    assert {cell_len(line) for line in fitted_quote.splitlines()} == {16}
+    assert "| 中文引用" in fitted_quote
+
+    bullet_md = Markdown("- 第一项\n- 第二项")
+    assert Measurement.get(gbk_console, gbk_console.options, bullet_md) == Measurement(
+        9, 9
+    )
+    fitted_bullet = _render_encoded(Panel.fit(bullet_md), encoding="gbk", width=80)
+    assert {cell_len(line) for line in fitted_bullet.splitlines()} == {13}
+    assert " * 第一项" in fitted_bullet and " * 第二项" in fitted_bullet
+
+    # Table cell image on GBK: measurement must account for "[image] 正常 " (13 cells).
+    table_md = Markdown(
+        "| 服务 | 状态 |\n|---|---|\n| 订单中心 | ![正常](https://example.com/ok.svg) |"
+    )
+    table_measure = Measurement.get(gbk_console, gbk_console.options, table_md)
+    table_rendered = _render_encoded(table_md, encoding="gbk", width=80)
+    table_non_empty = [line for line in table_rendered.splitlines() if line]
+    assert {cell_len(line) for line in table_non_empty} == {table_measure.maximum}
+    assert any(
+        "订单中心" in line and "[image] 正常 " in line for line in table_non_empty
+    )
+
+    fitted_table = _render_encoded(Panel.fit(table_md), encoding="gbk", width=80)
+    assert {cell_len(line) for line in fitted_table.splitlines()} == {
+        table_measure.maximum + 4
+    }
+
+    # Chinese alt text, empty alt text, and empty image must agree between measure and render.
+    for img_markup, expected_measure in (
+        ("![中文图片](https://example.com/chart.png)", Measurement(8, 17)),
+        ("![](https://example.com/ok.svg)", Measurement(7, 15)),
+        ("![]()", Measurement(7, 9)),
+    ):
+        img_md = Markdown(img_markup)
+        assert (
+            Measurement.get(gbk_console, gbk_console.options, img_md)
+            == expected_measure
+        )
+        fitted = _render_encoded(Panel.fit(img_md), encoding="gbk", width=80)
+        assert {cell_len(line) for line in fitted.splitlines()} == {
+            expected_measure.maximum + 4
+        }
+
+    # Heading image, table header image, and cross-encoding reuse on one Markdown instance.
+    reusable_md = Markdown(
+        "# ![图标](h.png) 中文\n\n> 引用\n\n- 条目\n\n| ![头图](t.svg) |\n|---|\n| 内容 |\n"
+    )
+    utf8_first = _render_encoded(reusable_md, encoding="utf-8", width=60)
+    gbk_second = _render_encoded(reusable_md, encoding="gbk", width=60)
+    utf8_third = _render_encoded(reusable_md, encoding="utf-8", width=60)
+    assert utf8_first == utf8_third
+    assert "🌆 图标" in utf8_first and "🌆 头图" in utf8_first
+    assert "[image] 图标" in gbk_second and "[image] 头图" in gbk_second
+    assert "•" not in gbk_second and "▌" not in gbk_second and "🌆" not in gbk_second
+
+    # Direct ImageItem.__rich_measure__ must agree with ImageItem.__rich_console__.
+    direct_img = ImageItem("https://example.com/pic.png", hyperlinks=True)
+    direct_img.text = Text("pic")
+    assert Measurement.get(ascii_console, ascii_console.options, direct_img) == (
+        Measurement(7, 12)
+    )
+    utf8_console, _, _ = _make_encoded_console("utf-8", width=80)
+    assert Measurement.get(utf8_console, utf8_console.options, direct_img) == (
+        Measurement(3, 7)
+    )
+    # Default _build_text() with no arguments remains backwards-compatible (UTF-8 prefix).
+    assert direct_img._build_text().plain == "🌆 pic "
+    ascii_text = direct_img._build_text(ascii_only=True)
+    assert ascii_text.plain == "[image] pic "
+    assert ascii_text.get_style_at_offset(ascii_console, 0).link is None
+    assert (
+        ascii_text.get_style_at_offset(ascii_console, 8).link
+        == "https://example.com/pic.png"
+    )
+
+    # Fallback chrome keeps markdown.block_quote and markdown.item.bullet styles.
+    styled_stream = io.TextIOWrapper(io.BytesIO(), encoding="gbk", newline="\n")
+    styled_console = Console(
+        file=styled_stream,
+        width=40,
+        color_system="truecolor",
+        legacy_windows=False,
+        theme=Theme(
+            {
+                "markdown.block_quote": "cyan",
+                "markdown.item.bullet": "bold yellow",
+            }
+        ),
+        _environ={},
+    )
+    quote_segs = list(styled_console.render(Markdown("> 引用"), styled_console.options))
+    assert any(
+        seg.text == "| " and seg.style == Style(color="cyan") for seg in quote_segs
+    )
+    bullet_segs = list(
+        styled_console.render(Markdown("- 条目"), styled_console.options)
+    )
+    assert any(
+        seg.text == " * " and seg.style == Style(bold=True, color="yellow")
+        for seg in bullet_segs
+    )
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "cp65001"])
+def test_markdown_utf8_preserves_unicode_glyphs_unchanged(encoding: str) -> None:
+    """UTF-8 and cp65001 streams (options.ascii_only=False) must keep Unicode glyphs intact."""
+    markup = (
+        "- 列表项\n\n"
+        "> 引用段落\n\n"
+        "![图片](https://example.com/a.png)\n\n"
+        "| 列 |\n|---|\n| ![徽章](ok.svg) |\n"
+    )
+    rendered = _render_encoded(Markdown(markup), encoding=encoding, width=40)
+    assert " • 列表项" in rendered
+    assert "▌ 引用段落" in rendered
+    assert "🌆 图片" in rendered
+    assert "🌆 徽章" in rendered
+    assert "[image]" not in rendered
