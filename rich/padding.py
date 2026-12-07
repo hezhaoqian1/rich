@@ -1,6 +1,8 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from .console import (
         Console,
         ConsoleOptions,
@@ -114,19 +116,52 @@ class Padding(JupyterMixin):
         else:
             top_pad = top
             bottom_pad = bottom
+        has_link = bool(style and style._link)
+        pad_style = None if has_link else style
         lines = console.render_lines(
-            self.renderable, render_options, style=style, pad=True
+            self.renderable, render_options, style=pad_style, pad=True
         )
         _Segment = Segment
 
         left_pad = min(left, width)
         right_pad = min(right, width - left_pad)
-        left_segment = _Segment(" " * left_pad, style) if left_pad else None
+        left_segment = _Segment(" " * left_pad, pad_style) if left_pad else None
+        new_line = _Segment.line()
         right_segments = (
-            [_Segment(f'{" " * right_pad}', style), _Segment.line()]
+            [_Segment(" " * right_pad, pad_style), new_line]
             if right_pad
-            else [_Segment.line()]
+            else [new_line]
         )
+        if has_link:
+
+            def _iter_linked() -> "Iterable[Segment]":
+                linked_blank = (
+                    ([_Segment(" " * width), new_line] if width else [new_line])
+                    if top_pad or bottom_pad
+                    else []
+                )
+                if top_pad:
+                    yield from linked_blank * top_pad
+                if left_segment:
+                    for line in lines:
+                        yield left_segment
+                        yield from line
+                        yield from right_segments
+                else:
+                    for line in lines:
+                        yield from line
+                        yield from right_segments
+                if bottom_pad:
+                    yield from linked_blank * bottom_pad
+
+            for segment in _Segment.apply_style(_iter_linked(), style):
+                yield (
+                    new_line
+                    if segment.text == "\n" and segment.control is None
+                    else segment
+                )
+            return
+
         blank_line: list[Segment] | None = None
         if top_pad:
             blank_line = [_Segment(f'{" " * width}\n', style)]
