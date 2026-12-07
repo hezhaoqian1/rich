@@ -17,7 +17,8 @@ from rich._log_render import LogRender, _file_link_uri
 from rich._unicode_data._versions import VERSIONS
 from rich._windows import WindowsConsoleFeatures
 from rich.cells import cell_len, split_graphemes
-from rich.color import Color, ColorParseError, ColorTriplet, ColorType
+from rich.color import Color, ColorParseError, ColorType
+from rich.color_triplet import ColorTriplet
 from rich.columns import Columns
 from rich.console import (
     Console,
@@ -5205,3 +5206,338 @@ def test_console_log_forwards_options_to_probe_render_hook_and_subclass() -> Non
     sub.log(Rule("中文 [/tmp/中文] 100"), markup=False, highlight=True)
     assert "中文 [/tmp/中文] 100" in sub.export_text(styles=False)
     assert "\x1b[1;36m100\x1b[0m" in sub_buf.getvalue()
+
+
+def test_export_svg_trailing_crlf_and_tab_not_swallowed_into_styled_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """export_svg keeps trailing \\r/\\t outside preceding styled <text> elements and rects."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    char_width = 12.2
+
+    con_crlf = _make_record_console(width=20)
+    con_crlf.print("[b]Hello[/b]", end="\r\n")
+    svg_crlf = con_crlf.export_svg(unique_id="svg-crlf")
+    texts_crlf = _svg_classed_texts(svg_crlf)
+    rules_crlf = {m.group(1): m.group(2) for m in _SVG_CLASS_RULE_RE.finditer(svg_crlf)}
+    assert [content for _cls, _x, _tl, content in texts_crlf] == ["Hello", "\r", "\n"]
+    hello_cls, cr_cls, nl_cls = (cls for cls, _x, _tl, _content in texts_crlf)
+    assert "font-weight: bold" in rules_crlf[hello_cls]
+    assert cr_cls == nl_cls
+    assert "font-weight: bold" not in rules_crlf[cr_cls]
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, _content in texts_crlf],
+        [(0.0, 5 * char_width), (5 * char_width, 0.0), (20 * char_width, char_width)],
+    )
+
+    con_tab = _make_record_console(width=20)
+    con_tab.print("[b]Hello[/b]", end="\t")
+    svg_tab = con_tab.export_svg(unique_id="svg-tab")
+    texts_tab = _svg_classed_texts(svg_tab)
+    rules_tab = {m.group(1): m.group(2) for m in _SVG_CLASS_RULE_RE.finditer(svg_tab)}
+    assert [content for _cls, _x, _tl, content in texts_tab] == ["Hello", "\t"]
+    assert "font-weight: bold" in rules_tab[texts_tab[0][0]]
+    assert texts_tab[1][0] != texts_tab[0][0]
+    assert "font-weight: bold" not in rules_tab[texts_tab[1][0]]
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, _content in texts_tab],
+        [(0.0, 5 * char_width), (5 * char_width, 0.0)],
+    )
+
+    con_bg = _make_record_console(width=20)
+    con_bg.print("[bold white on red]FAIL[/]", end="\t")
+    svg_bg = con_bg.export_svg(unique_id="svg-bg-tab")
+    texts_bg = _svg_classed_texts(svg_bg)
+    rules_bg = {m.group(1): m.group(2) for m in _SVG_CLASS_RULE_RE.finditer(svg_bg)}
+    assert [content for _cls, _x, _tl, content in texts_bg] == ["FAIL", "\t"]
+    assert texts_bg[0][0] != texts_bg[1][0]
+    assert "font-weight: bold" in rules_bg[texts_bg[0][0]]
+    assert "font-weight: bold" not in rules_bg[texts_bg[1][0]]
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, _content in texts_bg],
+        [(0.0, 4 * char_width), (4 * char_width, 0.0)],
+    )
+    _assert_svg_rects(svg_bg, [("#cc555a", 0.0, 4 * char_width)])
+
+
+def test_export_svg_multi_barrier_middle_segment_cell_widths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Middle non-barrier slices in multi-barrier segments keep exact SVG cell widths (not 0)."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    char_width = 12.2
+    red = Style(color="red")
+    blue = Style(color="blue")
+
+    con = _make_record_console(width=20)
+    con._record_buffer.extend(
+        [Segment("中文\t测试\t结束", red), Segment("!", blue), Segment("\n")]
+    )
+    svg = con.export_svg(unique_id="svg-multi-cjk")
+    texts = _svg_classed_texts(svg)
+    assert [content for _cls, _x, _tl, content in texts] == [
+        "中文",
+        "\t",
+        "测试",
+        "\t",
+        "结束",
+        "!",
+        "\n",
+    ]
+    red_cls = texts[0][0]
+    assert all(cls == red_cls for cls, _x, _tl, _content in texts[:5])
+    assert texts[5][0] != red_cls
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, _content in texts],
+        [
+            (0.0, 4 * char_width),
+            (4 * char_width, 0.0),
+            (4 * char_width, 4 * char_width),
+            (8 * char_width, 0.0),
+            (8 * char_width, 4 * char_width),
+            (12 * char_width, char_width),
+            (20 * char_width, char_width),
+        ],
+    )
+
+    con_ascii = _make_record_console(width=10)
+    con_ascii._record_buffer.extend([Segment("a\tb\tc", red), Segment("!", blue)])
+    svg_ascii = con_ascii.export_svg(unique_id="svg-multi-ascii")
+    texts_ascii = _svg_classed_texts(svg_ascii)
+    assert [content for _cls, _x, _tl, content in texts_ascii] == [
+        "a",
+        "\t",
+        "b",
+        "\t",
+        "c",
+        "!",
+    ]
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, _content in texts_ascii],
+        [
+            (0.0, char_width),
+            (char_width, 0.0),
+            (char_width, char_width),
+            (2 * char_width, 0.0),
+            (2 * char_width, char_width),
+            (3 * char_width, char_width),
+        ],
+    )
+
+    # Direct _iter_coalesced_runs edge cases: width is None on split pieces & controls flush runs.
+    assert list(rich_console._iter_coalesced_runs([Segment("\t", red)], "17.0.0")) == [
+        ("\t", red, None)
+    ]
+    assert list(
+        rich_console._iter_coalesced_runs([Segment("\r\n", red)], "17.0.0")
+    ) == [("\r\n", red, None)]
+    assert list(rich_console._iter_coalesced_runs([Segment("a\t", red)], "17.0.0")) == [
+        ("a", red, None),
+        ("\t", red, None),
+    ]
+    assert list(rich_console._iter_coalesced_runs([Segment("\ta", red)], "17.0.0")) == [
+        ("\t", red, None),
+        ("a", red, None),
+    ]
+    assert list(
+        rich_console._iter_coalesced_runs([Segment("中文\t测试\r\n", red)], "17.0.0")
+    ) == [
+        ("中文", red, None),
+        ("\t", red, None),
+        ("测试", red, None),
+        ("\r\n", red, None),
+    ]
+    ctrl_empty = Segment("", None, ((ControlType.BELL,),))
+    ctrl_text = Segment("\x07", None, ((ControlType.BELL,),))
+    assert list(
+        rich_console._iter_coalesced_runs(
+            [Segment("👨", red), ctrl_empty, Segment("\u200d👩", blue)], "17.0.0"
+        )
+    ) == [("👨", red, None), ("\u200d👩", blue, None)]
+    assert list(
+        rich_console._iter_coalesced_runs(
+            [Segment("👨", red), ctrl_text, Segment("\u200d👩", blue)], "17.0.0"
+        )
+    ) == [("👨", red, None), ("\x07", None, None), ("\u200d👩", blue, None)]
+
+
+@pytest.mark.parametrize(
+    "sep",
+    [
+        "\x00",
+        "\x07",
+        "\x0b",
+        "\x0c",
+        "\r",
+        "\t",
+        "\x1b",
+        "\x7f",
+        "\x85",
+        "\x9b",
+        "\u2028",
+        "\u2029",
+    ],
+)
+def test_export_svg_control_and_separator_hard_barriers(
+    monkeypatch: pytest.MonkeyPatch,
+    sep: str,
+) -> None:
+    """C0, DEL, C1, and Unicode line/paragraph separators stay separate unstyled SVG <text> nodes."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    char_width = 12.2
+    bold = Style(bold=True)
+    red = Style(color="red")
+    blue = Style(color="blue")
+
+    con = _make_record_console(width=12)
+    con._record_buffer.extend([Segment("Hello", bold), Segment(sep), Segment("\n")])
+    svg = con.export_svg(unique_id="svg-sep")
+    texts = _svg_classed_texts(svg)
+    rules = {m.group(1): m.group(2) for m in _SVG_CLASS_RULE_RE.finditer(svg)}
+    assert [content for _cls, _x, _tl, content in texts] == ["Hello", sep, "\n"]
+    assert "font-weight: bold" in rules[texts[0][0]]
+    assert texts[1][0] == texts[2][0]
+    assert "font-weight: bold" not in rules[texts[1][0]]
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, _content in texts],
+        [(0.0, 5 * char_width), (5 * char_width, 0.0), (12 * char_width, char_width)],
+    )
+
+    con_zwj = _make_record_console(width=12)
+    con_zwj._record_buffer.extend(
+        [Segment("👨\u200d", red), Segment(sep), Segment("👩", blue), Segment("\n")]
+    )
+    svg_zwj = con_zwj.export_svg(unique_id="svg-sep-zwj")
+    texts_zwj = _svg_classed_texts(svg_zwj)
+    assert [content for _cls, _x, _tl, content in texts_zwj] == [
+        "👨\u200d",
+        sep,
+        "👩",
+        "\n",
+    ]
+    assert texts_zwj[1][0] == texts_zwj[3][0]
+    assert texts_zwj[0][0] != texts_zwj[1][0]
+    assert texts_zwj[2][0] != texts_zwj[1][0]
+
+
+@pytest.mark.parametrize("barrier", ["\r", "\t"])
+@pytest.mark.parametrize(
+    "case_name,part1,part2,expected_glyph,expected_cells",
+    _SPLIT_GRAPHEME_CASES,
+)
+def test_export_svg_cross_segment_grapheme_coalescing_adjacent_to_barriers(
+    monkeypatch: pytest.MonkeyPatch,
+    barrier: str,
+    case_name: str,
+    part1: str,
+    part2: str,
+    expected_glyph: str,
+    expected_cells: int,
+) -> None:
+    """Cross-segment graphemes still coalesce right before/after barriers, never across them."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    char_width = 12.2
+    red = Style(color="red")
+    blue = Style(color="blue")
+
+    # Before barrier: parts[0] joins pending run before flushing, barrier keeps blue style.
+    con_before = _make_record_console(width=10)
+    con_before._record_buffer.extend(
+        [Segment(part1, red), Segment(f"{part2}{barrier}Z", blue), Segment("\n")]
+    )
+    svg_before = con_before.export_svg(unique_id=f"svg-before-{case_name}")
+    texts_before = _svg_classed_texts(svg_before)
+    rules_before = {
+        m.group(1): m.group(2) for m in _SVG_CLASS_RULE_RE.finditer(svg_before)
+    }
+    assert [content for _cls, _x, _tl, content in texts_before] == [
+        expected_glyph,
+        barrier,
+        "Z",
+        "\n",
+    ]
+    assert "fill: #cc555a" in rules_before[texts_before[0][0]]
+    assert texts_before[1][0] == texts_before[2][0]
+    assert texts_before[1][0] != texts_before[0][0]
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, _content in texts_before],
+        [
+            (0.0, expected_cells * char_width),
+            (expected_cells * char_width, 0.0),
+            (expected_cells * char_width, char_width),
+            (10 * char_width, char_width),
+        ],
+    )
+
+    # After barrier: parts[-1] starts a new pending run and coalesces with next segment.
+    con_after = _make_record_console(width=10)
+    con_after._record_buffer.extend(
+        [Segment(f"A{barrier}{part1}", red), Segment(part2, blue), Segment("\n")]
+    )
+    svg_after = con_after.export_svg(unique_id=f"svg-after-{case_name}")
+    texts_after = _svg_classed_texts(svg_after)
+    assert [content for _cls, _x, _tl, content in texts_after] == [
+        "A",
+        barrier,
+        expected_glyph,
+        "\n",
+    ]
+    assert texts_after[0][0] == texts_after[1][0] == texts_after[2][0]
+    assert texts_after[0][0] != texts_after[3][0]
+    _assert_svg_xy(
+        [(x, tl) for _cls, x, tl, _content in texts_after],
+        [
+            (0.0, char_width),
+            (char_width, 0.0),
+            (char_width, expected_cells * char_width),
+            (10 * char_width, char_width),
+        ],
+    )
+
+    # Across barrier: barrier stays unstyled and prevents joining part1 with part2.
+    con_across = _make_record_console(width=10)
+    con_across._record_buffer.extend(
+        [Segment(part1, red), Segment(barrier), Segment(part2, blue), Segment("\n")]
+    )
+    svg_across = con_across.export_svg(unique_id=f"svg-across-{case_name}")
+    texts_across = _svg_classed_texts(svg_across)
+    assert [content for _cls, _x, _tl, content in texts_across] == [
+        part1,
+        barrier,
+        part2,
+        "\n",
+    ]
+    assert texts_across[1][0] == texts_across[3][0]
+    assert texts_across[0][0] != texts_across[1][0]
+    assert texts_across[2][0] != texts_across[1][0]
+
+
+@pytest.mark.parametrize("unicode_version", VERSIONS)
+def test_export_svg_barriers_across_unicode_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    unicode_version: str,
+) -> None:
+    """SVG barrier splitting keeps \\r/\\t detached with exact x alignment across all Unicode versions."""
+    monkeypatch.setenv("UNICODE_VERSION", unicode_version)
+    char_width = 12.2
+    red = Style(color="red")
+    blue = Style(color="blue")
+
+    con = _make_record_console(width=12)
+    con._record_buffer.extend(
+        [Segment("🇨", red), Segment("🇳\t", blue), Segment("X"), Segment("\n")]
+    )
+    svg = con.export_svg(unique_id=f"svg-v-{unicode_version}")
+    texts = _svg_classed_texts(svg)
+    expected_flag_cells = Segment.get_line_length(
+        [Segment("🇨", red), Segment("🇳", blue)]
+    )
+    assert texts[-3][3] == "\t"
+    assert texts[-3][0] != texts[0][0]
+    assert texts[-3][1] == pytest.approx(expected_flag_cells * char_width)
+    assert texts[-3][2] == pytest.approx(0.0)
+    assert texts[-2][3] == "X"
+    assert texts[-2][1] == pytest.approx(expected_flag_cells * char_width)
+    assert texts[-2][2] == pytest.approx(char_width)
+    assert texts[-1][3] == "\n"
+    assert texts[-1][1] == pytest.approx(12 * char_width)

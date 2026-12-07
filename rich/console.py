@@ -3192,85 +3192,85 @@ def _segment_link_key(segment: Segment) -> tuple[str, str] | None:
     return None
 
 
+_COALESCE_BARRIER_RE = re.compile(r"([\x00-\x1f\x7f-\x9f\u2028\u2029]+)")
+
+
 def _iter_coalesced_runs(
     segments: Iterable[Segment],
     unicode_version: str | None = None,
 ) -> Iterable[tuple[str, Style | None, int | None]]:
     """Yield ``(text, style, cell_width_or_none)``, coalescing cross-segment graphemes."""
-    for item, run_version in _iter_segment_runs(segments, unicode_version):
-        if isinstance(item, Segment):
-            yield item.text, item.style, None
+    run: list[Segment] = []
+    search_barrier = _COALESCE_BARRIER_RE.search
+
+    def _flush() -> Iterable[tuple[str, Style | None, int | None]]:
+        if len(run) == 1:
+            yield run[0].text, run[0].style, None
+            run.clear()
+            return
+        for item, run_version in _iter_segment_runs(run, unicode_version):
+            if isinstance(item, Segment):
+                yield item.text, item.style, None
+                continue
+            run_text = "".join(segment.text for segment in item)
+            spans, _ = split_graphemes(run_text, run_version or "auto")
+            seg_index, seg_end = 0, len(item[0].text)
+            cur_index = cur_start = cur_end = cur_width = 0
+            for g_start, g_end, g_width in spans:
+                while g_start >= seg_end:
+                    seg_index += 1
+                    seg_end += len(item[seg_index].text)
+                if seg_index == cur_index:
+                    cur_end, cur_width = g_end, cur_width + g_width
+                else:
+                    yield run_text[cur_start:cur_end], item[cur_index].style, cur_width
+                    cur_index = seg_index
+                    cur_start, cur_end, cur_width = g_start, g_end, g_width
+            yield run_text[cur_start:cur_end], item[cur_index].style, cur_width
+        run.clear()
+
+    for segment in segments:
+        text, style, control = segment
+        if control is not None:
+            yield from _flush()
+            if text:
+                yield text, style, None
             continue
-        run_text = "".join(segment.text for segment in item)
-        spans, _ = split_graphemes(run_text, run_version or "auto")
-        seg_index, seg_end = 0, len(item[0].text)
-        cur_index = cur_start = cur_end = cur_width = 0
-        for g_start, g_end, g_width in spans:
-            while g_start >= seg_end:
-                seg_index += 1
-                seg_end += len(item[seg_index].text)
-            if seg_index == cur_index:
-                cur_end, cur_width = g_end, cur_width + g_width
-            else:
-                yield run_text[cur_start:cur_end], item[cur_index].style, cur_width
-                cur_index = seg_index
-                cur_start, cur_end, cur_width = g_start, g_end, g_width
-        yield run_text[cur_start:cur_end], item[cur_index].style, cur_width
-
-
-_HTML_BARRIER_RE = re.compile(r"([\x00-\x1f\x7f-\x9f\u2028\u2029]+)")
+        if not text:
+            continue
+        if (text.isascii() and text.isprintable()) or search_barrier(text) is None:
+            run.append(segment)
+            continue
+        parts = _COALESCE_BARRIER_RE.split(text)
+        if parts[0]:
+            run.append(Segment(parts[0], style))
+        yield from _flush()
+        for part in parts[1:-1]:
+            if part:
+                yield part, style, None
+        if parts[-1]:
+            run.append(Segment(parts[-1], style))
+    yield from _flush()
 
 
 def _iter_html_segments(segments: Iterable[Segment]) -> Iterable[Segment]:
     """Yield simplified non-control segments for HTML export with control/separator hard barriers."""
-
-    def _iter_runs() -> Iterable[Segment]:
-        run: list[Segment] = []
-
-        def _flush() -> Iterable[Segment]:
-            if len(run) == 1:
-                yield run[0]
-            elif run:
-                for text, style, _ in _iter_coalesced_runs(run):
-                    yield Segment(text, style)
-            run.clear()
-
-        for segment in Segment.simplify(Segment.filter_control(segments)):
-            text, style, _ = segment
-            if not text:
-                continue
-            if (text.isascii() and text.isprintable()) or _HTML_BARRIER_RE.search(
-                text
-            ) is None:
-                run.append(segment)
-                continue
-            parts = _HTML_BARRIER_RE.split(text)
-            if parts[0]:
-                run.append(Segment(parts[0], style))
-            yield from _flush()
-            for part in parts[1:-1]:
-                yield Segment(part, style)
-            if parts[-1]:
-                run.append(Segment(parts[-1], style))
-        yield from _flush()
-
-    return Segment.simplify(_iter_runs())
+    return Segment.simplify(
+        Segment(text, style)
+        for text, style, _ in _iter_coalesced_runs(
+            Segment.simplify(Segment.filter_control(segments))
+        )
+    )
 
 
 def _iter_svg_line_segments(
     line: list[Segment], unicode_version: str
 ) -> Iterable[tuple[str, Style | None, int]]:
     """Yield ``(text, style, cell_width)`` for an SVG line, coalescing cross-segment graphemes."""
-    has_newline = bool(line and line[-1].text == "\n")
-    body = line[:-1] if has_newline else line
-    for text, style, width in _iter_coalesced_runs(body, unicode_version):
-        yield (
-            text,
-            style,
-            cell_len(text, unicode_version) if width is None else width,
-        )
-    if has_newline:
-        yield "\n", line[-1].style, 0
+    return (
+        (text, style, cell_len(text, unicode_version) if width is None else width)
+        for text, style, width in _iter_coalesced_runs(line, unicode_version)
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover
