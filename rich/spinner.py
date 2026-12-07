@@ -39,9 +39,9 @@ class Spinner:
             spinner = SPINNERS[name]
         except KeyError:
             raise KeyError(f"no spinner called {name!r}")
-        self.text: "RenderableType | Text" = (
-            Text.from_markup(text) if isinstance(text, str) else text
-        )
+        self._text: "RenderableType" = ""
+        self._text_markup: str | None = None
+        self._set_text(text)
         self.name = name
         self.frames = cast(list[str] | str, spinner["frames"])[:]
         self.interval = cast(float, spinner["interval"])
@@ -50,6 +50,40 @@ class Spinner:
         self.speed = speed
         self.frame_no_offset: float = 0.0
         self._update_speed: float | None = None
+
+    def _set_text(self, text: "RenderableType") -> None:
+        if isinstance(text, str):
+            self._text = ""
+            self._text_markup = text
+        else:
+            self._text = text
+            self._text_markup = None
+
+    @property
+    def text(self) -> "RenderableType":
+        """Renderable displayed to the right of the spinner."""
+        if self._text_markup is not None:
+            self._text = Text.from_markup(self._text_markup)
+            self._text_markup = None
+        return self._text
+
+    @text.setter
+    def text(self, value: "RenderableType") -> None:
+        self._text = value
+        self._text_markup = None
+
+    def _resolve_text(
+        self, console: "Console | None", markup: bool | None
+    ) -> "RenderableType":
+        if self._text_markup is not None:
+            if not self._text_markup:
+                return ""
+            if console is not None:
+                return console.render_str(
+                    self._text_markup, markup=markup, highlight=False
+                )
+            return Text.from_markup(self._text_markup)
+        return self._text
 
     def _get_frames(self, ascii_only: bool) -> Sequence[str]:
         if ascii_only:
@@ -66,10 +100,18 @@ class Spinner:
         self, console: "Console", options: "ConsoleOptions"
     ) -> "RenderResult":
         frames = self._get_frames(options.ascii_only)
-        if frames is self.frames:
+        if frames is self.frames and (
+            self._text_markup is None
+            or type(self).render is not Spinner.render
+            or "render" in self.__dict__
+        ):
             yield self.render(console.get_time())
         else:
-            yield self._render(console.get_time(), frames)
+            yield self._render(
+                console.get_time(),
+                frames,
+                self._resolve_text(console, options.markup),
+            )
 
     def __rich_measure__(
         self, console: "Console", options: "ConsoleOptions"
@@ -81,31 +123,48 @@ class Spinner:
             frame_text = frames[0]
         else:
             frame_text = max(frames, key=cell_len)
-        return Measurement.get(console, options, self._compose_frame(frame_text))
+        return Measurement.get(
+            console,
+            options,
+            self._compose_frame(
+                frame_text, self._resolve_text(console, options.markup)
+            ),
+        )
 
-    def _compose_frame(self, frame_text: str) -> "RenderableType":
+    def _compose_frame(
+        self, frame_text: str, text: "RenderableType | None" = None
+    ) -> "RenderableType":
         """Compose a spinner frame with any configured text."""
         frame = Text(frame_text, style=self.style or "")
-        if not self.text:
+        resolved_text = self._resolve_text(None, None) if text is None else text
+        if not resolved_text:
             return frame
-        elif isinstance(self.text, Text):
+        elif isinstance(resolved_text, Text):
             return Text.assemble(
                 frame,
                 " ",
-                self.text,
-                justify=self.text.justify,
-                overflow=self.text.overflow,
-                no_wrap=self.text.no_wrap,
-                tab_size=8 if self.text.tab_size is None else self.text.tab_size,
+                resolved_text,
+                justify=resolved_text.justify,
+                overflow=resolved_text.overflow,
+                no_wrap=resolved_text.no_wrap,
+                tab_size=(
+                    8 if resolved_text.tab_size is None else resolved_text.tab_size
+                ),
             )
-        elif isinstance(self.text, str):
-            return Text.assemble(frame, " ", self.text)
+        elif isinstance(resolved_text, str):
+            return Text.assemble(frame, " ", resolved_text)
         else:
             table = Table.grid(padding=1)
-            table.add_row(frame, self.text)
+            table.add_row(frame, resolved_text)
             return table
 
-    def _render(self, time: float, frames: Sequence[str]) -> "RenderableType":
+    def _render(
+        self,
+        time: float,
+        frames: Sequence[str],
+        text: "RenderableType | None" = None,
+    ) -> "RenderableType":
+        resolved_text = self._resolve_text(None, None) if text is None else text
         if self.start_time is None:
             self.start_time = time
 
@@ -120,7 +179,7 @@ class Spinner:
             self.speed = self._update_speed
             self._update_speed = None
 
-        return self._compose_frame(frame_text)
+        return self._compose_frame(frame_text, resolved_text)
 
     def render(self, time: float) -> "RenderableType":
         """Render the spinner for a given time.
@@ -148,7 +207,7 @@ class Spinner:
             speed (float | None, optional): Speed factor for animation, or None for no change. Defaults to None.
         """
         if text is not None:
-            self.text = Text.from_markup(text) if isinstance(text, str) else text
+            self._set_text(text)
         if style is not None:
             self.style = style
         if speed is not None:

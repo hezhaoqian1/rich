@@ -13,7 +13,8 @@ from rich._spinners import SPINNERS
 from rich._unicode_data._versions import VERSIONS
 from rich.align import Align
 from rich.cells import cell_len
-from rich.console import Console
+from rich.console import Console, RenderableType
+from rich.errors import MarkupError
 from rich.measure import Measurement
 from rich.padding import Padding
 from rich.panel import Panel
@@ -1672,3 +1673,405 @@ def test_spinner_default_text_end_and_raw_str_parity() -> None:
         overflow="ellipsis",
     )
     assert opt_buf.getvalue() == "⠋ 正在下载超长…\n"
+
+
+def test_spinner_defers_markup_for_cjk_paths_and_per_call_override() -> None:
+    """Spinner init and update defer markup so CJK paths work under markup=False and per-call overrides."""
+    path_label = "正在同步 [/data/中文]"
+    spinner = Spinner("dots", path_label)
+
+    buf_off = io.StringIO()
+    console_off = Console(
+        file=buf_off,
+        width=60,
+        color_system=None,
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    expected_width = 1 + 1 + cell_len(path_label)
+    assert (
+        Measurement.get(console_off, console_off.options, spinner).maximum
+        == expected_width
+    )
+    assert spinner.start_time is None
+
+    console_off.print(spinner)
+    assert buf_off.getvalue() == f"⠋ {path_label}\n"
+
+    local_ascii_box = box.Box(
+        "+--+\n| ||\n|-+|\n| ||\n|-+|\n|-+|\n| ||\n+--+\n",
+        ascii=True,
+    )
+    buf_off.seek(0)
+    buf_off.truncate(0)
+    console_off.print(Panel.fit(spinner, box=local_ascii_box))
+    panel_lines = buf_off.getvalue().splitlines()
+    assert panel_lines[1] == f"| ⠋ {path_label} |"
+    assert all(cell_len(line) == expected_width + 4 for line in panel_lines)
+
+    # Default markup=True console with per-call markup=False renders and measures literally.
+    console_on, buf_on = _make_console(width=60, color_system="truecolor")
+    no_markup_opts = console_on.options.update(markup=False)
+    assert (
+        Measurement.get(console_on, no_markup_opts, spinner).maximum == expected_width
+    )
+    console_on.print(spinner, markup=False)
+    assert buf_on.getvalue() == f"⠋ {path_label}\n"
+
+    buf_on.seek(0)
+    buf_on.truncate(0)
+    console_on.print(Panel.fit(spinner, box=local_ascii_box), markup=False)
+    assert buf_on.getvalue().splitlines()[1] == f"| ⠋ {path_label} |"
+
+    # Spinner.update(text=...) also defers parsing; style-only update preserves deferred text.
+    updated_label = "处理 [/tmp/日志.txt]"
+    spinner.update(text=updated_label)
+    spinner.update(style="green")
+    buf_on.seek(0)
+    buf_on.truncate(0)
+    console_on.print(spinner, markup=False)
+    assert buf_on.getvalue() == f"\x1b[32m⠋\x1b[0m {updated_label}\n"
+
+    buf_off.seek(0)
+    buf_off.truncate(0)
+    console_off.print(spinner)
+    assert buf_off.getvalue() == f"⠋ {updated_label}\n"
+
+    # Empty update clears back to bare frame without trailing space.
+    spinner.update(text="", style="")
+    assert Measurement.get(console_off, console_off.options, spinner) == Measurement(
+        1, 1
+    )
+    buf_off.seek(0)
+    buf_off.truncate(0)
+    console_off.print(spinner)
+    assert buf_off.getvalue() == "⠋\n"
+
+    # Tag-only markup is bare under markup=True and literal under markup=False.
+    tag_only = Spinner("dots", "[bold][/bold]")
+    buf_on.seek(0)
+    buf_on.truncate(0)
+    console_on.print(tag_only)
+    assert buf_on.getvalue() == "⠋\n"
+    buf_off.seek(0)
+    buf_off.truncate(0)
+    console_off.print(tag_only)
+    assert buf_off.getvalue() == "⠋ [bold][/bold]\n"
+
+    # MarkupError on markup=True print, standalone render, or .text leaves deferred state intact.
+    bad = Spinner("dots", path_label)
+    with pytest.raises(MarkupError):
+        console_on.print(bad)
+    assert bad.start_time is None
+    with pytest.raises(MarkupError):
+        bad.render(1.0)
+    assert bad.start_time is None
+    with pytest.raises(MarkupError):
+        _ = bad.text
+    buf_off.seek(0)
+    buf_off.truncate(0)
+    console_off.print(bad)
+    assert buf_off.getvalue() == f"⠋ {path_label}\n"
+
+    # Markup parsing still disables auto-highlighting of numbers (matching Text.from_markup).
+    buf_on.seek(0)
+    buf_on.truncate(0)
+    console_on.print(Spinner("dots", "[bold]同步 123[/bold]"))
+    assert buf_on.getvalue() == "⠋ \x1b[1m同步 123\x1b[0m\n"
+
+
+@pytest.mark.parametrize(
+    "encoding,label,updated",
+    [
+        ("gbk", "[bold]同步中[/bold] :rocket:", "路径 [/data/中文] :warning:"),
+        ("cp936", "[bold]同步中[/bold] :rocket:", "路径 [/data/中文] :warning:"),
+        ("ascii", "[bold]syncing[/bold] :rocket:", "path [/data/log] :warning:"),
+    ],
+)
+def test_spinner_honors_markup_false_emoji_false_on_strict_encodings(
+    encoding: str,
+    label: str,
+    updated: str,
+) -> None:
+    """Strict GBK/cp936/ascii streams render markup=False, emoji=False Spinner with zero encode errors."""
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding, newline="\n")
+    console = Console(
+        file=stream,
+        width=60,
+        color_system=None,
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        emoji=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    spinner = Spinner("dots", label)
+    expected_width = 1 + 1 + cell_len(label)
+    assert Measurement.get(console, console.options, spinner).maximum == expected_width
+    console.print(spinner)
+    assert _read_encoded(raw, stream, encoding) == f"- {label}\n"
+
+    spinner.update(text=updated)
+    assert Measurement.get(
+        console, console.options, spinner
+    ).maximum == 1 + 1 + cell_len(updated)
+    console.print(spinner)
+    assert _read_encoded(raw, stream, encoding) == f"- {updated}\n"
+
+    # markup=True with emoji=False parses markup while keeping emoji shortcodes ASCII-safe.
+    raw_styled = io.BytesIO()
+    stream_styled = io.TextIOWrapper(raw_styled, encoding=encoding, newline="\n")
+    console_styled = Console(
+        file=stream_styled,
+        width=60,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        markup=True,
+        emoji=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    styled_spinner = Spinner("dots", label)
+    inner_word = "同步中" if encoding != "ascii" else "syncing"
+    console_styled.print(styled_spinner)
+    assert (
+        _read_encoded(raw_styled, stream_styled, encoding)
+        == f"- \x1b[1m{inner_word}\x1b[0m :rocket:\n"
+    )
+
+
+def test_spinner_honors_console_emoji_variant_render_and_measure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shared Spinner honors Console(emoji_variant='text' vs 'emoji') in render and measurement."""
+    monkeypatch.setenv("UNICODE_VERSION", "17.0.0")
+    shared = Spinner("dots", ":warning: 警告")
+    local_ascii_box = box.Box(
+        "+--+\n| ||\n|-+|\n| ||\n|-+|\n|-+|\n| ||\n+--+\n",
+        ascii=True,
+    )
+
+    variant_cases: tuple[tuple[Literal["text", "emoji"], str, int], ...] = (
+        ("text", "\u26a0\ufe0e", 1),
+        ("emoji", "\u26a0\ufe0f", 2),
+    )
+    for emoji_variant, expected_glyph, glyph_width in variant_cases:
+        buf = io.StringIO()
+        console = Console(
+            file=buf,
+            width=40,
+            color_system=None,
+            force_terminal=True,
+            legacy_windows=False,
+            emoji_variant=emoji_variant,
+            _environ={},
+            get_time=lambda: 0.0,
+        )
+        assert cell_len(expected_glyph) == glyph_width
+        expected_max = 1 + 1 + glyph_width + 1 + 4
+        assert Measurement.get(console, console.options, shared) == Measurement(
+            4, expected_max
+        )
+        console.print(shared)
+        line = buf.getvalue().rstrip("\n")
+        assert line == f"⠋ {expected_glyph} 警告"
+        assert cell_len(line) == expected_max
+
+        buf.seek(0)
+        buf.truncate(0)
+        console.print(Panel.fit(shared, box=local_ascii_box))
+        panel_lines = buf.getvalue().splitlines()
+        assert panel_lines[1] == f"| ⠋ {expected_glyph} 警告 |"
+        assert all(
+            cell_len(panel_line) == expected_max + 4 for panel_line in panel_lines
+        )
+
+    # markup=False still expands emoji according to Console.emoji_variant.
+    buf_mixed = io.StringIO()
+    console_mixed = Console(
+        file=buf_mixed,
+        width=40,
+        color_system=None,
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        emoji_variant="emoji",
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    mixed = Spinner("dots", ":warning: [/data/中文]")
+    console_mixed.print(mixed)
+    assert buf_mixed.getvalue() == "⠋ \u26a0\ufe0f [/data/中文]\n"
+
+
+def test_spinner_shared_instance_reused_across_markup_modes_and_standalone_render() -> (
+    None
+):
+    """Rendering a shared Spinner across consoles and standalone render() never mutates deferred markup."""
+    spinner = Spinner("dots", "[bold]同步[/bold] :rocket:")
+
+    buf_plain = io.StringIO()
+    console_plain = Console(
+        file=buf_plain,
+        width=60,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        emoji=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    buf_off_emoji_on = io.StringIO()
+    console_off_emoji_on = Console(
+        file=buf_off_emoji_on,
+        width=60,
+        color_system="truecolor",
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        emoji=True,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+    console_rich, buf_rich = _make_console(width=60, color_system="truecolor")
+
+    # 1. markup=False, emoji=False
+    assert Measurement.get(console_plain, console_plain.options, spinner).maximum == (
+        1 + 1 + cell_len("[bold]同步[/bold] :rocket:")
+    )
+    console_plain.print(spinner)
+    assert buf_plain.getvalue() == "⠋ [bold]同步[/bold] :rocket:\n"
+
+    # 2. markup=True, emoji=True
+    assert Measurement.get(console_rich, console_rich.options, spinner).maximum == (
+        1 + 1 + cell_len("同步 🚀")
+    )
+    console_rich.print(spinner)
+    assert buf_rich.getvalue() == "⠋ \x1b[1m同步\x1b[0m 🚀\n"
+
+    # 3. markup=True console with per-call markup=False
+    buf_rich.seek(0)
+    buf_rich.truncate(0)
+    assert Measurement.get(
+        console_rich, console_rich.options.update(markup=False), spinner
+    ).maximum == (1 + 1 + cell_len("[bold]同步[/bold] 🚀"))
+    console_rich.print(spinner, markup=False)
+    assert buf_rich.getvalue() == "⠋ [bold]同步[/bold] 🚀\n"
+
+    # 4. markup=False console with per-call markup=True
+    assert Measurement.get(
+        console_off_emoji_on, console_off_emoji_on.options.update(markup=True), spinner
+    ).maximum == (1 + 1 + cell_len("同步 🚀"))
+    console_off_emoji_on.print(spinner, markup=True)
+    assert buf_off_emoji_on.getvalue() == "⠋ \x1b[1m同步\x1b[0m 🚀\n"
+
+    # 5. Standalone render(0.0) parses markup without latching _text_markup
+    standalone = spinner.render(0.0)
+    assert isinstance(standalone, Text)
+    assert standalone.plain == "⠋ 同步 🚀"
+    assert any(str(span.style) == "bold" for span in standalone.spans)
+
+    # 6. Back to markup=False, emoji=False: still literal!
+    buf_plain.seek(0)
+    buf_plain.truncate(0)
+    console_plain.print(spinner)
+    assert buf_plain.getvalue() == "⠋ [bold]同步[/bold] :rocket:\n"
+
+
+def test_spinner_text_property_lazy_materialization_setter_and_subclass_render(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct .text lazily materializes Text with persistent mutations; setter stays raw; subclasses still fire."""
+    console_rich, buf_rich = _make_console(width=60, color_system="truecolor")
+    buf_off = io.StringIO()
+    console_off = Console(
+        file=buf_off,
+        width=60,
+        color_system=None,
+        force_terminal=True,
+        legacy_windows=False,
+        markup=False,
+        _environ={},
+        get_time=lambda: 0.0,
+    )
+
+    # 1. Lazy materialization and persistent in-place stylize() mutation.
+    spinner = Spinner("dots", "[bold]同步中[/bold]")
+    materialized = spinner.text
+    assert isinstance(materialized, Text)
+    assert str(materialized) == "同步中"
+    materialized.stylize("red")
+    assert spinner.text is materialized
+    console_rich.print(spinner)
+    assert buf_rich.getvalue() == "⠋ \x1b[1;31m同步中\x1b[0m\n"
+
+    # 2. Empty default text also materializes as falsy Text("").
+    empty_spinner = Spinner("dots")
+    assert isinstance(empty_spinner.text, Text)
+    assert str(empty_spinner.text) == ""
+    assert not empty_spinner.text
+
+    # 3. Direct spinner.text = "[/raw]" stays unparsed raw str even on markup=True console.
+    spinner.text = "[/raw]"
+    assert isinstance(spinner.text, str)
+    assert spinner.text == "[/raw]"
+    assert Measurement.get(console_rich, console_rich.options, spinner).maximum == (
+        1 + 1 + len("[/raw]")
+    )
+    buf_rich.seek(0)
+    buf_rich.truncate(0)
+    console_rich.print(spinner)
+    assert buf_rich.getvalue() == "⠋ [/raw]\n"
+
+    # 4. update(text=...) restores deferred markup mode after direct raw assignment.
+    spinner.update(text="[/updated]")
+    console_off.print(spinner)
+    assert buf_off.getvalue() == "⠋ [/updated]\n"
+    with pytest.raises(MarkupError):
+        console_rich.print(spinner)
+
+    # 5. Subclass overriding render() still fires when initialized with str text.
+    class CustomSpinner(Spinner):
+        def __init__(self, name: str, text: RenderableType = "") -> None:
+            super().__init__(name, text)
+            self.calls: list[float] = []
+
+        def render(self, time: float) -> RenderableType:
+            self.calls.append(time)
+            return Text(f"custom:{time:.1f}")
+
+    sub = CustomSpinner("dots", "hello")
+    buf_rich.seek(0)
+    buf_rich.truncate(0)
+    console_rich.print(sub)
+    assert sub.calls == [0.0]
+    assert buf_rich.getvalue() == "custom:0.0\n"
+
+    # Instance-patched render() also still fires on normal Spinner with deferred str text.
+    patched = Spinner("dots", "hello")
+    patched_calls: list[float] = []
+
+    def _custom_render(time: float) -> RenderableType:
+        patched_calls.append(time)
+        return Text(f"patched:{time:.1f}")
+
+    monkeypatch.setattr(patched, "render", _custom_render)
+    buf_rich.seek(0)
+    buf_rich.truncate(0)
+    console_rich.print(patched)
+    assert patched_calls == [0.0]
+    assert buf_rich.getvalue() == "patched:0.0\n"
+
+    # 6. Progress(SpinnerColumn()) default spinner.text access stays healthy.
+    progress = Progress(SpinnerColumn(), console=console_off, auto_refresh=False)
+    progress.add_task("sync", total=10)
+    col = progress.columns[0]
+    assert isinstance(col, SpinnerColumn)
+    assert col.get_table_column().no_wrap is False
